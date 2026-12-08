@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { debugSource, findDebug, type DebugRequest } from './debug.js';
-import { readPanel, confirmPanel } from './inbox-panel.js';
+import { readPanel, confirmPanel, confirmScope, confirmSequences, type PanelRequest, type InboxSelection, type ScopeSelection } from './inbox-panel.js';
+import { defaultLowPriorityMs, lowDueAt, queuedLow, recordLowTurn } from './inbox-schedule.js';
 import { readHistory, readQuote, readQqMessage, type HistoryQuery } from './message-board.js';
 import type { QqMessage, QqTarget, SendResult } from './onebot.js';
 
@@ -14,6 +15,7 @@ export interface SourceEvent {
   wake?: boolean;
   readyAt?: number;
   direction?: 'outbound';
+  priority?: 'low';
 }
 
 export interface Outbound {
@@ -30,12 +32,14 @@ export interface Batch {
   messages: SourceEvent[];
   acceptedAt: string | null;
   debug?: { requestId: string; expiresAt: number };
+  low?: { count: number; through: number; conversations: { source: string; kind: unknown; peer: unknown; count: number;
+    lastSequence: number; preview: string }[] };
 }
 
 export class Inbox {
   private readonly db: DatabaseSync;
 
-  constructor(path: string, sessionId = 'mock-session') {
+  constructor(path: string, sessionId = 'mock-session', private readonly lowIntervalMs: number | null = defaultLowPriorityMs) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -52,6 +56,11 @@ export class Inbox {
         finished_at TEXT
       );
       CREATE UNIQUE INDEX IF NOT EXISTS one_active_batch ON batches(binding) WHERE finished_at IS NULL;
+      CREATE TABLE IF NOT EXISTS inbox_schedule (
+        slot INTEGER PRIMARY KEY CHECK (slot = 1),
+        last_low_at INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT OR IGNORE INTO inbox_schedule (slot) VALUES (1);
       CREATE TABLE IF NOT EXISTS messages (
         sequence INTEGER PRIMARY KEY,
         source TEXT NOT NULL,
@@ -65,6 +74,12 @@ export class Inbox {
         revision TEXT PRIMARY KEY NOT NULL,
         sequences TEXT UNIQUE NOT NULL,
         acknowledged_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS inbox_ack_receipts (
+        revision TEXT NOT NULL REFERENCES inbox_revisions(revision),
+        sequences TEXT NOT NULL,
+        acknowledged_at TEXT NOT NULL,
+        PRIMARY KEY (revision, sequences)
       );
       CREATE TABLE IF NOT EXISTS debug_requests (
         request_id TEXT PRIMARY KEY NOT NULL,
@@ -87,12 +102,17 @@ export class Inbox {
       this.db.close();
       throw new Error('Runtime directory is bound to another session');
     }
-    if (!this.db.prepare('PRAGMA table_info(batches)').all().some(column => column.name === 'outcome')) {
+    const batchColumns = this.db.prepare('PRAGMA table_info(batches)').all();
+    if (!batchColumns.some(column => column.name === 'outcome')) {
       this.db.exec('ALTER TABLE batches ADD COLUMN outcome TEXT');
+    }
+    if (!batchColumns.some(column => column.name === 'priority')) {
+      this.db.exec("ALTER TABLE batches ADD COLUMN priority TEXT NOT NULL DEFAULT 'immediate'");
     }
     const columns = this.db.prepare('PRAGMA table_info(messages)').all();
     for (const [name, type] of [['qq', 'TEXT'], ['notify', 'INTEGER NOT NULL DEFAULT 1'], ['ready_at', 'INTEGER NOT NULL DEFAULT 0'],
-      ['direction', "TEXT NOT NULL DEFAULT 'inbound'"], ['handled_at', 'TEXT']]) {
+      ['direction', "TEXT NOT NULL DEFAULT 'inbound'"], ['handled_at', 'TEXT'], ['handled_revision', 'TEXT'],
+      ['priority', "TEXT NOT NULL DEFAULT 'immediate'"], ['received_at', 'INTEGER NOT NULL DEFAULT 0']]) {
       if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
     }
     if (!this.db.prepare('PRAGMA table_info(qq_outbound)').all().some(column => column.name === 'message_sequence')) {
@@ -101,6 +121,9 @@ export class Inbox {
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_by_qq_conversation ON messages (
       json_extract(qq, '$.account'), json_extract(qq, '$.kind'), json_extract(qq, '$.peer'), sequence
     ) WHERE qq IS NOT NULL`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS queued_messages_by_priority ON messages (priority, ready_at, sequence)
+      WHERE batch_id IS NULL AND handled_at IS NULL AND notify = 1`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS queued_low_by_receipt ON messages (received_at) WHERE ${queuedLow}`);
     this.db.exec("UPDATE qq_outbound SET status = 'UNKNOWN' WHERE status = 'PENDING'");
     const unindexed = this.db.prepare("SELECT operation FROM qq_outbound WHERE status = 'SENT' AND message_id IS NOT NULL AND message_sequence IS NULL ORDER BY rowid");
     for (const row of unindexed.all()) this.indexSent(this.outbound(String(row.operation)));
@@ -114,11 +137,12 @@ export class Inbox {
       wake = !!this.db.prepare(`SELECT 1 FROM qq_outbound WHERE status = 'SENT' AND target = ? AND message_id = ? LIMIT 1`)
         .get(target, replyId);
     }
+    const low = !wake && event.priority === 'low';
     const inserted = this.db.prepare(`
-      INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction) VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction, priority, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (source, event_id) DO NOTHING RETURNING sequence
-    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(wake), event.readyAt ?? 0,
-      event.direction ?? 'inbound');
+    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(wake || low), event.readyAt ?? 0,
+      event.direction ?? 'inbound', low ? 'low' : 'immediate', Date.now());
     if (inserted) return { sequence: Number(inserted.sequence), duplicate: false };
 
     const existing = this.db.prepare('SELECT sequence FROM messages WHERE source = ? AND event_id = ?')
@@ -167,7 +191,7 @@ export class Inbox {
     return request;
   }
 
-  offer(): Batch | null {
+  offer(allowLow = true): Batch | null {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const active = this.activeBatch();
@@ -179,12 +203,17 @@ export class Inbox {
       const now = Date.now();
       const question = this.db.prepare(`SELECT m.sequence FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
         WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL ORDER BY m.sequence LIMIT 1`).get(now);
-      const ordinary = `SELECT sequence FROM messages WHERE batch_id IS NULL AND handled_at IS NULL AND source <> ? AND notify = 1 AND ready_at <= ?
+      const ordinary = `SELECT sequence FROM messages WHERE batch_id IS NULL AND handled_at IS NULL AND source <> ? AND notify = 1
+        AND priority = 'immediate' AND ready_at <= ?
         ORDER BY sequence LIMIT 20`;
       if (question || this.db.prepare(ordinary).get(debugSource, now)) {
         this.db.prepare('INSERT INTO batches (id, binding) VALUES (?, 1)').run(id);
         if (question) this.db.prepare('UPDATE messages SET batch_id = ? WHERE sequence = ?').run(id, question.sequence);
         else this.db.prepare(`UPDATE messages SET batch_id = ? WHERE sequence IN (${ordinary})`).run(id, debugSource, now);
+      } else if (allowLow && (lowDueAt(this.db, this.lowIntervalMs) ?? Infinity) <= now) {
+        this.db.prepare("INSERT INTO batches (id, binding, priority) VALUES (?, 1, 'low')").run(id);
+        this.db.prepare(`UPDATE messages SET batch_id = ? WHERE ${queuedLow} AND ready_at <= ?`).run(id, now);
+        recordLowTurn(this.db, now);
       }
       const batch = this.activeBatch();
       this.db.exec('COMMIT');
@@ -196,10 +225,20 @@ export class Inbox {
   }
 
   accept(id: string): void {
-    const row = this.db.prepare(`
-      UPDATE batches SET accepted_at = COALESCE(accepted_at, ?) WHERE id = ?
-    `).run(new Date().toISOString(), id);
-    if (!row.changes) throw new Error('Unknown batch');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db.prepare('SELECT accepted_at, priority FROM batches WHERE id = ?').get(id);
+      if (!row) throw new Error('Unknown batch');
+      if (row.accepted_at === null) {
+        const now = Date.now();
+        this.db.prepare('UPDATE batches SET accepted_at = ? WHERE id = ?').run(new Date(now).toISOString(), id);
+        if (row.priority === 'low') recordLowTurn(this.db, now);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   finish(id: string, outcome = 'completed'): void {
@@ -219,24 +258,38 @@ export class Inbox {
     if (!result.changes) throw new Error('Batch does not contain an unaccepted expired debug request');
   }
 
-  private activeBatch(): Batch | null {
+  activeBatch(): Batch | null {
     const row = this.db.prepare(`
-      SELECT b.id, s.session_id, b.accepted_at FROM batches b JOIN binding s ON s.slot = b.binding
+      SELECT b.id, s.session_id, b.accepted_at, b.priority FROM batches b JOIN binding s ON s.slot = b.binding
       WHERE b.finished_at IS NULL
     `).get();
     if (!row) return null;
+    const id = String(row.id);
+    const sessionId = String(row.session_id);
+    const acceptedAt = row.accepted_at === null ? null : String(row.accepted_at);
+    if (row.priority === 'low') return { id, sessionId, acceptedAt, messages: [], low: this.lowDigest(id) };
     const messages = this.db.prepare(`
       SELECT sequence, source, event_id AS id, body AS text, qq FROM messages WHERE batch_id = ? ORDER BY sequence
-    `).all(String(row.id)).map(row => this.message(row));
+    `).all(id).map(row => this.message(row));
     const debug = messages[0]?.source === debugSource && this.db.prepare(`SELECT request_id, expires_at
       FROM debug_requests WHERE request_id = ?`).get(messages[0].id);
     return {
-      id: String(row.id),
-      sessionId: String(row.session_id),
-      acceptedAt: row.accepted_at === null ? null : String(row.accepted_at),
+      id, sessionId, acceptedAt,
       messages,
       debug: debug ? { requestId: String(debug.request_id), expiresAt: Number(debug.expires_at) } : undefined,
     };
+  }
+
+  private lowDigest(id: string): NonNullable<Batch['low']> {
+    const totals = this.db.prepare('SELECT COUNT(*) AS count, MAX(sequence) AS through FROM messages WHERE batch_id = ?').get(id);
+    const conversations = this.db.prepare(`WITH groups AS (
+      SELECT source, json_extract(qq, '$.kind') AS kind, json_extract(qq, '$.peer') AS peer,
+        COUNT(*) AS count, MAX(sequence) AS last_sequence
+      FROM messages WHERE batch_id = ? GROUP BY source, kind, peer ORDER BY last_sequence DESC LIMIT 12
+    ) SELECT g.*, SUBSTR(m.body, 1, 240) AS preview FROM groups g JOIN messages m ON m.sequence = g.last_sequence
+    ORDER BY g.last_sequence DESC`).all(id).map(row => ({ source: String(row.source), kind: row.kind, peer: row.peer,
+      count: Number(row.count), lastSequence: Number(row.last_sequence), preview: String(row.preview) }));
+    return { count: Number(totals?.count), through: Number(totals?.through), conversations };
   }
 
   status() {
@@ -246,14 +299,22 @@ export class Inbox {
         (SELECT COUNT(*) FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
           WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL) AS queued
     `).get(debugSource, Date.now());
-    const active = this.activeBatch();
+    const active = this.db.prepare(`SELECT b.id, s.session_id AS sessionId, b.accepted_at AS acceptedAt,
+      (SELECT COUNT(*) FROM messages WHERE batch_id = b.id) AS count
+      FROM batches b JOIN binding s ON s.slot = b.binding WHERE b.finished_at IS NULL`).get();
+    const now = Date.now();
+    const nextLowAt = lowDueAt(this.db, this.lowIntervalMs);
+    const immediateReady = !!this.db.prepare(`SELECT 1 FROM messages m LEFT JOIN debug_requests d ON d.sequence = m.sequence
+      WHERE m.batch_id IS NULL AND m.handled_at IS NULL AND m.notify = 1 AND m.priority = 'immediate' AND m.ready_at <= ?
+        AND (d.request_id IS NULL OR (d.expires_at > ? AND d.answer IS NULL)) LIMIT 1`).get(now, now);
     return {
       messages: Number(row?.messages),
       queued: Number(row?.queued),
       completed: Number(this.db.prepare('SELECT COUNT(*) AS count FROM batches WHERE finished_at IS NOT NULL').get()?.count),
       lastFinished: this.db.prepare(`SELECT id, outcome FROM batches WHERE finished_at IS NOT NULL
         ORDER BY rowid DESC LIMIT 1`).get() ?? null,
-      active: active && { id: active.id, sessionId: active.sessionId, count: active.messages.length, acceptedAt: active.acceptedAt },
+      immediateReady, nextLowAt, lowPriorityIntervalMs: this.lowIntervalMs,
+      active: active ?? null,
     };
   }
 
@@ -270,8 +331,12 @@ export class Inbox {
   history(query: HistoryQuery) { return readHistory(this.db, query); }
   quote(sequence: number, context: number) { return readQuote(this.db, sequence, context); }
   qqMessage(sequence: number) { return readQqMessage(this.db, sequence); }
-  panel(limit: number) { return readPanel(this.db, limit); }
-  confirmPanel(revision: string) { return confirmPanel(this.db, revision); }
+  panel(query: PanelRequest | number) { return readPanel(this.db, typeof query === 'number' ? { limit: query } : query); }
+  confirmPanel(selection: InboxSelection | string) {
+    const query = typeof selection === 'string' ? { revision: selection } : selection;
+    return query.revision === undefined ? confirmSequences(this.db, query.sequences) : confirmPanel(this.db, query);
+  }
+  confirmScope(selection: ScopeSelection) { return confirmScope(this.db, selection); }
 
   target(sequence: number): QqTarget {
     const row = this.db.prepare('SELECT qq FROM messages WHERE sequence = ?').get(sequence);

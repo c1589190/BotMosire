@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { Inbox, type Batch, type SourceEvent } from './inbox.js';
-import type { ForwardQuery, ImageQuery } from './control.js';
+import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
+import type { PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import { lock } from './local.js';
 import type { BoardMessage, HistoryQuery } from './message-board.js';
 import { OneBot, type QqTarget, type SendResult } from './onebot.js';
@@ -8,21 +9,23 @@ import { OneBot, type QqTarget, type SendResult } from './onebot.js';
 export const roles = ['inbox', 'source', 'agent'] as const;
 export type Role = typeof roles[number];
 
-export function runWorker(role: Role, dir: string, sessionId?: string): void {
+export function runWorker(role: Role, dir: string, sessionId?: string, lowInterval?: string): void {
   let release: (() => void) | undefined;
   let inbox: Inbox | undefined;
   let agentBatch: Batch | null = null;
   const onebot = role === 'source' && sessionId ? new OneBot(sessionId) : undefined;
   if (role === 'inbox') {
     release = lock(join(dir, 'inbox.lock'));
-    inbox = new Inbox(join(dir, 'inbox.sqlite'), sessionId);
+    const interval = lowInterval === 'off' ? null : lowInterval === undefined ? undefined : Number(lowInterval);
+    inbox = new Inbox(join(dir, 'inbox.sqlite'), sessionId || undefined, interval);
   }
 
   function handle(action: string, payload: unknown): unknown {
     if (inbox) {
       switch (action) {
         case 'ingest': return inbox.ingest(payload as SourceEvent);
-        case 'offer': return inbox.offer();
+        case 'offer': return inbox.offer(payload !== false);
+        case 'active': return inbox.activeBatch();
         case 'accept': return inbox.accept(String(payload));
         case 'finish': {
           const result = payload as { id: string; outcome: string };
@@ -36,8 +39,9 @@ export function runWorker(role: Role, dir: string, sessionId?: string): void {
           return inbox.quote(sequence, context);
         }
         case 'qq-message': return inbox.qqMessage(Number(payload));
-        case 'panel': return inbox.panel(Number(payload));
-        case 'panel-ack': return inbox.confirmPanel(String(payload));
+        case 'panel': return inbox.panel(payload as PanelRequest);
+        case 'panel-ack': return inbox.confirmPanel(payload as InboxSelection);
+        case 'panel-ack-scope': return inbox.confirmScope(payload as ScopeSelection);
         case 'debug-ask': {
           const [requestId, question, timeout] = payload as [string, string, number];
           return inbox.askDebug(requestId, question, timeout);
@@ -72,6 +76,10 @@ export function runWorker(role: Role, dir: string, sessionId?: string): void {
         if (action === 'forward') {
           const { message, query } = payload as { message: BoardMessage; query: ForwardQuery };
           return onebot.forward(message, query);
+        }
+        if (action === 'voice' || action === 'transcribe') {
+          const { message, query } = payload as { message: BoardMessage; query: VoiceQuery };
+          return onebot.voice(dir, message, query, action === 'transcribe');
         }
         if (action === 'send') {
           const request = payload as { target: QqTarget; text: string };

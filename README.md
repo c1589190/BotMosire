@@ -91,22 +91,30 @@ npm run botmosire -- --data-dir .botmosire/web-runtime qq directories
 npm run botmosire -- --data-dir .botmosire/web-runtime qq reply req-1 42 '收到'
 ```
 
-私聊、群里点名以及群内引用该实例已确认发出的消息会唤醒 Agent。普通群消息保存在 Inbox，可通过 `qq_recent` 查询。Agent 用 MCP `qq_reply` 携带 Inbox 序号回复原会话。`qq_directories` 返回好友和群的数量。每次发送使用唯一操作 ID。查询上次结果时重复同一 ID、会话与正文。`UNKNOWN` 表示服务回执缺失，需查证实际消息后再决定是否另行发送。
+私聊、群里点名以及群内引用该实例已确认发出的消息照常调度。新收到的普通群消息默认进入低优先级队列，一次等待两小时，并在一个简要批次里投递当时积压。新消息到达和托管进程重启都保留原截止时间。两轮低优先级注入之间至少间隔两小时。可用 `run --low-priority-interval SECONDS` 调整，或用 `off` 只留待手动查阅。改版前静默保存的消息仍可从历史查阅。
+
+Agent 用 MCP `qq_reply` 携带 Inbox 序号回复原会话。`qq_directories` 返回好友和群的数量。每次发送使用唯一操作 ID。查询上次结果时重复同一 ID、会话与正文。`UNKNOWN` 表示服务回执缺失，需查证实际消息后再决定是否另行发送。
 
 真实私聊、群聊、DSH Web 和故障恢复的结果见 [OneBot 真机验收](docs/onebot-live-acceptance.md)。
 
 ### 查看待办与会话历史
 
-使用同一个 `--data-dir` 查询运行中的实例。`inbox panel` 按来源和会话摘要待办，并优先给出直接点名。用返回的 `revision` 确认这次看到的条目，之后到达的消息继续排队。版本冲突时重新读取面板。
+使用同一个 `--data-dir` 查询运行中的实例。`inbox panel` 按来源和会话摘要待办，并优先给出直接点名。用 `--mentions` 取精简点名清单，按 `nextCursor` 翻页。清单包括消息序号、已知时间和发送者。普通低优先级摘要也会给出批次 ID，用 `--batch` 可单独查看本批待办。
 
 ```bash
 node dist/cli.js --data-dir .botmosire/web-runtime inbox panel 20
+node dist/cli.js --data-dir .botmosire/web-runtime inbox panel 50 --source onebot:ACCOUNT --kind group --peer GROUP --mentions
 node dist/cli.js --data-dir .botmosire/web-runtime inbox ack REVISION
+node dist/cli.js --data-dir .botmosire/web-runtime inbox ack REVISION --range-from 2 --range-to 9
+node dist/cli.js --data-dir .botmosire/web-runtime inbox ack --sequences 42,57,77
+node dist/cli.js --data-dir .botmosire/web-runtime inbox ack-scope --through SEQUENCE --source onebot:ACCOUNT --kind group --peer GROUP --mentions
 node dist/cli.js --data-dir .botmosire/web-runtime qq history ACCOUNT group GROUP --limit 10
 node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
 ```
 
-历史包含本实例保存的入站消息和已确认发送的文本。默认从最新开始。翻页用 `--before` 和上一页的 `nextCursor`，按升序读取用 `--after`。引用查询在同一账号和会话里定位原消息，返回其前后的消息。升级时补录的旧发送回执按本地补录顺序排列。Agent 可用 `inbox_panel`、`inbox_ack`、`qq_history` 和 `qq_quote` 执行同样的操作。
+带 `revision` 的确认只处理该页，支持选择位置、区间和消息序号。按消息序号确认时可跨页选择。需要一次确认整个来源时，使用 `ack-scope` 加上面板返回的 `through` 和所需的过滤条件，覆盖该上界内的匹配待办。之后到达的消息继续排队。版本冲突时重新读取面板。MCP 对应使用 `inbox_panel`、`inbox_ack` 和 `inbox_ack_scope`。
+
+历史包含本实例保存的入站消息和已确认发送的文本。默认从最新开始。翻页用 `--before` 和上一页的 `nextCursor`，按升序读取用 `--after`。引用查询在同一账号和会话里定位原消息，返回其前后的消息。升级时补录的旧发送回执按本地补录顺序排列。Agent 可用 MCP `qq_history` 和 `qq_quote` 执行同样的操作。
 
 ### 打开 QQ 图片与合并转发
 
@@ -120,3 +128,32 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT --n
 ```
 
 Agent 对应使用 `qq_media_view` 和 `qq_forward_view`，拿到图片 `path` 后用 DSH 的 `read_image` 打开。图片存入私有运行目录的 `media/`，分片需要 `ffmpeg` 和 `ffprobe`。支持 OneBot 返回图片数据或 QQ CDN 下载地址。跨机器部署时，provider 返回的本地文件路径无法直接打开。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)
+
+### 读取和转写 QQ 语音
+
+`qq voice SEQUENCE SEGMENT` 通过 OneBot 获取指定语音，用 `ffmpeg` 转为本地 WAV。安装 `ffmpeg` 后，可用返回的 `path` 播放或交给已有的宿主工具。MCP 入口为 `qq_voice_view`。OneBot 服务与 BM 分开部署时，语音应有可访问的 QQ 下载地址，或由服务返回音频字节。SILK 原件可由支持 `get_record` 的服务转为 WAV。
+
+`qq transcribe SEQUENCE SEGMENT` 或 MCP `qq_transcribe` 会把选中的音频发给 DeepSeek ASR，成功结果会缓存。给 BotMosire 进程配置 `BOTMOSIRE_ASR_API_KEY` 或 `DEEPSEEK_API_KEY` 后使用。服务返回文本和时长，另有语言字段时一并返回。[DeepSeek ASR 接口](https://api-docs.deepseek.com/api/asr/)
+
+## Agent 发起分阶段升级
+
+使用 Python 3.12+ 和 systemd 用户服务。先在私有运行目录放置 `upgrade.json`，指定版本目录、运行时设置文件及服务名。服务启动器从运行时设置读取 `release` 指向的版本。该设置还保存绑定的 `session` 和 Node 可执行文件路径 `node`。
+
+```json
+{
+  "releaseRoot": "/home/user/.local/share/botmosire/releases",
+  "runtimeSettings": "/home/user/.config/botmosire/runtime.json",
+  "service": "botmosire.service"
+}
+```
+
+```bash
+botmosire --data-dir DIR upgrade prepare v0.1.2 SHA256
+botmosire --data-dir DIR upgrade runtime v0.1.2
+botmosire --data-dir DIR upgrade status OPERATION_ID
+botmosire --data-dir DIR upgrade bridge v0.1.2
+```
+
+`prepare` 下载对应 GitHub Release 并校验 SHA-256。已有发布包时可传 `--archive FILE`。`runtime` 和 `bridge` 各自立即返回操作 ID，随后由独立 systemd 用户单元执行。第一步等当前轮收尾，替换外部运行时并用旧桥接插件恢复原会话。第二步替换桥接插件并重启 DSH，外部运行时和 OneBot 来源保持在线。两步均等待同会话和 MCP 恢复。失败时恢复该步骤的旧选择，结果可查询。
+
+Agent 可调用 `harness_upgrade` 执行同样的操作。用 v0.1.1 引导时，可在 DSH 终端运行新版发布包中的 `python3 scripts/upgrade.py --data-dir DIR ...`。首次切换前由升级执行器确认一段空闲时间。支持暂停交接的运行时会在升级期间停止启动新 Inbox 回合。

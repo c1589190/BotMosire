@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Batch } from './inbox.js';
 import { privateDirectory, writeJson } from './local.js';
+import { version } from './version.js';
 
 export interface DshOptions {
   sessionId: string;
@@ -20,6 +22,7 @@ export interface DshReport {
   ready: boolean;
   busy: boolean;
   mcp: string;
+  bridgeVersion?: string;
   error?: string;
   batch?: { id: string; phase: 'uncertain' | 'accepted' | 'finished' | 'expired'; outcome?: string };
 }
@@ -35,6 +38,7 @@ export class DshRuntime {
   private stopping = false;
   private offered?: string;
   private exit: { code: number | null; signal: string | null } | null = null;
+  private activeBridge?: { path: string; version: string };
 
   constructor(private readonly dir: string, private readonly options: DshOptions, private readonly entry: string) {}
 
@@ -48,6 +52,7 @@ export class DshRuntime {
 
   private start(): void {
     privateDirectory(this.options.home);
+    const bridge = this.bridge();
     const generation = randomUUID();
     const channel = join(this.dir, `dsh-${generation}`);
     privateDirectory(channel);
@@ -55,7 +60,7 @@ export class DshRuntime {
     privateDirectory(intents);
     const patch = join(channel, 'bridge.yml');
     writeFileSync(patch, JSON.stringify([{ insert: [{
-      id: 'botmosire-bridge', name: new URL('./dsh-plugin.js', import.meta.url).href,
+      id: 'botmosire-bridge', name: pathToFileURL(bridge.path).href,
       config: { channel, intents, generation, sessionId: this.options.sessionId, dir: this.dir, entry: this.entry },
     }] }]), { mode: 0o600 });
 
@@ -68,6 +73,7 @@ export class DshRuntime {
       detached: true,
     });
     this.child = child;
+    this.activeBridge = bridge;
     this.channel = channel;
     this.generation = generation;
     this.offered = undefined;
@@ -96,7 +102,29 @@ export class DshRuntime {
 
   status() {
     const report = this.report();
-    return { pid: this.child?.pid ?? null, generation: this.generation ?? null, ready: report?.ready === true, report, lastExit: this.exit };
+    return { pid: this.child?.pid ?? null, generation: this.generation ?? null, ready: report?.ready === true, report,
+      bridge: this.activeBridge ?? null, lastExit: this.exit };
+  }
+
+  private bridge(): { path: string; version: string } {
+    try {
+      const bridge = JSON.parse(readFileSync(join(this.dir, 'dsh-bridge.json'), 'utf8')) as { path: string; version: string };
+      if (typeof bridge.path !== 'string' || !isAbsolute(bridge.path) || typeof bridge.version !== 'string' ||
+          !statSync(bridge.path).isFile()) throw new Error('Invalid DSH bridge selection');
+      return bridge;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+          (error as NodeJS.ErrnoException).path !== join(this.dir, 'dsh-bridge.json')) throw error;
+      return { path: fileURLToPath(new URL('./dsh-plugin.js', import.meta.url)), version };
+    }
+  }
+
+  async restartBridge(): Promise<void> {
+    this.bridge();
+    await this.stop();
+    this.stopping = false;
+    this.retryAt = 0;
+    this.tick();
   }
 
   offer(batch: Batch): void {

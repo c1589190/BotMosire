@@ -4,10 +4,12 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { debugIdPattern } from './debug.js';
 import { writeJson } from './local.js';
+import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import type { HistoryQuery } from './message-board.js';
 
 export interface ImageQuery { sequence: number; segment: number; node?: number; imageSegment?: number; part?: number }
 export interface ForwardQuery { sequence: number; segment: number; offset: number; limit: number }
+export interface VoiceQuery { sequence: number; segment: number }
 
 export type Command =
   | ['publish', string, string]
@@ -22,8 +24,11 @@ export type Command =
   | ['qq-quote', number, number]
   | ['qq-image', ImageQuery]
   | ['qq-forward', ForwardQuery]
-  | ['inbox-panel', number]
-  | ['inbox-ack', string]
+  | ['qq-voice' | 'qq-transcribe', VoiceQuery]
+  | ['inbox-panel', PanelRequest]
+  | ['inbox-ack', InboxSelection]
+  | ['inbox-ack-scope', ScopeSelection]
+  | ['upgrade-reload-bridge', string]
   | ['agent-start' | 'agent-stop' | 'finish' | 'dsh-cancel'];
 
 export type Reply = { ok: true; value: unknown } | { ok: false; error: string };
@@ -37,9 +42,26 @@ function qqPeer(value: unknown): value is string {
   return typeof value === 'string' && /^[1-9][0-9]{0,23}$/.test(value);
 }
 
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+function panelFilter(value: Record<string, unknown>): PanelFilter | undefined {
+  const { source, kind, peer, priority, mentionsOnly, batchId } = value;
+  if (source !== undefined && (typeof source !== 'string' || !source.trim() || source.length > 256)) return;
+  if (kind !== undefined && kind !== 'private' && kind !== 'group') return;
+  if (peer !== undefined && !qqPeer(peer)) return;
+  if (priority !== undefined && priority !== 'low' && priority !== 'immediate') return;
+  if (mentionsOnly !== undefined && typeof mentionsOnly !== 'boolean') return;
+  if (batchId !== undefined && (typeof batchId !== 'string' || !uuidPattern.test(batchId))) return;
+  return { source, kind, peer, priority, mentionsOnly, batchId };
+}
+
+function indexes(value: unknown, max: number, count = 100): value is number[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.length > 0 && value.length <= count && value.every(n => integer(n, 1, max)));
+}
+
 export function validateCommand(value: unknown): Command {
   if (!Array.isArray(value)) throw new Error('Invalid command');
   const [action, id, body] = value;
+  if (action === 'upgrade-reload-bridge' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, id];
   if ((action === 'debug-ask' || action === 'debug-reply') && typeof id === 'string' && debugIdPattern.test(id) &&
       typeof body === 'string' && body.trim()) {
     if (action === 'debug-ask' && value.length === 4 && Buffer.byteLength(body) <= 4096 &&
@@ -50,8 +72,26 @@ export function validateCommand(value: unknown): Command {
   }
   if (action === 'qq-recent' && value.length === 2 && Number.isSafeInteger(id) && id >= 1 && id <= 30) return [action, id];
   if (action === 'qq-directories' && value.length === 1) return [action];
-  if (action === 'inbox-panel' && value.length === 2 && integer(id, 1, 30)) return [action, id];
-  if (action === 'inbox-ack' && value.length === 2 && typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id)) return [action, id];
+  if (action === 'inbox-panel' && value.length === 2 && integer(id, 1, 100)) return [action, { limit: id }];
+  if (action === 'inbox-ack' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, { revision: id }];
+  if ((action === 'inbox-panel' || action === 'inbox-ack-scope') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
+    const filter = panelFilter(id);
+    const { limit = 20, cursor, through } = id;
+    if (filter && action === 'inbox-ack-scope' && integer(through, 0)) return [action, { ...filter, through }];
+    if (filter && action === 'inbox-panel' && integer(limit, 1, 100) && (cursor === undefined ||
+        (typeof cursor === 'string' && /^\d{1,16}:[01]:\d{1,16}$/.test(cursor) && cursor.split(':').every(part => integer(Number(part), 0))))) {
+      return [action, { ...filter, limit, cursor }];
+    }
+  }
+  if (action === 'inbox-ack' && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
+    const { revision, indices, sequences, rangeFrom, rangeTo } = id;
+    if (revision === undefined && indices === undefined && rangeFrom === undefined && rangeTo === undefined &&
+        indexes(sequences, Number.MAX_SAFE_INTEGER, 1000) && sequences !== undefined) return [action, { sequences }];
+    if (typeof revision === 'string' && uuidPattern.test(revision) && indexes(indices, 100) && indexes(sequences, Number.MAX_SAFE_INTEGER) &&
+        (rangeFrom === undefined || integer(rangeFrom, 1, 100)) && (rangeTo === undefined || integer(rangeTo, 1, 100))) {
+      return [action, { revision, indices, sequences, rangeFrom, rangeTo }];
+    }
+  }
   if (action === 'qq-quote' && value.length === 3 && integer(id, 1) && integer(body, 0, 10)) return [action, id, body];
   if (action === 'qq-history' && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
     const { account, kind, peer, limit = 20, before, after } = id;
@@ -67,6 +107,9 @@ export function validateCommand(value: unknown): Command {
           (part === undefined || integer(part, 1, 24))) return [action, { sequence, segment, node, imageSegment, part }];
       if (action === 'qq-forward' && integer(offset, 0) && integer(limit, 1, 30)) return [action, { sequence, segment, offset, limit }];
     }
+  }
+  if ((action === 'qq-voice' || action === 'qq-transcribe') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
+    if (integer(id.sequence, 1) && integer(id.segment, 0, 79)) return [action, { sequence: id.sequence, segment: id.segment }];
   }
   const operationOk = typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(id);
   const textOk = (text: unknown): text is string => typeof text === 'string' && text.trim().length > 0 && text.length <= 2000;
@@ -104,7 +147,9 @@ export async function submit(dir: string, command: Command): Promise<unknown> {
   const response = join(channel, `${id}.response`);
   writeJson(request, command);
   try {
-    const expires = Date.now() + (command[0] === 'qq-image' ? 35000 : command[0] === 'qq-forward' ? 18000 : 10000);
+    const timeout = command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-image' || command[0] === 'qq-voice' ? 35000 :
+      command[0] === 'qq-forward' ? 18000 : 10000;
+    const expires = Date.now() + timeout;
     while (Date.now() < expires) {
       let reply: Reply;
       try {

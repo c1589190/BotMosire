@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { leaseMs, type DshReport } from './dsh.js';
 import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
+import { version } from './version.js';
 
 interface Session {
   id: string;
@@ -187,11 +188,13 @@ export function apply(ctx: Context, config: Config): void {
         const text = offer.debug
           ? JSON.stringify({ source: 'debug', requestId: offer.debug.requestId, question: offer.messages[0].text,
             instructions: 'Answer this operator question by calling the BotMosire MCP tool debug_reply with this requestId and your answer as text.' })
+          : offer.low ? JSON.stringify({ source: 'inbox', priority: 'low', batchId: offer.id, ...offer.low,
+            instructions: 'Low-priority digest. Use inbox_panel with this batchId if you need to review individual entries.' })
           : offer.messages.map(event => JSON.stringify({ source: event.source, id: event.id, sequence: event.sequence, text: event.text,
             qq: event.qq && { account: event.qq.account, kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender,
               mentioned: event.qq.mentioned, replyId: event.qq.replyId,
               attachments: event.qq.segments.flatMap((entry, segment) =>
-                entry.type === 'image' || entry.type === 'forward' ? [{ segment, type: entry.type }] : []) } })).join('\n');
+                entry.type === 'image' || entry.type === 'forward' || entry.type === 'record' ? [{ segment, type: entry.type }] : []) } })).join('\n');
         agent.followup({
           id: `botmosire-${offer.id}`, role: 'user',
           content: [{ type: 'text', text }],
@@ -207,6 +210,7 @@ export function apply(ctx: Context, config: Config): void {
           generation: config.generation, sessionId: config.sessionId, time: Date.now(),
           ready: agent?.session.id === config.sessionId && !issue, busy: agent?.status === 'running',
           mcp: mcpState(),
+          bridgeVersion: version,
           error: issue, batch: progress,
         } satisfies DshReport);
       }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +11,19 @@ import { WebSocketServer } from 'ws';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
+const wav = Buffer.alloc(44 + 3200);
+wav.write('RIFF', 0);
+wav.writeUInt32LE(wav.length - 8, 4);
+wav.write('WAVEfmt ', 8);
+wav.writeUInt32LE(16, 16);
+wav.writeUInt16LE(1, 20);
+wav.writeUInt16LE(1, 22);
+wav.writeUInt32LE(16000, 24);
+wav.writeUInt32LE(32000, 28);
+wav.writeUInt16LE(2, 32);
+wav.writeUInt16LE(16, 34);
+wav.write('data', 36);
+wav.writeUInt32LE(3200, 40);
 
 test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeout: 20000 }, async t => {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -27,7 +40,7 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
   const dir = join(lab, 'runtime');
   const config = join(lab, 'onebot.json');
   writeFileSync(config, JSON.stringify({ url: `ws://127.0.0.1:${server.address().port}`, account: '111',
-    token: 'fixture-token', peers: ['private:222'] }), { mode: 0o600 });
+    token: 'fixture-token', peers: ['private:222', 'group:333'] }), { mode: 0o600 });
   const operations = [];
   const sockets = [];
   const fixtureImage = { type: 'image', data: { file: `base64://${png}` } };
@@ -41,6 +54,9 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
       if (action === 'get_login_info') data = { user_id: 111 };
       if (action === 'get_forward_msg' && params.message_id === 'fixture-forward') {
         data = { messages: [{ sender: { user_id: 222 }, content: [{ type: 'text', data: { text: 'inside forward' } }, fixtureImage] }] };
+      }
+      if (action === 'get_record' && params.file === 'fixture.silk' && params.out_format === 'wav') {
+        data = { file: '/a/provider/local/file.wav', base64: wav.toString('base64') };
       }
       socket.send(JSON.stringify({ echo, ...(data ? { status: 'ok', retcode: 0, data } : { status: 'failed', retcode: 1 }) }));
     });
@@ -85,7 +101,7 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     return JSON.parse(result.content[0].text);
   }
 
-  const owner = launch(['run', '--manual-agent', '--onebot-config', config]);
+  const owner = launch(['run', '--manual-agent', '--onebot-config', config, '--low-priority-interval', 'off']);
   async function status(predicate) {
     const path = join(dir, 'status.json');
     for (let i = 0; i < 100; i++) {
@@ -99,7 +115,7 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     await status(s => s.onebot?.ready);
     const send = (message_id, message, user_id = 222) => sockets[0].send(JSON.stringify({ post_type: 'message',
       self_id: 111, user_id, message_type: 'private', message_id, message }));
-    send(40, [fixtureImage, { type: 'forward', data: { id: 'fixture-forward' } }]);
+    send(40, [fixtureImage, { type: 'forward', data: { id: 'fixture-forward' } }, { type: 'record', data: { file: 'fixture.silk' } }]);
     send(41, '[CQ:reply,id=40] request');
     send(999, 'out of scope', 444);
     await status(s => s.inbox?.messages === 2 && s.inbox.active?.acceptedAt);
@@ -115,6 +131,12 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     assert.equal(readFileSync(image.path).toString('base64'), png);
     assert.deepEqual(operations.filter(entry => entry.action === 'get_forward_msg').map(entry => Object.keys(entry.params)[0]),
       ['id', 'message_id', 'id', 'message_id']);
+    if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0) {
+      const voice = await mcp('qq_voice_view', { sequence, segment: 2 });
+      assert.equal(voice.durationMs, 100);
+      assert.match(voice.path, /voice\.wav$/);
+      assert.equal(operations.filter(entry => entry.action === 'get_record').length, 1);
+    }
 
     const panel = await mcp('inbox_panel', {});
     send(42, 'late entry');
@@ -122,6 +144,13 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     const confirmation = await mcp('inbox_ack', { revision: panel.revision });
     assert.equal(confirmation.acknowledged.length, 2);
     assert.deepEqual((await call(['inbox', 'panel'])).entries.map(entry => entry.preview), ['late entry']);
+    sockets[0].send(JSON.stringify({ post_type: 'message', message_type: 'group', self_id: 111, user_id: 222,
+      group_id: 333, message_id: 43, message: 'low priority' }));
+    await status(s => s.inbox?.messages === 4 && s.inbox.lowPriorityIntervalMs === null && s.inbox.nextLowAt === null);
+    const low = await call(['inbox', 'panel', '--priority', 'low', '--kind', 'group', '--peer', '333']);
+    assert.deepEqual(low.entries.map(entry => entry.preview), ['low priority']);
+    const bulk = await mcp('inbox_ack_scope', { through: low.through, priority: 'low', kind: 'group', peer: '333' });
+    assert.equal(bulk.acknowledgedCount, 1);
   } finally {
     try {
       if (owner.child.exitCode === null && owner.child.signalCode === null) {

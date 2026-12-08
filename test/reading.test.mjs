@@ -8,6 +8,7 @@ import test from 'node:test';
 import { Inbox } from '../dist/inbox.js';
 import { oneBotEvent } from '../dist/onebot.js';
 import { fetchQqImage, openQqImage } from '../dist/qq-image.js';
+import { prepareVoice, transcribeWav } from '../dist/qq-voice.js';
 
 const account = '111';
 const group = { account, kind: 'group', peer: '333' };
@@ -95,6 +96,84 @@ test('Inbox revisions preserve later messages and can be confirmed independently
   } finally { inbox.close(); }
 });
 
+test('mention pages stay on their boundary and ACK supports a chosen range and filtered backlog', () => {
+  const inbox = new Inbox(':memory:');
+  try {
+    for (let id = 1; id <= 420; id++) {
+      inbox.ingest(event(id, id % 10 === 0 ? '[CQ:at,qq=111] mention' : 'background'));
+    }
+    const filter = { source: 'onebot:111', kind: 'group', peer: '333', mentionsOnly: true };
+    const page = inbox.panel({ ...filter, limit: 2 });
+    assert.equal(page.total, 42);
+    assert.deepEqual(page.entries.map(row => row.sequence), [10, 20]);
+    assert.equal(page.entries[0].preview, undefined);
+    assert.equal(page.entries[0].qq.sender, '222');
+    assert.equal(typeof page.entries[0].time, 'number');
+    const appended = inbox.ingest(event(421, '[CQ:at,qq=111] later')).sequence;
+    assert.deepEqual(inbox.panel({ ...filter, limit: 2, cursor: page.nextCursor }).entries.map(row => row.sequence), [30, 40]);
+    const partial = { revision: page.revision, rangeFrom: 2, rangeTo: 2 };
+    const acknowledged = inbox.confirmPanel(partial);
+    assert.deepEqual(acknowledged.acknowledged, [20]);
+    assert.deepEqual(inbox.confirmPanel(partial), acknowledged);
+    assert.throws(() => inbox.confirmPanel({ revision: page.revision, sequences: [appended] }), /outside this revision/);
+    assert.deepEqual(inbox.confirmPanel({ revision: page.revision, indices: [1] }).acknowledged, [10]);
+    const batch = { ...filter, through: page.through };
+    const exact = inbox.confirmPanel({ sequences: [30, 100, 300] });
+    assert.deepEqual(exact.acknowledged, [30, 100, 300]);
+    assert.deepEqual(inbox.confirmPanel({ sequences: [30, 100, 300] }).alreadyHandled, [30, 100, 300]);
+    assert.throws(() => inbox.confirmPanel({ sequences: [40, 9999] }), /not an Inbox entry/);
+    assert.equal(inbox.confirmScope(batch).acknowledgedCount, 37);
+    assert.equal(inbox.confirmScope(batch).acknowledgedCount, 0);
+    assert.deepEqual(inbox.panel({ ...filter, limit: 20 }).entries.map(row => row.sequence), [appended]);
+    assert.equal(inbox.panel({ priority: 'low', limit: 2 }).total, 378);
+    assert.equal(inbox.history({ ...group, limit: 2 }).messages[0].sequence, appended);
+  } finally { inbox.close(); }
+});
+
+test('a low-priority digest waits two hours, carries an overflowing backlog and resumes its clock across restart', t => {
+  const root = mkdtempSync(join(tmpdir(), 'botmosire-digest-'));
+  const path = join(root, 'inbox.sqlite');
+  const start = Date.UTC(2026, 11, 8);
+  const window = 7_200_000;
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  let inbox = new Inbox(path);
+  try {
+    for (let i = 0; i < 45; i++) inbox.ingest(event(i + 1, 'low', 1000 + i));
+    assert.equal(inbox.status().nextLowAt, start + window);
+    assert.equal(inbox.offer(), null);
+    t.mock.timers.setTime(start + window - 1);
+    inbox.ingest(event(500, 'new background'));
+    inbox.ingest(event(501, '[CQ:at,qq=111] immediate'));
+    const urgent = inbox.offer();
+    assert.equal(urgent.messages[0].qq.messageId, '501');
+    inbox.accept(urgent.id);
+    inbox.finish(urgent.id);
+    assert.equal(inbox.offer(), null);
+    inbox.close();
+
+    inbox = new Inbox(path);
+    t.mock.timers.setTime(start + window);
+    assert.equal(inbox.offer(false), null);
+    const digest = inbox.offer();
+    assert.equal(digest.low.count, 46);
+    assert.equal(digest.low.conversations.length, 12);
+    assert.deepEqual(digest.messages, []);
+    assert.equal(inbox.panel({ batchId: digest.id, limit: 2 }).total, 46);
+    inbox.ingest(event(502, 'arrived after the digest was frozen'));
+    const acceptedAt = start + window + 500;
+    t.mock.timers.setTime(acceptedAt);
+    inbox.accept(digest.id);
+    inbox.finish(digest.id);
+    assert.equal(inbox.status().nextLowAt, acceptedAt + window);
+    assert.equal(inbox.offer(), null);
+    t.mock.timers.setTime(acceptedAt + window);
+    assert.equal(inbox.offer().low.count, 1);
+  } finally {
+    inbox.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('media materializes a checked image and reusable long-image slices', async t => {
   if (['ffmpeg', 'ffprobe'].some(command => spawnSync(command, ['-version'], { stdio: 'ignore' }).status !== 0)) {
     t.skip('ffmpeg and ffprobe are unavailable');
@@ -123,5 +202,33 @@ test('media materializes a checked image and reusable long-image slices', async 
     await assert.rejects(() => openQqImage(dir, 'first', 4, neverDownload), /unavailable/);
     assert.equal(await fetchQqImage('http://127.0.0.1/local', AbortSignal.timeout(1000)), undefined);
     assert.equal(await fetchQqImage('base64://dGVzdA==', AbortSignal.timeout(1000)), undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('voice is converted locally and the explicit ASR call uses multipart and real response fields', async t => {
+  if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status !== 0) {
+    t.skip('ffmpeg is unavailable');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'botmosire-voice-'));
+  try {
+    const input = join(dir, 'audio.ogg');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=600:duration=0.3',
+      '-c:a', 'libopus', input], { stdio: 'ignore' });
+    const signal = new AbortController().signal;
+    const file = await prepareVoice(dir, 'test-voice', async () => readFileSync(input), signal);
+    assert.equal(file.durationMs, 300);
+    assert.deepEqual(await prepareVoice(dir, 'test-voice', () => assert.fail('Voice should be cached'), signal), file);
+    const result = await transcribeWav(readFileSync(file.path), 'fixture-only', signal, async (url, init) => {
+      assert.equal(url, 'https://api.deepseek.com/v1/tools/asr');
+      assert.equal(init.headers.Authorization, 'Bearer fixture-only');
+      assert.equal(init.body.get('file').type, 'audio/wav');
+      assert.equal(init.body.get('file').name, 'voice.wav');
+      assert.deepEqual(Buffer.from(await init.body.get('file').arrayBuffer()), readFileSync(file.path));
+      return Response.json({ request_id: 'asr-1', text: '你好', duration_ms: 300 });
+    });
+    assert.deepEqual(result, { requestId: 'asr-1', text: '你好', durationMs: 300, language: undefined });
+    await assert.rejects(() => transcribeWav(readFileSync(file.path), 'fixture-only', signal,
+      async () => new Response('secret must stay private', { status: 401 })), /^Error: DeepSeek ASR returned HTTP 401$/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

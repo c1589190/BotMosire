@@ -14,8 +14,10 @@ export class WorkerProcess {
   ready = false;
   exited = false;
 
-  constructor(readonly role: Role, entry: string, dir: string, onExit: (child: WorkerProcess) => void, sessionId?: string) {
-    this.child = fork(entry, ['--data-dir', dir, '--worker', role, ...(sessionId ? [sessionId] : [])], {
+  constructor(readonly role: Role, entry: string, dir: string, onExit: (child: WorkerProcess) => void, sessionId?: string,
+    lowIntervalMs?: number | null) {
+    const options = lowIntervalMs === undefined ? [] : [lowIntervalMs === null ? 'off' : String(lowIntervalMs)];
+    this.child = fork(entry, ['--data-dir', dir, '--worker', role, sessionId ?? '', ...options], {
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
     const gone = () => {
@@ -47,7 +49,7 @@ export class WorkerProcess {
     if (!this.ready || !this.child.connected) return Promise.reject(new Error(`${this.role} is not ready`));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
-      const timeout = action === 'image' ? 30000 : action === 'forward' ? 11000 :
+      const timeout = action === 'transcribe' ? 64000 : action === 'image' || action === 'voice' ? 30000 : action === 'forward' ? 11000 :
         action === 'send' || action === 'directories' ? 5500 : 3000;
       const timer = setTimeout(() => settle(new Error(`${this.role} RPC timed out: ${action}`)), timeout);
       const settle: Pending['settle'] = (error, value) => {

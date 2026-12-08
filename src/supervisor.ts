@@ -6,9 +6,11 @@ import { WorkerProcess } from './child.js';
 import { requestPattern, validateCommand, type Command, type Reply } from './control.js';
 import { DshRuntime, type DshOptions } from './dsh.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
+import { defaultLowPriorityMs } from './inbox-schedule.js';
 import type { BoardMessage } from './message-board.js';
 import type { OneBot, QqTarget, SendResult } from './onebot.js';
 import { lock, privateDirectory, writeJson } from './local.js';
+import { readMaintenance, type Maintenance } from './upgrade.js';
 import { version } from './version.js';
 import { roles, type Role } from './worker.js';
 
@@ -34,9 +36,11 @@ class Supervisor {
   private dshBatch: Batch | null = null;
   private sourceStatus: ReturnType<OneBot['status']> | null = null;
   private readonly mediaRequests = new Set<Promise<void>>();
+  private maintenance: Maintenance | null = null;
 
   constructor(private readonly dir: string, private readonly entry: string, private readonly manual: boolean,
-    private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string) {
+    private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string,
+    private readonly lowIntervalMs: number | null = defaultLowPriorityMs) {
     this.channel = join(dir, `control-${this.instance}`);
     if (dshOptions) this.dsh = new DshRuntime(dir, dshOptions, entry);
   }
@@ -52,6 +56,7 @@ class Supervisor {
       this.saveStatus();
       while (!this.stopping) {
         try {
+          this.maintenance = readMaintenance(this.dir);
           this.startWorkers();
           await this.receiveCommands();
           if (!this.stopping && this.onebotConfig) await this.pollOneBot();
@@ -59,7 +64,9 @@ class Supervisor {
           if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
           const inbox = this.workers.get('inbox');
           this.inboxStatus = inbox?.ready ? await inbox.call<ReturnType<Inbox['status']>>('status') : null;
-          if (this.onebotConfig && this.inboxStatus?.queued) this.needsOffer = true;
+          const lowDue = this.inboxStatus?.nextLowAt;
+          if (this.inboxStatus?.immediateReady || (typeof lowDue === 'number' && lowDue <= Date.now() &&
+              (!this.dsh || this.dsh.report()?.busy === false))) this.needsOffer = true;
         } catch (error) {
           this.lastError = describe(error);
         }
@@ -94,7 +101,8 @@ class Supervisor {
         const count = Date.now() - exited.started > 5000 ? 1 : (this.failures.get(role) ?? 0) + 1;
         this.failures.set(role, count);
         this.retryAt.set(role, Date.now() + Math.min(2000, 100 * 2 ** Math.min(count, 5)));
-      }, role === 'inbox' ? this.dshOptions?.sessionId : role === 'source' ? this.onebotConfig : undefined);
+      }, role === 'inbox' ? this.dshOptions?.sessionId : role === 'source' ? this.onebotConfig : undefined,
+      role === 'inbox' ? this.lowIntervalMs : undefined);
       this.workers.set(role, worker);
     }
   }
@@ -113,7 +121,7 @@ class Supervisor {
       if (!this.manual) await this.finishBatch();
       return;
     }
-    if (!this.needsOffer) return;
+    if (!this.needsOffer || this.maintenance) return;
     const batch = await inbox.call<Batch | null>('offer');
     if (!batch) {
       this.needsOffer = false;
@@ -147,8 +155,11 @@ class Supervisor {
     const report = dsh.report();
     if (this.current?.generation !== report?.generation) this.current = null;
     if (!inbox?.ready || !report?.ready) return;
-    if (!this.dshBatch && this.needsOffer) {
-      this.dshBatch = await inbox.call<Batch | null>('offer');
+    if (!this.dshBatch && this.maintenance && this.inboxStatus?.active) {
+      this.dshBatch = await inbox.call<Batch | null>('active');
+    }
+    if (!this.dshBatch && !this.maintenance && this.needsOffer) {
+      this.dshBatch = await inbox.call<Batch | null>('offer', !report.busy);
       this.needsOffer = this.dshBatch !== null;
     }
     const batch = this.dshBatch;
@@ -174,6 +185,17 @@ class Supervisor {
 
   private async execute(command: Command): Promise<unknown> {
     switch (command[0]) {
+      case 'upgrade-reload-bridge': {
+        const report = this.dsh?.report();
+        const inbox = await this.worker('inbox').call<ReturnType<Inbox['status']>>('status');
+        if (!this.dsh || readMaintenance(this.dir)?.id !== command[1] ||
+            report?.ready !== true || report.busy || inbox.active || this.mediaRequests.size) {
+          throw new Error('DSH bridge reload requires an idle maintenance window');
+        }
+        await this.dsh.restartBridge();
+        this.needsOffer = true;
+        return { restarted: true };
+      }
       case 'publish': {
         const [, id, text] = command;
         const event = await this.worker('source').call<SourceEvent>('event', { id, text });
@@ -201,12 +223,16 @@ class Supervisor {
         return this.worker('inbox').call('panel', command[1]);
       case 'inbox-ack':
         return this.worker('inbox').call('panel-ack', command[1]);
+      case 'inbox-ack-scope':
+        return this.worker('inbox').call('panel-ack-scope', command[1]);
       case 'qq-image':
-      case 'qq-forward': {
+      case 'qq-forward':
+      case 'qq-voice':
+      case 'qq-transcribe': {
         if (!this.onebotConfig) throw new Error('OneBot is not configured');
         const query = command[1];
         const message = await this.worker('inbox').call<BoardMessage>('qq-message', query.sequence);
-        return this.worker('source').call(command[0] === 'qq-image' ? 'image' : 'forward', { message, query });
+        return this.worker('source').call(command[0].slice(3), { message, query });
       }
       case 'qq-directories':
         if (!this.onebotConfig) throw new Error('OneBot is not configured');
@@ -283,7 +309,7 @@ class Supervisor {
       rmSync(path, { force: true });
       try {
         const command = validateCommand(JSON.parse(raw));
-        if (command[0] === 'qq-image' || command[0] === 'qq-forward') {
+        if (command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
           if (this.mediaRequests.size >= 2) throw new Error('QQ media reader is busy. Retry shortly.');
           const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
           this.mediaRequests.add(operation);
@@ -316,6 +342,8 @@ class Supervisor {
     }));
     const status = {
       version,
+      maintenance: this.maintenance && { id: this.maintenance.id, draining: !!this.inboxStatus?.active ||
+        this.dsh?.report()?.busy !== false || this.mediaRequests.size > 0 },
       instance: this.instance,
       state: this.stopping ? 'stopped' : 'running',
       pid: process.pid,
@@ -334,6 +362,7 @@ class Supervisor {
   }
 }
 
-export async function supervise(dir: string, entry: string, manual: boolean, dsh?: DshOptions, onebotConfig?: string): Promise<void> {
-  await new Supervisor(dir, entry, manual, dsh, onebotConfig).run();
+export async function supervise(dir: string, entry: string, manual: boolean, dsh?: DshOptions, onebotConfig?: string,
+  lowIntervalMs?: number | null): Promise<void> {
+  await new Supervisor(dir, entry, manual, dsh, onebotConfig, lowIntervalMs).run();
 }

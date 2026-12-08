@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import WebSocket from 'ws';
-import type { ForwardQuery, ImageQuery } from './control.js';
+import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
 import type { SourceEvent } from './inbox.js';
 import type { BoardMessage } from './message-board.js';
 import { fetchQqImage, openQqImage } from './qq-image.js';
+import { fetchQqVoice, prepareVoice, transcribeVoice } from './qq-voice.js';
 
 type Data = Record<string, unknown>;
 export interface QqTarget { account: string; kind: 'private' | 'group'; peer: string }
@@ -14,6 +15,7 @@ export interface QqMessage extends QqTarget {
   segments: { type: string; data: Data }[];
   mentioned: boolean;
   replyId?: string;
+  sentAt?: number;
 }
 interface Config {
   url: string;
@@ -95,11 +97,13 @@ export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceE
   const segments = segmentsOf(frame.message ?? frame.raw_message);
   const mentioned = segments.some(s => s.type === 'at' && qqId(s.data.qq) === account);
   const replyId = qqId(segments.find(s => s.type === 'reply')?.data.id, true);
+  const sentAt = typeof frame.time === 'number' && frame.time > 0 && Number.isSafeInteger(frame.time * 1000) ? frame.time * 1000 : undefined;
   return {
     source: 'onebot:' + account, id: [kind, peer, messageId].join(':'),
     text: segmentText(segments, 16000),
-    qq: { account, kind, peer, sender, messageId, segments, mentioned, replyId },
+    qq: { account, kind, peer, sender, messageId, segments, mentioned, replyId, sentAt },
     wake: kind === 'private' || mentioned, readyAt: Date.now() + (mentioned ? 0 : settleMs),
+    priority: kind === 'group' && !mentioned ? 'low' : undefined,
   };
 }
 
@@ -138,6 +142,7 @@ export class OneBot {
   private readonly pending = new Map<string, Pending>();
   private readonly queue: SourceEvent[] = [];
   private readonly stoppingSignal = new AbortController();
+  private readonly transcriptions = new Map<string, ReturnType<typeof transcribeVoice>>();
   private account?: string;
   private stopping = false;
   private failures = 0;
@@ -154,7 +159,7 @@ export class OneBot {
   private connect(): void {
     const socket = new WebSocket(this.config.url, {
       headers: this.config.token ? { Authorization: 'Bearer ' + this.config.token } : undefined,
-      handshakeTimeout: 5000, maxPayload: 1024 * 1024,
+      handshakeTimeout: 5000, maxPayload: 12 * 1024 * 1024,
     });
     this.ws = socket;
     let heartbeat: NodeJS.Timeout | undefined;
@@ -288,13 +293,8 @@ export class OneBot {
       const stored = await fetchQqImage(segment.data.url ?? segment.data.file, deadline);
       if (stored) return stored;
       if (query.node === undefined && !deadline.aborted) {
-        const refreshed = await this.readAction('get_msg', { message_id: numericId(qq.messageId) });
-        const sameId = refreshed.message_id === undefined || qqId(refreshed.message_id, true) === qq.messageId;
-        const sameKind = refreshed.message_type === undefined || refreshed.message_type === qq.kind;
-        const peer = qq.kind === 'group' ? refreshed.group_id : refreshed.user_id ?? object(refreshed.sender).user_id;
-        const samePeer = peer === undefined || qqId(peer) === qq.peer;
-        const candidate = segmentsOf(refreshed.message ?? refreshed.raw_message)[query.segment];
-        if (sameId && sameKind && samePeer && candidate?.type === 'image') {
+        const candidate = await this.refreshSegment(qq, query.segment);
+        if (candidate?.type === 'image') {
           const image = await fetchQqImage(candidate.data.url ?? candidate.data.file, deadline);
           if (image) return image;
         }
@@ -305,6 +305,48 @@ export class OneBot {
         return fetchQqImage(file.url ?? content ?? file.file, deadline);
       }
     }, this.stoppingSignal.signal);
+  }
+
+  async voice(dir: string, message: BoardMessage, query: VoiceQuery, transcribe: boolean) {
+    const qq = message.qq;
+    this.assertReadable(qq);
+    const segment = qq.segments[query.segment];
+    if (segment?.type !== 'record') throw new Error('Selected QQ segment is not a voice message');
+    const locator = `voice:${message.sequence}:${query.segment}`;
+    const signal = this.stoppingSignal.signal;
+    const prepare = () => prepareVoice(dir, locator, async () => {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(16500)]);
+      const file = segment.data.file;
+      if (typeof file === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.+~-]{0,511}$/.test(file)) {
+        const result = await this.readAction('get_record', { file, out_format: 'wav' });
+        if (typeof result.base64 === 'string') {
+          const bytes = await fetchQqVoice(result.base64.startsWith('base64://') ? result.base64 : `base64://${result.base64}`, deadline);
+          if (bytes) return bytes;
+        }
+        const bytes = await fetchQqVoice(result.url ?? result.file, deadline);
+        if (bytes) return bytes;
+      }
+      const stored = await fetchQqVoice(segment.data.url ?? file, deadline);
+      if (stored || deadline.aborted) return stored;
+      const refreshed = await this.refreshSegment(qq, query.segment);
+      if (refreshed?.type === 'record') return fetchQqVoice(refreshed.data.url ?? refreshed.data.file, deadline);
+    }, signal);
+    if (!transcribe) return prepare();
+    const pending = this.transcriptions.get(locator);
+    if (pending) return pending;
+    const operation = prepare().then(voice => transcribeVoice(voice, signal));
+    this.transcriptions.set(locator, operation);
+    try { return await operation; }
+    finally { this.transcriptions.delete(locator); }
+  }
+
+  private async refreshSegment(qq: QqMessage, segment: number) {
+    const message = await this.readAction('get_msg', { message_id: numericId(qq.messageId) });
+    const peer = qq.kind === 'group' ? message.group_id : message.user_id ?? object(message.sender).user_id;
+    if ((message.message_id !== undefined && qqId(message.message_id, true) !== qq.messageId) ||
+        (message.message_type !== undefined && message.message_type !== qq.kind) ||
+        (peer !== undefined && qqId(peer) !== qq.peer)) return;
+    return segmentsOf(message.message ?? message.raw_message)[segment];
   }
 
   private assertReadable(target: QqTarget): void {

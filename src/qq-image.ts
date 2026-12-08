@@ -1,20 +1,12 @@
-import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
 import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { privateDirectory, writeJson } from './local.js';
+import { fetchQqMedia, runMediaTool } from './qq-media-io.js';
 
 const byteLimit = 12 * 1024 * 1024;
 const sliceHeight = 1600;
 const overlap = 48;
-
-function mediaUrl(value: unknown): URL | undefined {
-  if (typeof value !== 'string' || !URL.canParse(value)) return;
-  const url = new URL(value);
-  const hostAllowed = /(^|\.)qpic\.cn$/.test(url.hostname) || /^multimedia\.nt\.qq\.com(\.cn)?$/.test(url.hostname);
-  if (hostAllowed && (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password && !url.port) return url;
-}
 
 function fileFormat(data: Buffer): string | undefined {
   if (data.length < 12) return;
@@ -25,46 +17,8 @@ function fileFormat(data: Buffer): string | undefined {
 }
 
 export async function fetchQqImage(value: unknown, deadline: AbortSignal): Promise<Buffer | undefined> {
-  if (typeof value === 'string' && value.startsWith('base64://')) {
-    const encoded = value.slice(9);
-    if (encoded.length > Math.ceil(byteLimit / 3) * 4 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(encoded)) return;
-    const bytes = Buffer.from(encoded, 'base64');
-    return bytes.length <= byteLimit && fileFormat(bytes) ? bytes : undefined;
-  }
-  let url = mediaUrl(value);
-  const signal = AbortSignal.any([deadline, AbortSignal.timeout(4500)]);
-  try {
-    for (let redirects = 0; url && redirects < 3; redirects++) {
-      const response = await fetch(url, { redirect: 'manual', signal });
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        await response.body?.cancel();
-        url = location ? mediaUrl(new URL(location, url).href) : undefined;
-        continue;
-      }
-      if (!response.ok || !response.body || Number(response.headers.get('content-length')) > byteLimit) {
-        await response.body?.cancel();
-        return;
-      }
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let length = 0;
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        length += chunk.value.byteLength;
-        if (length > byteLimit) {
-          await reader.cancel();
-          return;
-        }
-        chunks.push(chunk.value);
-      }
-      const bytes = Buffer.concat(chunks, length);
-      return fileFormat(bytes) ? bytes : undefined;
-    }
-  } catch {
-    // A stored QQ media URL may expire. The source can try a fresh URL.
-  }
+  const bytes = await fetchQqMedia(value, deadline, byteLimit);
+  return bytes && fileFormat(bytes) ? bytes : undefined;
 }
 
 interface ImageRecord {
@@ -75,17 +29,11 @@ interface ImageRecord {
   splitUnavailable?: string;
 }
 
-async function runImageTool(command: string, args: string[], timeout: number, signal?: AbortSignal, stdout: number | 'ignore' = 'ignore') {
-  const child = spawn(command, args, { signal, timeout, killSignal: 'SIGKILL', stdio: ['ignore', stdout, 'ignore'] });
-  const [code] = await once(child, 'exit');
-  if (code !== 0) throw new Error(`${command} could not process the image`);
-}
-
 async function dimensions(path: string, signal?: AbortSignal): Promise<Pick<ImageRecord, 'width' | 'height'>> {
   const probe = `${path}.${randomUUID()}.json`;
   const fd = openSync(probe, 'wx', 0o600);
   try {
-    await runImageTool('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file,pipe',
+    await runMediaTool('ffprobe', ['-v', 'error', '-protocol_whitelist', 'file,pipe',
       '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'json', path], 2500, signal, fd);
     const stream = (JSON.parse(readFileSync(probe, 'utf8')) as { streams?: { width: number; height: number }[] }).streams?.[0];
     if (!stream || !Number.isInteger(stream.width) || !Number.isInteger(stream.height) || stream.width <= 0 || stream.height <= 0) {
@@ -140,7 +88,7 @@ export async function openQqImage(root: string, locator: string, part: number | 
     const h = Math.min(sliceHeight, record.height - y);
     const temp = join(dir, randomUUID() + '.png');
     try {
-      await runImageTool('ffmpeg', ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-threads', '1',
+      await runMediaTool('ffmpeg', ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-threads', '1',
         '-i', record.path, '-filter_threads', '1', '-vf', `crop=iw:${h}:0:${y}:exact=1`, '-threads', '1', '-frames:v', '1', temp],
       6000, signal);
       renameSync(temp, path);

@@ -5,6 +5,7 @@ import { readStatus, submit, validateCommand } from './control.js';
 import { runDebug } from './debug-cli.js';
 import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
+import { runUpgrade } from './upgrade.js';
 import { version } from './version.js';
 import { roles, runWorker, type Role } from './worker.js';
 
@@ -13,15 +14,20 @@ botmosire --version
 botmosire [--data-dir DIR] run [--manual-agent]
 botmosire [--data-dir DIR] run --dsh-session ID [--dsh-home DIR] [--dsh-profile NAME] [--dsh-port PORT]
 botmosire [--data-dir DIR] status
+botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
-botmosire [--data-dir DIR] inbox panel [LIMIT] | ack REVISION
-botmosire [--data-dir DIR] run --onebot-config FILE [DSH options]
+botmosire [--data-dir DIR] inbox panel [LIMIT] [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions] [--cursor CURSOR]
+botmosire [--data-dir DIR] inbox ack REVISION [--sequences LIST] [--indices LIST] [--range-from N] [--range-to N]
+botmosire [--data-dir DIR] inbox ack --sequences LIST
+botmosire [--data-dir DIR] inbox ack-scope --through SEQUENCE [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions]
+botmosire [--data-dir DIR] run --onebot-config FILE [--low-priority-interval SECONDS|off] [DSH options]
 botmosire [--data-dir DIR] qq recent [LIMIT] | directories | reply OPERATION SEQUENCE TEXT | send OPERATION private|group PEER TEXT
 botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N]
 botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT]
 botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N]
 botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N]
+botmosire [--data-dir DIR] qq voice SEQUENCE SEGMENT | transcribe SEQUENCE SEGMENT
 botmosire [--data-dir DIR] mock publish EVENT_ID MESSAGE
 botmosire [--data-dir DIR] mock tool mock.info
 botmosire [--data-dir DIR] mock agent-start | agent-stop | finish
@@ -47,6 +53,9 @@ function qqCommand(action: string, args: string[]): unknown[] {
       imageSegment: optionalNumber(values['image-segment']), offset: optionalNumber(values.offset), limit: optionalNumber(values.limit) }];
   }
   if (action === 'recent' && args.length <= 1) return ['qq-recent', Number(args[0] ?? 10)];
+  if ((action === 'voice' || action === 'transcribe') && args.length === 2) {
+    return [`qq-${action}`, { sequence: Number(args[0]), segment: Number(args[1]) }];
+  }
   if (action === 'quote' && args.length <= 2) return ['qq-quote', Number(args[0]), Number(args[1] ?? 3)];
   if (action === 'reply' && args.length === 3) return ['qq-reply', args[0], Number(args[1]), args[2]];
   return [`qq-${action}`, ...args];
@@ -54,6 +63,31 @@ function qqCommand(action: string, args: string[]): unknown[] {
 
 function optionalNumber(value: unknown): number | undefined {
   return value === undefined ? undefined : Number(value);
+}
+
+function inboxCommand(action: string, args: string[]): unknown[] {
+  if (action === 'ack') {
+    const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
+      indices: { type: 'string' }, sequences: { type: 'string' }, 'range-from': { type: 'string' }, 'range-to': { type: 'string' },
+    } });
+    if (positionals.length > 1 || (!positionals.length && values.sequences === undefined)) {
+      throw new Error('Expected inbox ack REVISION or inbox ack --sequences LIST');
+    }
+    return ['inbox-ack', { revision: positionals[0], indices: values.indices?.split(',').map(Number),
+      sequences: values.sequences?.split(',').map(Number), rangeFrom: optionalNumber(values['range-from']),
+      rangeTo: optionalNumber(values['range-to']) }];
+  }
+  if (action !== 'panel' && action !== 'ack-scope') throw new Error('Expected inbox panel, ack, or ack-scope');
+  const { positionals, values } = parseArgs({ args, allowPositionals: action === 'panel', options: {
+    source: { type: 'string' }, kind: { type: 'string' }, peer: { type: 'string' }, batch: { type: 'string' },
+    priority: { type: 'string' }, mentions: { type: 'boolean' },
+    cursor: { type: 'string' }, through: { type: 'string' },
+  } });
+  const filter = { source: values.source, kind: values.kind, peer: values.peer, batchId: values.batch,
+    priority: values.priority, mentionsOnly: values.mentions };
+  if (action === 'ack-scope' && values.cursor === undefined) return ['inbox-ack-scope', { ...filter, through: optionalNumber(values.through) }];
+  if (action !== 'panel' || positionals.length > 1 || values.through !== undefined) throw new Error('Invalid Inbox panel or bulk confirmation options');
+  return ['inbox-panel', { ...filter, limit: optionalNumber(positionals[0]), cursor: values.cursor }];
 }
 
 async function main(args: string[]): Promise<void> {
@@ -74,14 +108,14 @@ async function main(args: string[]): Promise<void> {
   }
   const [action, arg] = args;
   if (action === '--worker' && process.send && roles.includes(arg as Role)) {
-    runWorker(arg as Role, dir, args[2]);
+    runWorker(arg as Role, dir, args[2], args[3]);
     return;
   }
   if (action === 'run') {
     const { values } = parseArgs({ args: args.slice(1), options: {
       'manual-agent': { type: 'boolean' }, 'dsh-session': { type: 'string' },
       'dsh-home': { type: 'string' }, 'dsh-profile': { type: 'string' }, 'dsh-port': { type: 'string' },
-      'onebot-config': { type: 'string' },
+      'onebot-config': { type: 'string' }, 'low-priority-interval': { type: 'string' },
     } });
     const sessionId = values['dsh-session'];
     const port = Number(values['dsh-port'] ?? 3080);
@@ -95,9 +129,13 @@ async function main(args: string[]): Promise<void> {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(profile) || !Number.isInteger(port) || port < 0 || port > 65535) {
       throw new Error('Invalid DSH profile or port');
     }
+    const lowInterval = values['low-priority-interval'];
+    const lowIntervalMs = lowInterval === 'off' ? null : lowInterval === undefined ? undefined : Number(lowInterval) * 1000;
+    if (typeof lowIntervalMs === 'number' && (!/^\d+$/.test(lowInterval ?? '') ||
+        !Number.isSafeInteger(Date.now() + lowIntervalMs))) throw new Error('Invalid low-priority interval');
     await supervise(dir, process.argv[1], values['manual-agent'] === true, sessionId ? {
       sessionId, profile, port, home: resolve(values['dsh-home'] ?? resolve(dir, 'dsh-home')),
-    } : undefined, values['onebot-config'] ? resolve(values['onebot-config']) : undefined);
+    } : undefined, values['onebot-config'] ? resolve(values['onebot-config']) : undefined, lowIntervalMs);
     return;
   }
   if (action === '--mcp-stdio' && args.length === 1) {
@@ -112,12 +150,20 @@ async function main(args: string[]): Promise<void> {
     console.log(JSON.stringify(await runDebug(dir, args.slice(1)), null, 2));
     return;
   }
+  if (action === 'upgrade') {
+    console.log(JSON.stringify(await runUpgrade(dir, args.slice(1)), null, 2));
+    return;
+  }
+  if (action === '--reload-upgrade-bridge' && args.length === 2) {
+    console.log(JSON.stringify(await submit(dir, validateCommand(['upgrade-reload-bridge', arg]))));
+    return;
+  }
   if (action === 'mock') {
     console.log(JSON.stringify(await submit(dir, validateCommand(args.slice(1))), null, 2));
     return;
   }
-  if (action === 'inbox' && (arg === 'panel' || arg === 'ack') && args.length <= 3) {
-    const input = arg === 'panel' ? ['inbox-panel', Number(args[2] ?? 20)] : ['inbox-ack', args[2]];
+  if (action === 'inbox' && arg) {
+    const input = inboxCommand(arg, args.slice(2));
     console.log(JSON.stringify(await submit(dir, validateCommand(input)), null, 2));
     return;
   }
