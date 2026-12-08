@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -112,14 +113,22 @@ test('DSH bridge defers busy sessions, reconciles intents, and registers stdio M
 
     await run([cli, '--data-dir', runtime, 'mock', 'publish', 'second', 'cancel this turn']);
     await statusWhen(s => s.inbox?.active?.acceptedAt && s.inbox.completed === 1);
+    const pause = join(runtime, 'maintenance.json');
+    const maintenanceId = randomUUID();
+    writeFileSync(pause, JSON.stringify({ id: maintenanceId, until: Date.now() + 20000 }));
+    await statusWhen(s => s.maintenance?.id === maintenanceId && s.maintenance.draining);
+    await run([cli, '--data-dir', runtime, 'mock', 'publish', 'third', 'uncertain batch']);
     const cancel = JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'harness_cancel' } });
     const response = JSON.parse(await run(args, cancel + '\n'));
     assert.deepEqual(JSON.parse(response.result.content[0].text), { requested: true });
-    const canceled = await statusWhen(s => s.inbox?.completed === 2);
+    const canceled = await statusWhen(s => s.inbox?.completed === 2 && s.maintenance?.draining === false);
     assert.equal(canceled.inbox.lastFinished.outcome, 'aborted');
+    assert.equal(canceled.inbox.queued, 1);
+    assert.equal(canceled.inbox.active, null);
 
     writeFileSync(busy, '');
-    await run([cli, '--data-dir', runtime, 'mock', 'publish', 'third', 'uncertain batch']);
+    await statusWhen(s => s.processes.agent?.report?.busy);
+    rmSync(pause);
     const pending = await statusWhen(s => s.inbox?.active && s.inbox.completed === 2);
     const saved = JSON.parse(readFileSync(events, 'utf8'));
     writeFileSync(join(runtime, 'dsh-intents', pending.inbox.active.id + '.json'), JSON.stringify({ floor: saved.length }));
