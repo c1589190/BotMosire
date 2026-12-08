@@ -94,3 +94,29 @@ npm run botmosire -- --data-dir .botmosire/web-runtime qq reply req-1 42 '收到
 私聊、群里点名以及群内引用该实例已确认发出的消息会唤醒 Agent。普通群消息保存在 Inbox，可通过 `qq_recent` 查询。Agent 用 MCP `qq_reply` 携带 Inbox 序号回复原会话。`qq_directories` 返回好友和群的数量。每次发送使用唯一操作 ID。查询上次结果时重复同一 ID、会话与正文。`UNKNOWN` 表示服务回执缺失，需查证实际消息后再决定是否另行发送。
 
 真实私聊、群聊、DSH Web 和故障恢复的结果见 [OneBot 真机验收](docs/onebot-live-acceptance.md)。
+
+### 查看待办与会话历史
+
+使用同一个 `--data-dir` 查询运行中的实例。`inbox panel` 按来源和会话摘要待办，并优先给出直接点名。用返回的 `revision` 确认这次看到的条目，之后到达的消息继续排队。版本冲突时重新读取面板。
+
+```bash
+node dist/cli.js --data-dir .botmosire/web-runtime inbox panel 20
+node dist/cli.js --data-dir .botmosire/web-runtime inbox ack REVISION
+node dist/cli.js --data-dir .botmosire/web-runtime qq history ACCOUNT group GROUP --limit 10
+node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
+```
+
+历史包含本实例保存的入站消息和已确认发送的文本。默认从最新开始。翻页用 `--before` 和上一页的 `nextCursor`，按升序读取用 `--after`。引用查询在同一账号和会话里定位原消息，返回其前后的消息。升级时补录的旧发送回执按本地补录顺序排列。Agent 可用 `inbox_panel`、`inbox_ack`、`qq_history` 和 `qq_quote` 执行同样的操作。
+
+### 打开 QQ 图片与合并转发
+
+用 Inbox 或历史里的消息序号和附件下标打开图片。附件、转发节点和节点中的图片段从 `0` 开始编号，长图分片从 `1` 开始。
+
+```bash
+node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT
+node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT --part 2
+node dist/cli.js --data-dir .botmosire/web-runtime qq forward SEQUENCE SEGMENT --limit 10
+node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT --node INDEX --image-segment INDEX
+```
+
+Agent 对应使用 `qq_media_view` 和 `qq_forward_view`，拿到图片 `path` 后用 DSH 的 `read_image` 打开。图片存入私有运行目录的 `media/`，分片需要 `ffmpeg` 和 `ffprobe`。支持 OneBot 返回图片数据或 QQ CDN 下载地址。跨机器部署时，provider 返回的本地文件路径无法直接打开。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)

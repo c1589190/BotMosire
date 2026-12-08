@@ -1,6 +1,8 @@
 import { join } from 'node:path';
 import { Inbox, type Batch, type SourceEvent } from './inbox.js';
+import type { ForwardQuery, ImageQuery } from './control.js';
 import { lock } from './local.js';
+import type { BoardMessage, HistoryQuery } from './message-board.js';
 import { OneBot, type QqTarget, type SendResult } from './onebot.js';
 
 export const roles = ['inbox', 'source', 'agent'] as const;
@@ -28,6 +30,14 @@ export function runWorker(role: Role, dir: string, sessionId?: string): void {
         }
         case 'status': return inbox.status();
         case 'recent': return inbox.recent(Number(payload));
+        case 'history': return inbox.history(payload as HistoryQuery);
+        case 'quote': {
+          const [sequence, context] = payload as [number, number];
+          return inbox.quote(sequence, context);
+        }
+        case 'qq-message': return inbox.qqMessage(Number(payload));
+        case 'panel': return inbox.panel(Number(payload));
+        case 'panel-ack': return inbox.confirmPanel(String(payload));
         case 'debug-ask': {
           const [requestId, question, timeout] = payload as [string, string, number];
           return inbox.askDebug(requestId, question, timeout);
@@ -55,6 +65,14 @@ export function runWorker(role: Role, dir: string, sessionId?: string): void {
         if (action === 'events') return onebot.events();
         if (action === 'confirm-events') return onebot.confirm(Number(payload));
         if (action === 'directories') return onebot.directories();
+        if (action === 'image') {
+          const { message, query } = payload as { message: BoardMessage; query: ImageQuery };
+          return onebot.image(dir, message, query);
+        }
+        if (action === 'forward') {
+          const { message, query } = payload as { message: BoardMessage; query: ForwardQuery };
+          return onebot.forward(message, query);
+        }
         if (action === 'send') {
           const request = payload as { target: QqTarget; text: string };
           return onebot.send(request.target, request.text);

@@ -188,7 +188,10 @@ export function apply(ctx: Context, config: Config): void {
           ? JSON.stringify({ source: 'debug', requestId: offer.debug.requestId, question: offer.messages[0].text,
             instructions: 'Answer this operator question by calling the BotMosire MCP tool debug_reply with this requestId and your answer as text.' })
           : offer.messages.map(event => JSON.stringify({ source: event.source, id: event.id, sequence: event.sequence, text: event.text,
-            qq: event.qq && { kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender, mentioned: event.qq.mentioned, replyId: event.qq.replyId } })).join('\n');
+            qq: event.qq && { account: event.qq.account, kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender,
+              mentioned: event.qq.mentioned, replyId: event.qq.replyId,
+              attachments: event.qq.segments.flatMap((entry, segment) =>
+                entry.type === 'image' || entry.type === 'forward' ? [{ segment, type: entry.type }] : []) } })).join('\n');
         agent.followup({
           id: `botmosire-${offer.id}`, role: 'user',
           content: [{ type: 'text', text }],

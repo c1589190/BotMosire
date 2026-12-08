@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { debugSource, findDebug, type DebugRequest } from './debug.js';
+import { readPanel, confirmPanel } from './inbox-panel.js';
+import { readHistory, readQuote, readQqMessage, type HistoryQuery } from './message-board.js';
 import type { QqMessage, QqTarget, SendResult } from './onebot.js';
 
 export interface SourceEvent {
@@ -11,6 +13,7 @@ export interface SourceEvent {
   qq?: QqMessage;
   wake?: boolean;
   readyAt?: number;
+  direction?: 'outbound';
 }
 
 export interface Outbound {
@@ -58,6 +61,11 @@ export class Inbox {
         UNIQUE (source, event_id)
       );
       CREATE INDEX IF NOT EXISTS messages_by_batch ON messages(batch_id, sequence);
+      CREATE TABLE IF NOT EXISTS inbox_revisions (
+        revision TEXT PRIMARY KEY NOT NULL,
+        sequences TEXT UNIQUE NOT NULL,
+        acknowledged_at TEXT
+      );
       CREATE TABLE IF NOT EXISTS debug_requests (
         request_id TEXT PRIMARY KEY NOT NULL,
         sequence INTEGER NOT NULL UNIQUE REFERENCES messages(sequence),
@@ -83,10 +91,19 @@ export class Inbox {
       this.db.exec('ALTER TABLE batches ADD COLUMN outcome TEXT');
     }
     const columns = this.db.prepare('PRAGMA table_info(messages)').all();
-    for (const [name, type] of [['qq', 'TEXT'], ['notify', 'INTEGER NOT NULL DEFAULT 1'], ['ready_at', 'INTEGER NOT NULL DEFAULT 0']]) {
+    for (const [name, type] of [['qq', 'TEXT'], ['notify', 'INTEGER NOT NULL DEFAULT 1'], ['ready_at', 'INTEGER NOT NULL DEFAULT 0'],
+      ['direction', "TEXT NOT NULL DEFAULT 'inbound'"], ['handled_at', 'TEXT']]) {
       if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
     }
+    if (!this.db.prepare('PRAGMA table_info(qq_outbound)').all().some(column => column.name === 'message_sequence')) {
+      this.db.exec('ALTER TABLE qq_outbound ADD COLUMN message_sequence INTEGER REFERENCES messages(sequence)');
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS messages_by_qq_conversation ON messages (
+      json_extract(qq, '$.account'), json_extract(qq, '$.kind'), json_extract(qq, '$.peer'), sequence
+    ) WHERE qq IS NOT NULL`);
     this.db.exec("UPDATE qq_outbound SET status = 'UNKNOWN' WHERE status = 'PENDING'");
+    const unindexed = this.db.prepare("SELECT operation FROM qq_outbound WHERE status = 'SENT' AND message_id IS NOT NULL AND message_sequence IS NULL ORDER BY rowid");
+    for (const row of unindexed.all()) this.indexSent(this.outbound(String(row.operation)));
   }
 
   ingest(event: SourceEvent): { sequence: number; duplicate: boolean } {
@@ -98,9 +115,10 @@ export class Inbox {
         .get(target, replyId);
     }
     const inserted = this.db.prepare(`
-      INSERT INTO messages (source, event_id, body, qq, notify, ready_at) VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (source, event_id) DO NOTHING RETURNING sequence
-    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(wake), event.readyAt ?? 0);
+    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(wake), event.readyAt ?? 0,
+      event.direction ?? 'inbound');
     if (inserted) return { sequence: Number(inserted.sequence), duplicate: false };
 
     const existing = this.db.prepare('SELECT sequence FROM messages WHERE source = ? AND event_id = ?')
@@ -161,7 +179,7 @@ export class Inbox {
       const now = Date.now();
       const question = this.db.prepare(`SELECT m.sequence FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
         WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL ORDER BY m.sequence LIMIT 1`).get(now);
-      const ordinary = `SELECT sequence FROM messages WHERE batch_id IS NULL AND source <> ? AND notify = 1 AND ready_at <= ?
+      const ordinary = `SELECT sequence FROM messages WHERE batch_id IS NULL AND handled_at IS NULL AND source <> ? AND notify = 1 AND ready_at <= ?
         ORDER BY sequence LIMIT 20`;
       if (question || this.db.prepare(ordinary).get(debugSource, now)) {
         this.db.prepare('INSERT INTO batches (id, binding) VALUES (?, 1)').run(id);
@@ -224,7 +242,7 @@ export class Inbox {
   status() {
     const row = this.db.prepare(`
       SELECT (SELECT COUNT(*) FROM messages) AS messages,
-        (SELECT COUNT(*) FROM messages WHERE batch_id IS NULL AND notify = 1 AND source <> ?) +
+        (SELECT COUNT(*) FROM messages WHERE batch_id IS NULL AND handled_at IS NULL AND notify = 1 AND source <> ?) +
         (SELECT COUNT(*) FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
           WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL) AS queued
     `).get(debugSource, Date.now());
@@ -246,8 +264,14 @@ export class Inbox {
 
   recent(limit: number): SourceEvent[] {
     return this.db.prepare(`SELECT sequence, source, event_id AS id, body AS text, qq FROM messages
-      WHERE source <> ? ORDER BY sequence DESC LIMIT ?`).all(debugSource, limit).map(row => this.message(row));
+      WHERE source <> ? AND direction = 'inbound' ORDER BY sequence DESC LIMIT ?`).all(debugSource, limit).map(row => this.message(row));
   }
+
+  history(query: HistoryQuery) { return readHistory(this.db, query); }
+  quote(sequence: number, context: number) { return readQuote(this.db, sequence, context); }
+  qqMessage(sequence: number) { return readQqMessage(this.db, sequence); }
+  panel(limit: number) { return readPanel(this.db, limit); }
+  confirmPanel(revision: string) { return confirmPanel(this.db, revision); }
 
   target(sequence: number): QqTarget {
     const row = this.db.prepare('SELECT qq FROM messages WHERE sequence = ?').get(sequence);
@@ -266,9 +290,30 @@ export class Inbox {
   }
 
   finishSend(operation: string, result: SendResult): Outbound {
-    this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ? WHERE operation = ? AND status = 'PENDING'`)
-      .run(result.status, result.messageId ?? null, operation);
-    return this.outbound(operation);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updated = this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ? WHERE operation = ? AND status = 'PENDING'`)
+        .run(result.status, result.messageId ?? null, operation);
+      const record = this.outbound(operation);
+      if (updated.changes) this.indexSent(record);
+      this.db.exec('COMMIT');
+      return record;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private indexSent(record: Outbound): void {
+    if (record.status !== 'SENT' || !record.messageId) return;
+    const { account, kind, peer } = record.target;
+    const event = this.ingest({
+      source: `onebot:${account}`, id: `${kind}:${peer}:${record.messageId}`, text: record.text,
+      direction: 'outbound', wake: false,
+      qq: { ...record.target, sender: account, messageId: record.messageId, mentioned: false,
+        segments: [{ type: 'text', data: { text: record.text } }] },
+    });
+    this.db.prepare('UPDATE qq_outbound SET message_sequence = ? WHERE operation = ?').run(event.sequence, record.operation);
   }
 
   lookupSend(operation: string): Outbound | null {

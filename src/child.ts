@@ -47,8 +47,9 @@ export class WorkerProcess {
     if (!this.ready || !this.child.connected) return Promise.reject(new Error(`${this.role} is not ready`));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => settle(new Error(`${this.role} RPC timed out: ${action}`)),
-        action === 'send' || action === 'directories' ? 5500 : 3000);
+      const timeout = action === 'image' ? 30000 : action === 'forward' ? 11000 :
+        action === 'send' || action === 'directories' ? 5500 : 3000;
+      const timer = setTimeout(() => settle(new Error(`${this.role} RPC timed out: ${action}`)), timeout);
       const settle: Pending['settle'] = (error, value) => {
         clearTimeout(timer);
         this.pending.delete(id);

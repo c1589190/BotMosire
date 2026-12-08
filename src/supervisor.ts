@@ -6,6 +6,7 @@ import { WorkerProcess } from './child.js';
 import { requestPattern, validateCommand, type Command, type Reply } from './control.js';
 import { DshRuntime, type DshOptions } from './dsh.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
+import type { BoardMessage } from './message-board.js';
 import type { OneBot, QqTarget, SendResult } from './onebot.js';
 import { lock, privateDirectory, writeJson } from './local.js';
 import { roles, type Role } from './worker.js';
@@ -31,6 +32,7 @@ class Supervisor {
   private readonly dsh?: DshRuntime;
   private dshBatch: Batch | null = null;
   private sourceStatus: ReturnType<OneBot['status']> | null = null;
+  private readonly mediaRequests = new Set<Promise<void>>();
 
   constructor(private readonly dir: string, private readonly entry: string, private readonly manual: boolean,
     private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string) {
@@ -190,6 +192,21 @@ class Supervisor {
         return this.worker('inbox').call('debug-reply', command.slice(1));
       case 'qq-recent':
         return this.worker('inbox').call('recent', command[1]);
+      case 'qq-history':
+        return this.worker('inbox').call('history', command[1]);
+      case 'qq-quote':
+        return this.worker('inbox').call('quote', command.slice(1));
+      case 'inbox-panel':
+        return this.worker('inbox').call('panel', command[1]);
+      case 'inbox-ack':
+        return this.worker('inbox').call('panel-ack', command[1]);
+      case 'qq-image':
+      case 'qq-forward': {
+        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        const query = command[1];
+        const message = await this.worker('inbox').call<BoardMessage>('qq-message', query.sequence);
+        return this.worker('source').call(command[0] === 'qq-image' ? 'image' : 'forward', { message, query });
+      }
       case 'qq-directories':
         if (!this.onebotConfig) throw new Error('OneBot is not configured');
         return this.worker('source').call('directories');
@@ -263,15 +280,31 @@ class Supervisor {
         throw error;
       }
       rmSync(path, { force: true });
-      let reply: Reply;
       try {
         const command = validateCommand(JSON.parse(raw));
-        reply = { ok: true, value: await this.execute(command) };
+        if (command[0] === 'qq-image' || command[0] === 'qq-forward') {
+          if (this.mediaRequests.size >= 2) throw new Error('QQ media reader is busy. Retry shortly.');
+          const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
+          this.mediaRequests.add(operation);
+          void operation.then(() => this.mediaRequests.delete(operation));
+        } else {
+          await this.respond(name, command);
+        }
       } catch (error) {
-        reply = { ok: false, error: describe(error) };
+        this.writeReply(name, { ok: false, error: describe(error) });
       }
-      writeJson(join(this.channel, name.replace(/\.request$/, '.response')), reply);
     }
+  }
+
+  private async respond(name: string, command: Command): Promise<void> {
+    let reply: Reply;
+    try { reply = { ok: true, value: await this.execute(command) }; }
+    catch (error) { reply = { ok: false, error: describe(error) }; }
+    this.writeReply(name, reply);
+  }
+
+  private writeReply(name: string, reply: Reply): void {
+    if (!this.stopping) writeJson(join(this.channel, name.replace(/\.request$/, '.response')), reply);
   }
 
   private saveStatus(): void {

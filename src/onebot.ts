@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import WebSocket from 'ws';
+import type { ForwardQuery, ImageQuery } from './control.js';
 import type { SourceEvent } from './inbox.js';
+import type { BoardMessage } from './message-board.js';
+import { fetchQqImage, openQqImage } from './qq-image.js';
 
 type Data = Record<string, unknown>;
 export interface QqTarget { account: string; kind: 'private' | 'group'; peer: string }
@@ -71,6 +74,16 @@ function segmentsOf(input: unknown): QqMessage['segments'] {
   return out;
 }
 
+function segmentText(segments: QqMessage['segments'], limit: number): string {
+  return segments.map(s => s.type === 'text' ? String(s.data.text ?? '') :
+    s.type === 'at' ? '[at ' + String(s.data.qq ?? '') + ']' : '[' + s.type + ']').join('').slice(0, limit);
+}
+
+function numericId(id: string): unknown {
+  return Number.isSafeInteger(Number(id)) ? Number(id) :
+    (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(id);
+}
+
 export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceEvent | undefined {
   if (frame.post_type !== 'message' || qqId(frame.self_id) !== account) return;
   const kind = frame.message_type;
@@ -84,8 +97,7 @@ export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceE
   const replyId = qqId(segments.find(s => s.type === 'reply')?.data.id, true);
   return {
     source: 'onebot:' + account, id: [kind, peer, messageId].join(':'),
-    text: segments.map(s => s.type === 'text' ? String(s.data.text ?? '') :
-      s.type === 'at' ? '[at ' + String(s.data.qq ?? '') + ']' : '[' + s.type + ']').join('').slice(0, 16000),
+    text: segmentText(segments, 16000),
     qq: { account, kind, peer, sender, messageId, segments, mentioned, replyId },
     wake: kind === 'private' || mentioned, readyAt: Date.now() + (mentioned ? 0 : settleMs),
   };
@@ -125,6 +137,7 @@ export class OneBot {
   private retry?: NodeJS.Timeout;
   private readonly pending = new Map<string, Pending>();
   private readonly queue: SourceEvent[] = [];
+  private readonly stoppingSignal = new AbortController();
   private account?: string;
   private stopping = false;
   private failures = 0;
@@ -242,13 +255,96 @@ export class OneBot {
     }));
   }
 
+  async forward(message: BoardMessage, query: ForwardQuery) {
+    this.assertReadable(message.qq);
+    const nodes = await this.forwardNodes(message.qq.segments[query.segment]);
+    const entries = nodes.slice(query.offset, query.offset + query.limit).map((node, index) => {
+      const segments = segmentsOf(node.content ?? node.message);
+      const sender = object(node.sender);
+      return { node: query.offset + index, sender: qqId(sender.user_id ?? node.user_id),
+        nickname: typeof sender.nickname === 'string' ? sender.nickname.slice(0, 100) : undefined,
+        time: typeof node.time === 'number' ? node.time : undefined, text: segmentText(segments, 3200),
+        images: segments.flatMap((segment, imageSegment) => segment.type === 'image' ? [imageSegment] : []) };
+    });
+    const nextOffset = query.offset + entries.length;
+    return { sequence: message.sequence, segment: query.segment, total: nodes.length, entries,
+      nextOffset: nextOffset < nodes.length ? nextOffset : null };
+  }
+
+  async image(dir: string, message: BoardMessage, query: ImageQuery) {
+    const qq = message.qq;
+    this.assertReadable(qq);
+    const locator = JSON.stringify([message.sequence, query.segment, query.node, query.imageSegment]);
+    return openQqImage(dir, locator, query.part, async () => {
+      const deadline = AbortSignal.any([this.stoppingSignal.signal, AbortSignal.timeout(16500)]);
+      let segment: QqMessage['segments'][number] | undefined = qq.segments[query.segment];
+      if (query.node !== undefined) {
+        const node = (await this.forwardNodes(segment))[query.node];
+        if (!node) throw new Error('Forward node does not exist');
+        const segments = segmentsOf(node.content ?? node.message);
+        segment = query.imageSegment === undefined ? segments.find(item => item.type === 'image') : segments[query.imageSegment];
+      }
+      if (segment?.type !== 'image') throw new Error('Selected QQ segment is not an image');
+      const stored = await fetchQqImage(segment.data.url ?? segment.data.file, deadline);
+      if (stored) return stored;
+      if (query.node === undefined && !deadline.aborted) {
+        const refreshed = await this.readAction('get_msg', { message_id: numericId(qq.messageId) });
+        const sameId = refreshed.message_id === undefined || qqId(refreshed.message_id, true) === qq.messageId;
+        const sameKind = refreshed.message_type === undefined || refreshed.message_type === qq.kind;
+        const peer = qq.kind === 'group' ? refreshed.group_id : refreshed.user_id ?? object(refreshed.sender).user_id;
+        const samePeer = peer === undefined || qqId(peer) === qq.peer;
+        const candidate = segmentsOf(refreshed.message ?? refreshed.raw_message)[query.segment];
+        if (sameId && sameKind && samePeer && candidate?.type === 'image') {
+          const image = await fetchQqImage(candidate.data.url ?? candidate.data.file, deadline);
+          if (image) return image;
+        }
+      }
+      if (typeof segment.data.file === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.+~-]{0,511}$/.test(segment.data.file) && !deadline.aborted) {
+        const file = await this.readAction('get_image', { file: segment.data.file });
+        const content = typeof file.base64 === 'string' ? `base64://${file.base64}` : undefined;
+        return fetchQqImage(file.url ?? content ?? file.file, deadline);
+      }
+    }, this.stoppingSignal.signal);
+  }
+
+  private assertReadable(target: QqTarget): void {
+    if (!this.account || this.account !== target.account || !this.allows(target)) {
+      throw new Error('OneBot account or conversation unavailable for media');
+    }
+  }
+
+  private async readAction(action: string, params: Data): Promise<Data> {
+    if (!this.account) return {};
+    const account = this.account;
+    try {
+      const reply = await this.action(action, params);
+      return account === this.account && reply.status === 'ok' && reply.retcode === 0 ? object(reply.data) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private async forwardNodes(segment: QqMessage['segments'][number] | undefined): Promise<Data[]> {
+    const value = segment?.data.id ?? segment?.data.resid;
+    const id = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
+    if (segment?.type !== 'forward' || typeof id !== 'string' || !id || id.length > 3000) {
+      throw new Error('Selected segment does not provide a QQ forward ID');
+    }
+    const result = await this.readAction('get_forward_msg', { id });
+    const nodes = result.messages ?? result.message;
+    if (Array.isArray(nodes)) return nodes.map(object);
+    const fallback = await this.readAction('get_forward_msg', { message_id: id });
+    const alternate = fallback.messages ?? fallback.message;
+    if (Array.isArray(alternate)) return alternate.map(object);
+    throw new Error('OneBot did not return the forwarded messages');
+  }
+
   async send(target: QqTarget, text: string): Promise<SendResult> {
     if (this.config.readOnly || !this.account || target.account !== this.account ||
         !this.allows(target) || this.ws?.readyState !== WebSocket.OPEN || !qqId(target.peer)) {
       return { status: 'FAILED_BEFORE_SEND' };
     }
-    const peer = Number.isSafeInteger(Number(target.peer)) ? Number(target.peer) :
-      (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(target.peer);
+    const peer = numericId(target.peer);
     try {
       const reply = await this.action(target.kind === 'group' ? 'send_group_msg' : 'send_private_msg', {
         [target.kind === 'group' ? 'group_id' : 'user_id']: peer, message: [{ type: 'text', data: { text } }],
@@ -263,6 +359,7 @@ export class OneBot {
 
   stop(): void {
     this.stopping = true;
+    this.stoppingSignal.abort();
     clearTimeout(this.retry);
     this.ws?.terminate();
   }
