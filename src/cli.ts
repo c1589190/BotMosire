@@ -5,9 +5,11 @@ import { readStatus, submit, validateCommand } from './control.js';
 import { runDebug } from './debug-cli.js';
 import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
+import { version } from './version.js';
 import { roles, runWorker, type Role } from './worker.js';
 
 const help = `
+botmosire --version
 botmosire [--data-dir DIR] run [--manual-agent]
 botmosire [--data-dir DIR] run --dsh-session ID [--dsh-home DIR] [--dsh-profile NAME] [--dsh-port PORT]
 botmosire [--data-dir DIR] status
@@ -64,6 +66,10 @@ async function main(args: string[]): Promise<void> {
   const dir = resolve(data);
   if (!args.length || args[0] === '--help' || args[0] === '-h') {
     console.log(help);
+    return;
+  }
+  if (args.length === 1 && (args[0] === '--version' || args[0] === '-V')) {
+    console.log(version);
     return;
   }
   const [action, arg] = args;

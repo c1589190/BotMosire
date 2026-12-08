@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { readStatus, submit, validateCommand } from './control.js';
+import { version } from './version.js';
 
 const positive = { type: 'integer', minimum: 1 };
 const index = { type: 'integer', minimum: 0 };
@@ -81,7 +82,7 @@ export async function serveMcp(dir: string): Promise<void> {
     if (method === 'initialize') {
       result = {
         protocolVersion: versions.includes(params?.protocolVersion) ? params.protocolVersion : versions[0],
-        capabilities: { tools: {} }, serverInfo: { name: 'botmosire', version: '0.1.0' },
+        capabilities: { tools: {} }, serverInfo: { name: 'botmosire', version },
       };
     } else if (method === 'ping') result = {};
     else if (method === 'tools/list') result = { tools };

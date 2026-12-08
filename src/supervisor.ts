@@ -9,6 +9,7 @@ import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
 import type { BoardMessage } from './message-board.js';
 import type { OneBot, QqTarget, SendResult } from './onebot.js';
 import { lock, privateDirectory, writeJson } from './local.js';
+import { version } from './version.js';
 import { roles, type Role } from './worker.js';
 
 function describe(error: unknown): string {
@@ -314,6 +315,7 @@ class Supervisor {
         worker ? { pid: worker.child.pid ?? null, generation: worker.generation, ready: worker.ready } : null];
     }));
     const status = {
+      version,
       instance: this.instance,
       state: this.stopping ? 'stopped' : 'running',
       pid: process.pid,
