@@ -1,0 +1,25 @@
+{
+  "name": "botmosire",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "botmosire": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "botmosire": "node dist/cli.js"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.3",
+    "@types/ws": "8.18.2",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  }
+}

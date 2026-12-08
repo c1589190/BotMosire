@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
+const runner = fileURLToPath(new URL('./fixtures/dsh-web.mjs', import.meta.url));
+
+test('DSH bridge defers busy sessions, reconciles intents, and registers stdio MCP', { timeout: 30000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), 'botmosire-dsh-test-'));
+  const home = join(root, 'home');
+  const runtime = join(root, 'runtime');
+  const bin = join(root, 'bin');
+  mkdirSync(home, { mode: 0o700 });
+  mkdirSync(bin);
+  symlinkSync(runner, join(bin, 'dsh'));
+  const busy = join(home, 'busy');
+  const events = join(home, 'mock-events.json');
+  writeFileSync(busy, '');
+  const logs = join(root, 'supervisor.log');
+
+  function launch(args, output, input = 'ignore') {
+    const fd = openSync(output, 'w');
+    try {
+      return spawn(process.execPath, args, {
+        stdio: [input, fd, fd], env: { ...process.env, PATH: bin + ':' + process.env.PATH },
+      });
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  const owner = launch([cli, '--data-dir', runtime, 'run', '--dsh-home', home, '--dsh-session', 'native-session'], logs);
+  const path = join(runtime, 'status.json');
+
+  async function statusWhen(predicate) {
+    for (let i = 0; i < 150; i++) {
+      try {
+        const status = JSON.parse(readFileSync(path, 'utf8'));
+        if (predicate(status)) return status;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      await delay(55);
+    }
+    assert.fail(`Timed out waiting for DSH state\n${readFileSync(logs, 'utf8')}`);
+  }
+
+  async function run(args, data) {
+    const output = join(root, 'cli-output');
+    const inputPath = join(root, 'cli-input');
+    let fd;
+    if (data) {
+      writeFileSync(inputPath, data);
+      fd = openSync(inputPath, 'r');
+    }
+    let child;
+    try {
+      child = launch(args, output, fd ?? 'ignore');
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    try {
+      const [code] = await once(child, 'exit', { signal: AbortSignal.timeout(12000) });
+      const text = readFileSync(output, 'utf8');
+      assert.equal(code, 0, text);
+      return text;
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }
+
+  try {
+    const firstHost = await statusWhen(s => s.processes.agent?.ready && s.processes.agent.report.busy && s.processes.source?.ready);
+    await run([cli, '--data-dir', runtime, 'mock', 'publish', 'first', 'from inbox']);
+    await statusWhen(s => s.inbox?.active?.count === 1);
+    assert.equal(existsSync(events), false);
+    rmSync(busy);
+    const accepted = await statusWhen(s => s.inbox?.active?.acceptedAt && s.agentRun);
+    assert.equal(accepted.inbox.completed, 0);
+    assert.equal(accepted.inbox.active.sessionId, 'native-session');
+
+    process.kill(firstHost.processes.agent.pid, 'SIGKILL');
+    const recovered = await statusWhen(s => s.processes.agent?.generation !== firstHost.processes.agent.generation &&
+      s.processes.agent?.report?.batch?.phase === 'accepted');
+    assert.equal(recovered.inbox.active.id, accepted.inbox.active.id);
+    assert.equal(JSON.parse(readFileSync(events, 'utf8')).filter(event => event.type === 'user/message').length, 1);
+
+    const { args } = JSON.parse(readFileSync(join(home, 'mcp-registration.json'), 'utf8'));
+    const requests = [
+      { id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } },
+      { id: 2, method: 'tools/list' },
+      { id: 3, method: 'tools/call', params: { name: 'harness_status' } },
+    ].map(request => JSON.stringify({ jsonrpc: '2.0', ...request })).join('\n');
+    const replies = (await run(args, requests + '\n')).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(replies[0].result.protocolVersion, '2024-11-05');
+    assert.ok(replies[1].result.tools.some(tool => tool.name === 'harness_cancel'));
+    assert.equal(JSON.parse(replies[2].result.content[0].text).inbox.active.sessionId, 'native-session');
+    // A resumed synthetic history has no live turn. Deliver its persisted terminal from
+    // the fixture without calling followup again, as DSH does when repairing a session.
+    const raw = JSON.parse(readFileSync(events, 'utf8'));
+    raw.push({ seq: raw.length, type: 'turn/end', data: { turn: raw[0].data.turn, reason: { kind: 'aborted' } } });
+    writeFileSync(events, JSON.stringify(raw));
+    process.kill(recovered.processes.agent.pid, 'SIGKILL');
+    const completed = await statusWhen(s => s.inbox?.completed === 1);
+    assert.equal(completed.inbox.lastFinished.outcome, 'aborted');
+
+    await run([cli, '--data-dir', runtime, 'mock', 'publish', 'second', 'cancel this turn']);
+    await statusWhen(s => s.inbox?.active?.acceptedAt && s.inbox.completed === 1);
+    const cancel = JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'harness_cancel' } });
+    const response = JSON.parse(await run(args, cancel + '\n'));
+    assert.deepEqual(JSON.parse(response.result.content[0].text), { requested: true });
+    const canceled = await statusWhen(s => s.inbox?.completed === 2);
+    assert.equal(canceled.inbox.lastFinished.outcome, 'aborted');
+
+    writeFileSync(busy, '');
+    await run([cli, '--data-dir', runtime, 'mock', 'publish', 'third', 'uncertain batch']);
+    const pending = await statusWhen(s => s.inbox?.active && s.inbox.completed === 2);
+    const saved = JSON.parse(readFileSync(events, 'utf8'));
+    writeFileSync(join(runtime, 'dsh-intents', pending.inbox.active.id + '.json'), JSON.stringify({ floor: saved.length }));
+    rmSync(busy);
+    await statusWhen(s => s.processes.agent?.report?.batch?.phase === 'uncertain');
+    assert.deepEqual(JSON.parse(readFileSync(events, 'utf8')), saved);
+  } finally {
+    const stopped = once(owner, 'exit', { signal: AbortSignal.timeout(6000) });
+    owner.kill('SIGTERM');
+    try { await stopped; }
+    finally {
+      if (owner.exitCode === null && owner.signalCode === null) owner.kill('SIGKILL');
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});

@@ -1,0 +1,106 @@
+import { join } from 'node:path';
+import { Inbox, type Batch, type SourceEvent } from './inbox.js';
+import { lock } from './local.js';
+import { OneBot, type QqTarget, type SendResult } from './onebot.js';
+
+export const roles = ['inbox', 'source', 'agent'] as const;
+export type Role = typeof roles[number];
+
+export function runWorker(role: Role, dir: string, sessionId?: string): void {
+  let release: (() => void) | undefined;
+  let inbox: Inbox | undefined;
+  let agentBatch: Batch | null = null;
+  const onebot = role === 'source' && sessionId ? new OneBot(sessionId) : undefined;
+  if (role === 'inbox') {
+    release = lock(join(dir, 'inbox.lock'));
+    inbox = new Inbox(join(dir, 'inbox.sqlite'), sessionId);
+  }
+
+  function handle(action: string, payload: unknown): unknown {
+    if (inbox) {
+      switch (action) {
+        case 'ingest': return inbox.ingest(payload as SourceEvent);
+        case 'offer': return inbox.offer();
+        case 'accept': return inbox.accept(String(payload));
+        case 'finish': {
+          const result = payload as { id: string; outcome: string };
+          return inbox.finish(result.id, result.outcome);
+        }
+        case 'status': return inbox.status();
+        case 'recent': return inbox.recent(Number(payload));
+        case 'debug-ask': {
+          const [requestId, question, timeout] = payload as [string, string, number];
+          return inbox.askDebug(requestId, question, timeout);
+        }
+        case 'debug-reply': {
+          const [requestId, text] = payload as [string, string];
+          return inbox.replyDebug(requestId, text);
+        }
+        case 'skip-expired-debug': return inbox.skipExpiredDebug(String(payload));
+        case 'target': return inbox.target(Number(payload));
+        case 'lookup-send': return inbox.lookupSend(String(payload));
+        case 'begin-send': {
+          const request = payload as { operation: string; target: QqTarget; text: string };
+          return inbox.beginSend(request.operation, request.target, request.text);
+        }
+        case 'finish-send': {
+          const request = payload as { operation: string; result: SendResult };
+          return inbox.finishSend(request.operation, request.result);
+        }
+      }
+    }
+    if (role === 'source') {
+      if (onebot) {
+        if (action === 'status') return onebot.status();
+        if (action === 'events') return onebot.events();
+        if (action === 'confirm-events') return onebot.confirm(Number(payload));
+        if (action === 'directories') return onebot.directories();
+        if (action === 'send') {
+          const request = payload as { target: QqTarget; text: string };
+          return onebot.send(request.target, request.text);
+        }
+      }
+      if (action === 'event') return { ...(payload as Pick<SourceEvent, 'id' | 'text'>), source: 'mock' };
+      if (action === 'tool' && payload === 'mock.info') {
+        return { source: 'mock', tool: 'mock.info', status: 'ready' };
+      }
+    }
+    if (role === 'agent') {
+      if (action === 'offer') {
+        const batch = payload as Batch;
+        if (agentBatch && agentBatch.id !== batch.id) throw new Error('Agent already has an active batch');
+        agentBatch = batch;
+        return { batchId: batch.id };
+      }
+      if (action === 'finish') {
+        if (agentBatch?.id !== payload) throw new Error('Agent does not own that batch');
+        agentBatch = null;
+        return { batchId: payload };
+      }
+    }
+    throw new Error(`Unsupported ${role} action: ${action}`);
+  }
+
+  function stop(): void {
+    try {
+      inbox?.close();
+      onebot?.stop();
+    } finally {
+      release?.();
+      process.exit(0);
+    }
+  }
+
+  process.once('disconnect', stop);
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  process.on('message', async (request: { id: number; action: string; payload: unknown }) => {
+    try {
+      const value = await handle(request.action, request.payload);
+      if (process.connected) process.send?.({ id: request.id, value });
+    } catch (error) {
+      if (process.connected) process.send?.({ id: request.id, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+  process.send?.({ ready: true });
+}

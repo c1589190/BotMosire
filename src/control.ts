@@ -1,0 +1,89 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { debugIdPattern } from './debug.js';
+import { writeJson } from './local.js';
+
+export type Command =
+  | ['publish', string, string]
+  | ['tool', 'mock.info']
+  | ['debug-ask', string, string, number]
+  | ['debug-reply', string, string]
+  | ['qq-recent', number]
+  | ['qq-directories']
+  | ['qq-reply', string, number, string]
+  | ['qq-send', string, 'private' | 'group', string, string]
+  | ['agent-start' | 'agent-stop' | 'finish' | 'dsh-cancel'];
+
+export type Reply = { ok: true; value: unknown } | { ok: false; error: string };
+export const requestPattern = /^([a-f0-9-]{36})\.request$/;
+
+export function validateCommand(value: unknown): Command {
+  if (!Array.isArray(value)) throw new Error('Invalid command');
+  const [action, id, body] = value;
+  if ((action === 'debug-ask' || action === 'debug-reply') && typeof id === 'string' && debugIdPattern.test(id) &&
+      typeof body === 'string' && body.trim()) {
+    if (action === 'debug-ask' && value.length === 4 && Buffer.byteLength(body) <= 4096 &&
+        Number.isSafeInteger(value[3]) && value[3] >= 1 && value[3] <= 600) {
+      return [action, id, body, value[3]];
+    }
+    if (action === 'debug-reply' && value.length === 3 && Buffer.byteLength(body) <= 65536) return [action, id, body];
+  }
+  if (action === 'qq-recent' && value.length === 2 && Number.isSafeInteger(id) && id >= 1 && id <= 30) return [action, id];
+  if (action === 'qq-directories' && value.length === 1) return [action];
+  const operationOk = typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(id);
+  const textOk = (text: unknown): text is string => typeof text === 'string' && text.trim().length > 0 && text.length <= 2000;
+  if (action === 'qq-reply' && value.length === 4 && operationOk && Number.isSafeInteger(body) && body > 0 && textOk(value[3])) {
+    return [action, id, body, value[3]];
+  }
+  if (action === 'qq-send' && value.length === 5 && operationOk && (body === 'private' || body === 'group') &&
+      typeof value[3] === 'string' && /^[1-9][0-9]{0,23}$/.test(value[3]) && textOk(value[4])) {
+    return [action, id, body, value[3], value[4]];
+  }
+  if (value.length === 3 && action === 'publish' &&
+      typeof id === 'string' && id.length > 0 && id.length <= 256 &&
+      typeof body === 'string' && body.length > 0 && body.length <= 16000) {
+    return [action, id, body];
+  }
+  if (value.length === 2 && action === 'tool' && id === 'mock.info') return [action, id];
+  if (value.length === 1 && (action === 'agent-start' || action === 'agent-stop' || action === 'finish' || action === 'dsh-cancel')) {
+    return [action];
+  }
+  throw new Error('Invalid command arguments');
+}
+
+export function readStatus(dir: string): unknown {
+  return JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8'));
+}
+
+export async function submit(dir: string, command: Command): Promise<unknown> {
+  const status = readStatus(dir) as { instance: string; state: string };
+  if (status.state !== 'running' || !/^[a-f0-9-]{36}$/.test(status.instance)) {
+    throw new Error('Runtime is not running');
+  }
+  const id = randomUUID();
+  const channel = join(dir, `control-${status.instance}`);
+  const request = join(channel, `${id}.request`);
+  const response = join(channel, `${id}.response`);
+  writeJson(request, command);
+  try {
+    const expires = Date.now() + 10000;
+    while (Date.now() < expires) {
+      let reply: Reply;
+      try {
+        reply = JSON.parse(readFileSync(response, 'utf8')) as Reply;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        await delay(50);
+        continue;
+      }
+      if (!reply.ok) throw new Error(reply.error);
+      return reply.value;
+    }
+    throw new Error('Runtime did not reply. The command outcome is unknown.');
+  } finally {
+    rmSync(request, { force: true });
+    rmSync(response, { force: true });
+  }
+}

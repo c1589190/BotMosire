@@ -1,0 +1,290 @@
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { debugSource, findDebug, type DebugRequest } from './debug.js';
+import type { QqMessage, QqTarget, SendResult } from './onebot.js';
+
+export interface SourceEvent {
+  source: string;
+  id: string;
+  text: string;
+  sequence?: number;
+  qq?: QqMessage;
+  wake?: boolean;
+  readyAt?: number;
+}
+
+export interface Outbound {
+  operation: string;
+  target: QqTarget;
+  text: string;
+  status: 'PENDING' | SendResult['status'];
+  messageId: string | null;
+}
+
+export interface Batch {
+  id: string;
+  sessionId: string;
+  messages: SourceEvent[];
+  acceptedAt: string | null;
+  debug?: { requestId: string; expiresAt: number };
+}
+
+export class Inbox {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string, sessionId = 'mock-session') {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 3000;
+      CREATE TABLE IF NOT EXISTS binding (
+        slot INTEGER PRIMARY KEY CHECK (slot = 1),
+        session_id TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS batches (
+        id TEXT PRIMARY KEY NOT NULL,
+        binding INTEGER NOT NULL REFERENCES binding(slot),
+        accepted_at TEXT,
+        finished_at TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS one_active_batch ON batches(binding) WHERE finished_at IS NULL;
+      CREATE TABLE IF NOT EXISTS messages (
+        sequence INTEGER PRIMARY KEY,
+        source TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        batch_id TEXT REFERENCES batches(id),
+        UNIQUE (source, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS messages_by_batch ON messages(batch_id, sequence);
+      CREATE TABLE IF NOT EXISTS debug_requests (
+        request_id TEXT PRIMARY KEY NOT NULL,
+        sequence INTEGER NOT NULL UNIQUE REFERENCES messages(sequence),
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL,
+        answered_at INTEGER,
+        answer TEXT
+      );
+      CREATE TABLE IF NOT EXISTS qq_outbound (
+        operation TEXT PRIMARY KEY NOT NULL,
+        target TEXT NOT NULL,
+        body TEXT NOT NULL,
+        status TEXT NOT NULL,
+        message_id TEXT
+      );
+    `);
+    this.db.prepare('INSERT OR IGNORE INTO binding VALUES (1, ?)').run(sessionId);
+    if (this.db.prepare('SELECT session_id FROM binding WHERE slot = 1').get()?.session_id !== sessionId) {
+      this.db.close();
+      throw new Error('Runtime directory is bound to another session');
+    }
+    if (!this.db.prepare('PRAGMA table_info(batches)').all().some(column => column.name === 'outcome')) {
+      this.db.exec('ALTER TABLE batches ADD COLUMN outcome TEXT');
+    }
+    const columns = this.db.prepare('PRAGMA table_info(messages)').all();
+    for (const [name, type] of [['qq', 'TEXT'], ['notify', 'INTEGER NOT NULL DEFAULT 1'], ['ready_at', 'INTEGER NOT NULL DEFAULT 0']]) {
+      if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
+    }
+    this.db.exec("UPDATE qq_outbound SET status = 'UNKNOWN' WHERE status = 'PENDING'");
+  }
+
+  ingest(event: SourceEvent): { sequence: number; duplicate: boolean } {
+    let wake = event.wake ?? true;
+    if (!wake && event.qq?.replyId) {
+      const { account, kind, peer, replyId } = event.qq;
+      const target = JSON.stringify({ account, kind, peer });
+      wake = !!this.db.prepare(`SELECT 1 FROM qq_outbound WHERE status = 'SENT' AND target = ? AND message_id = ? LIMIT 1`)
+        .get(target, replyId);
+    }
+    const inserted = this.db.prepare(`
+      INSERT INTO messages (source, event_id, body, qq, notify, ready_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (source, event_id) DO NOTHING RETURNING sequence
+    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(wake), event.readyAt ?? 0);
+    if (inserted) return { sequence: Number(inserted.sequence), duplicate: false };
+
+    const existing = this.db.prepare('SELECT sequence FROM messages WHERE source = ? AND event_id = ?')
+      .get(event.source, event.id);
+    if (!existing) throw new Error('Missing event after deduplication');
+    return { sequence: Number(existing.sequence), duplicate: true };
+  }
+
+  askDebug(requestId: string, question: string, timeoutSeconds: number): DebugRequest {
+    const now = Date.now();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      let request = findDebug(this.db, requestId, now);
+      const timeout = timeoutSeconds * 1000;
+      if (request) {
+        if (request.question !== question || request.expiresAt - request.createdAt !== timeout) {
+          throw new Error('Debug request ID is already used with different parameters');
+        }
+      } else {
+        const message = this.ingest({ source: debugSource, id: requestId, text: question });
+        this.db.prepare(`INSERT INTO debug_requests (request_id, sequence, created_at, expires_at) VALUES (?, ?, ?, ?)`)
+          .run(requestId, message.sequence, now, now + timeout);
+        request = this.debugRequest(requestId, now);
+      }
+      this.db.exec('COMMIT');
+      return request;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  replyDebug(requestId: string, text: string): Pick<DebugRequest, 'requestId' | 'status' | 'answeredAt'> {
+    const now = Date.now();
+    this.db.prepare(`UPDATE debug_requests SET answer = ?, answered_at = ?
+      WHERE request_id = ? AND answer IS NULL AND expires_at > ?`).run(text, now, requestId, now);
+    const request = this.debugRequest(requestId, now);
+    if (request.status === 'EXPIRED') throw new Error('Debug request has expired');
+    if (request.answer !== text) throw new Error('Debug request already has an answer');
+    return { requestId, status: request.status, answeredAt: request.answeredAt };
+  }
+
+  private debugRequest(requestId: string, now: number): DebugRequest {
+    const request = findDebug(this.db, requestId, now);
+    if (!request) throw new Error(`Unknown debug request: ${requestId}`);
+    return request;
+  }
+
+  offer(): Batch | null {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const active = this.activeBatch();
+      if (active) {
+        this.db.exec('COMMIT');
+        return active;
+      }
+      const id = randomUUID();
+      const now = Date.now();
+      const question = this.db.prepare(`SELECT m.sequence FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
+        WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL ORDER BY m.sequence LIMIT 1`).get(now);
+      const ordinary = `SELECT sequence FROM messages WHERE batch_id IS NULL AND source <> ? AND notify = 1 AND ready_at <= ?
+        ORDER BY sequence LIMIT 20`;
+      if (question || this.db.prepare(ordinary).get(debugSource, now)) {
+        this.db.prepare('INSERT INTO batches (id, binding) VALUES (?, 1)').run(id);
+        if (question) this.db.prepare('UPDATE messages SET batch_id = ? WHERE sequence = ?').run(id, question.sequence);
+        else this.db.prepare(`UPDATE messages SET batch_id = ? WHERE sequence IN (${ordinary})`).run(id, debugSource, now);
+      }
+      const batch = this.activeBatch();
+      this.db.exec('COMMIT');
+      return batch;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  accept(id: string): void {
+    const row = this.db.prepare(`
+      UPDATE batches SET accepted_at = COALESCE(accepted_at, ?) WHERE id = ?
+    `).run(new Date().toISOString(), id);
+    if (!row.changes) throw new Error('Unknown batch');
+  }
+
+  finish(id: string, outcome = 'completed'): void {
+    const row = this.db.prepare(`
+      UPDATE batches SET outcome = CASE WHEN finished_at IS NULL THEN ? ELSE outcome END,
+        finished_at = COALESCE(finished_at, ?) WHERE id = ? AND accepted_at IS NOT NULL
+    `).run(outcome, new Date().toISOString(), id);
+    if (!row.changes) throw new Error('Batch has not been accepted');
+  }
+
+  skipExpiredDebug(id: string): void {
+    const result = this.db.prepare(`UPDATE batches SET outcome = 'expired', finished_at = COALESCE(finished_at, ?)
+      WHERE id = ? AND accepted_at IS NULL AND EXISTS (
+        SELECT 1 FROM messages m JOIN debug_requests d ON d.sequence = m.sequence
+        WHERE m.batch_id = batches.id AND d.expires_at <= ? AND d.answer IS NULL
+      )`).run(new Date().toISOString(), id, Date.now());
+    if (!result.changes) throw new Error('Batch does not contain an unaccepted expired debug request');
+  }
+
+  private activeBatch(): Batch | null {
+    const row = this.db.prepare(`
+      SELECT b.id, s.session_id, b.accepted_at FROM batches b JOIN binding s ON s.slot = b.binding
+      WHERE b.finished_at IS NULL
+    `).get();
+    if (!row) return null;
+    const messages = this.db.prepare(`
+      SELECT sequence, source, event_id AS id, body AS text, qq FROM messages WHERE batch_id = ? ORDER BY sequence
+    `).all(String(row.id)).map(row => this.message(row));
+    const debug = messages[0]?.source === debugSource && this.db.prepare(`SELECT request_id, expires_at
+      FROM debug_requests WHERE request_id = ?`).get(messages[0].id);
+    return {
+      id: String(row.id),
+      sessionId: String(row.session_id),
+      acceptedAt: row.accepted_at === null ? null : String(row.accepted_at),
+      messages,
+      debug: debug ? { requestId: String(debug.request_id), expiresAt: Number(debug.expires_at) } : undefined,
+    };
+  }
+
+  status() {
+    const row = this.db.prepare(`
+      SELECT (SELECT COUNT(*) FROM messages) AS messages,
+        (SELECT COUNT(*) FROM messages WHERE batch_id IS NULL AND notify = 1 AND source <> ?) +
+        (SELECT COUNT(*) FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
+          WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL) AS queued
+    `).get(debugSource, Date.now());
+    const active = this.activeBatch();
+    return {
+      messages: Number(row?.messages),
+      queued: Number(row?.queued),
+      completed: Number(this.db.prepare('SELECT COUNT(*) AS count FROM batches WHERE finished_at IS NOT NULL').get()?.count),
+      lastFinished: this.db.prepare(`SELECT id, outcome FROM batches WHERE finished_at IS NOT NULL
+        ORDER BY rowid DESC LIMIT 1`).get() ?? null,
+      active: active && { id: active.id, sessionId: active.sessionId, count: active.messages.length, acceptedAt: active.acceptedAt },
+    };
+  }
+
+  private message(row: Record<string, unknown>): SourceEvent {
+    return { source: String(row.source), id: String(row.id), sequence: Number(row.sequence), text: String(row.text),
+      qq: typeof row.qq === 'string' ? JSON.parse(row.qq) as QqMessage : undefined };
+  }
+
+  recent(limit: number): SourceEvent[] {
+    return this.db.prepare(`SELECT sequence, source, event_id AS id, body AS text, qq FROM messages
+      WHERE source <> ? ORDER BY sequence DESC LIMIT ?`).all(debugSource, limit).map(row => this.message(row));
+  }
+
+  target(sequence: number): QqTarget {
+    const row = this.db.prepare('SELECT qq FROM messages WHERE sequence = ?').get(sequence);
+    if (typeof row?.qq !== 'string') throw new Error('No QQ conversation recorded for that message');
+    const { account, kind, peer } = JSON.parse(row.qq) as QqMessage;
+    return { account, kind, peer };
+  }
+
+  beginSend(operation: string, target: QqTarget, text: string): { fresh: boolean; record: Outbound } {
+    const key = JSON.stringify({ account: target.account, kind: target.kind, peer: target.peer });
+    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status) VALUES (?, ?, ?, 'PENDING')
+      ON CONFLICT (operation) DO NOTHING`).run(operation, key, text).changes;
+    const record = this.outbound(operation);
+    if (JSON.stringify(record.target) !== key || record.text !== text) throw new Error('Operation ID already used for another send');
+    return { fresh, record };
+  }
+
+  finishSend(operation: string, result: SendResult): Outbound {
+    this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ? WHERE operation = ? AND status = 'PENDING'`)
+      .run(result.status, result.messageId ?? null, operation);
+    return this.outbound(operation);
+  }
+
+  lookupSend(operation: string): Outbound | null {
+    const row = this.db.prepare('SELECT target, body, status, message_id FROM qq_outbound WHERE operation = ?').get(operation);
+    if (!row) return null;
+    return { operation, target: JSON.parse(String(row.target)) as QqTarget, text: String(row.body),
+      status: row.status as Outbound['status'], messageId: row.message_id === null ? null : String(row.message_id) };
+  }
+
+  private outbound(operation: string): Outbound {
+    const result = this.lookupSend(operation);
+    if (!result) throw new Error('Unknown outbound operation');
+    return result;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

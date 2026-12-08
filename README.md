@@ -1,56 +1,96 @@
 # BotMosire
 
-基于 Java 21 的 AI Agent 框架（本分支含 QQ / Napcat 与 Discord 等适配器）。
+BotMosire 旨在让一个全天候 Agent 在 QQ、微信和其他即时聊天平台收发消息。它沿用 bma3 的 OneBot 式接入和复用成品 Agent 的思路，允许自定义什么时候唤醒 Agent、它能用哪些工具，以及如何交给外部守护进程托管。
 
-## 环境
+首版设计采用一个统一托管进程，管理一个 Inbox、一个 Agent 和多个来源进程。Inbox 保管消息板并向已绑定的 Agent 会话推送，来源可以发布事件、注册工具或兼做两者。建议用 Node.js 上的 TypeScript 实现 BotMosire 自有进程。首个宿主方案是 DSH Web 独立 profile，通过宿主插件接入 Inbox，保留现有的上下文插件和网页端。首测渠道用 OneBot 11，模型暂用 DeepSeek V4.1 Flash。
 
-- **Java** 21+
-- **Maven** 3.9+（仅在你需要从源码打 JAR 时需要）
+主 Agent 以实例所有者的身份行动，拥有与用户相同的操作权限。它可以用托管进程提供的 MCP 工具管理自己的 harness，包括重启和切换宿主。
 
-## 快速开始
+- [项目约定和 OpenSpec 文档规则](AGENTS.md)
+- [核心开发目标与责任原则](docs/architecture.md#核心开发目标)
+- [开发计划与各阶段验收](docs/development-plan.md)
+- [进程架构与首轮验证计划](docs/architecture.md)
 
-核心就一件事：**在「你希望生成配置文件的目录」里执行 `java -jar …`**。  
-`application.properties` 会写在**当前工作目录**（你终端所在的文件夹），**不会**自动跟 JAR 文件放在同一路径——除非你先把终端 `cd` 到 JAR 旁边。
+## 运行第一阶段原型
 
-### 方式一：直接使用 JAR（推荐给使用者）
-
-1. 从 Release 下载 `BotMosire-Alpha26.1.1.jar`（或他人提供的同名制品），放进一个空文件夹，例如 `D:\BotMosire\`。
-2. 在该文件夹打开终端并进入该目录：
-
-   ```bash
-   cd /d D:\BotMosire
-   ```
-
-3. 运行（首次若不存在配置，会从模板生成 `application.properties` 并启动程序）：
-
-   ```bash
-   java -jar BotMosire-Alpha26.1.1.jar
-   ```
-
-4. 若需先改配置：用 `Ctrl+C` 结束进程，用编辑器打开**同目录下**的 `application.properties`，填入 Napcat / Discord / LLM 等项后，再执行第 3 步。
-
-**Windows 控制台中文乱码时**（可选）：
-
-```powershell
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-java "-Dfile.encoding=UTF-8" -jar BotMosire-Alpha26.1.1.jar
-```
-
-### 方式二：从源码构建 JAR（推荐给开发者）
+需要 Linux、Node.js 24 或更新版本，以及 `flock`。原型使用模拟来源和模拟 Agent，数据默认保存在 `.botmosire/`。
 
 ```bash
-cd BotMosire-test_CNA-new   # 或你的本地克隆目录
-mvn clean package -q
+npm ci
+npm run build
+npm run botmosire -- run
 ```
 
-可执行包路径：
+在另一个终端提交事件并查看运行状态。同一个来源事件 ID 重复提交时会返回已有记录。
 
-```text
-target/BotMosire-Alpha26.1.1.jar
+```bash
+npm run botmosire -- mock publish event-1 '你好，BotMosire'
+npm run botmosire -- status
+npm run botmosire -- mock tool mock.info
 ```
 
-之后与**方式一**相同：先 `cd` 到你希望存放配置的目录，再 `java -jar …\target\BotMosire-Alpha26.1.1.jar`（或把 JAR 复制过去再运行）。
+用 `run --manual-agent` 可以让批次停在已接受状态，通过 `mock finish` 完成本轮。`mock agent-stop` 和 `mock agent-start` 用于验证 Agent 离线期间 Inbox 仍可接收消息。可在命令前传入 `--data-dir PATH`，让两端使用同一个私有运行目录。
 
----
+`npm test` 从正常 CLI 入口验证单实例、入站去重、批次冻结，以及强杀 Agent 或托管进程后的恢复。
 
-说明：首次运行不会「只生成配置就退出」，而是正常启动；若未配置 Napcat / Discord，日志里可能出现连接失败提示，程序仍会继续按配置尝试运行。
+## 接入 DSH Web
+
+为 DSH 准备独立的私有目录，并用该 profile 的 Web 界面先创建会话。记下会话 ID，然后退出这次手动启动的 DSH。
+
+```bash
+export DSH_HOME="$PWD/.botmosire/dsh-web"
+(umask 077; mkdir -p "$DSH_HOME")
+dsh --profile web
+```
+
+首次桥接请使用一套与模拟原型分开的数据目录。同一 Inbox 数据目录固定绑定同一个会话。
+
+```bash
+npm run botmosire -- --data-dir .botmosire/web-runtime run \
+  --dsh-home "$DSH_HOME" --dsh-session YOUR_SESSION_ID --dsh-port 3080
+```
+
+托管进程会加载桥接插件，并用原生 MCP 管理器注册状态、取消和模拟来源工具。用同一个 `--data-dir` 执行 `mock publish EVENT_ID MESSAGE` 即可向绑定会话投递。需要查看是否仍在等待宿主证据时，运行 `status` 并查看 `processes.agent.report`。启动输出中的 Web 地址按 DSH 原生方式访问。
+
+## 向 Bot 提问调试
+
+在 BotMosire 所在机器上，对绑定 DSH Web 会话的运行目录执行 `debug ask`。远程调试可以通过 SSH 运行同一命令。默认等待 120 秒，可用 `--timeout` 设置 1 至 600 秒。返回的 JSON 包含请求 ID、状态和答案。
+
+```bash
+npm run botmosire -- --data-dir .botmosire/web-runtime debug ask '汇报当前会话状态和最近一次故障'
+npm run botmosire -- --data-dir .botmosire/web-runtime debug ask \
+  --no-wait --timeout 180 --request-id check-inbox 'Inbox 目前有什么积压？'
+npm run botmosire -- --data-dir .botmosire/web-runtime debug get --wait check-inbox
+npm run botmosire -- --data-dir .botmosire/web-runtime debug list --limit 10
+```
+
+调试问题经 Inbox 送入原会话。正在执行的回合结束后，队列优先处理调试提问。Agent 调用 `debug_reply(requestId, text)` 将答复写回本地。`debug get` 可查看 `PENDING`、`ANSWERED` 或 `EXPIRED`，即使托管进程已退出也能查询。提交结果不确定时，用同一个请求 ID、问题和时限重试。调试问题与答复保存在该实例的私有数据库中。
+
+## 接入 QQ OneBot 11
+
+在 OneBot 服务启用正向 WebSocket，选择同时提供事件和 action 的地址。创建仅所有者可读写的配置文件，例如 `chmod 600 .botmosire/onebot.json`。将下面的地址、账号和测试会话改成实际值，按服务配置填写 `token`。
+
+```json
+{
+  "url": "ws://127.0.0.1:3001/",
+  "account": "10001",
+  "peers": ["private:10002", "group:10003"],
+  "settleMs": 300
+}
+```
+
+`peers` 同时约束入站和外发。省略时接入该账号的所有会话。`readOnly: true` 停用外发。`settleMs` 控制非点名消息进入调度前的等待时间，默认 0 毫秒。每个来源进程连接一个账号。
+
+```bash
+npm run botmosire -- --data-dir .botmosire/web-runtime run \
+  --dsh-home "$DSH_HOME" --dsh-session YOUR_SESSION_ID \
+  --onebot-config .botmosire/onebot.json
+
+npm run botmosire -- --data-dir .botmosire/web-runtime qq recent 10
+npm run botmosire -- --data-dir .botmosire/web-runtime qq directories
+npm run botmosire -- --data-dir .botmosire/web-runtime qq reply req-1 42 '收到'
+```
+
+私聊、群里点名以及群内引用该实例已确认发出的消息会唤醒 Agent。普通群消息保存在 Inbox，可通过 `qq_recent` 查询。Agent 用 MCP `qq_reply` 携带 Inbox 序号回复原会话。`qq_directories` 返回好友和群的数量。每次发送使用唯一操作 ID。查询上次结果时重复同一 ID、会话与正文。`UNKNOWN` 表示服务回执缺失，需查证实际消息后再决定是否另行发送。
+
+真实私聊、群聊、DSH Web 和故障恢复的结果见 [OneBot 真机验收](docs/onebot-live-acceptance.md)。

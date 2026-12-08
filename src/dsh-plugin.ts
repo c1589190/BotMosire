@@ -1,0 +1,222 @@
+import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { leaseMs, type DshReport } from './dsh.js';
+import type { Batch } from './inbox.js';
+import { writeJson } from './local.js';
+
+interface Session {
+  id: string;
+  seq: number;
+}
+interface Agent {
+  session: Session;
+  status: string;
+  followup(message: unknown): void;
+  cancel(cause: { kind: 'user' }): void;
+}
+interface Event {
+  seq: number;
+  type: string;
+  data: { id?: string; turn?: string | number; reason?: { kind?: string } };
+}
+interface Config {
+  sessionId: string;
+  channel: string;
+  intents: string;
+  dir: string;
+  entry: string;
+  generation: string;
+}
+interface Context {
+  effect(setup: () => () => void | Promise<void>): void;
+  agents: {
+    get(id: string): Agent | undefined;
+    resume(options: { resumeSessionId: string; setup(scope: unknown, agent: Agent): Promise<void> }):
+      Promise<{ agent?: Agent; dispose(): Promise<void> }>;
+  };
+  agentPresets: { presetForSession(session: Session): string; mount(scope: unknown, preset: string): Promise<void> };
+  sessions: { flush(session: Session): Promise<boolean> };
+  sessionQuery: {
+    listEvents(id: string): Promise<Pick<Event, 'seq' | 'type'>[]>;
+    readEvent(options: { sessionId: string; seq: number; before: number; after: number }): Promise<{ target: Event }>;
+  };
+  mcpManager: {
+    register(name: string, options: { transport: 'stdio'; command: string; args: string[] }): () => void;
+    list(): { name: string; status?: { state?: string } }[];
+  };
+}
+
+export const name = 'botmosire-bridge';
+export const inject = ['agents', 'agentPresets', 'sessions', 'sessionQuery', 'mcpManager'];
+
+function read<T>(path: string): T | undefined {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8')) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function claim(path: string, parent: string, floor: number): boolean {
+  let fd: number;
+  try {
+    fd = openSync(path, 'wx', 0o600);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+  try {
+    writeFileSync(fd, JSON.stringify({ floor }));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  const dir = openSync(parent, 'r');
+  try {
+    fsyncSync(dir);
+  } finally {
+    closeSync(dir);
+  }
+  return true;
+}
+
+async function findEvidence(ctx: Context, sessionId: string, batchId: string, floor: number): Promise<DshReport['batch']> {
+  const records = await ctx.sessionQuery.listEvents(sessionId);
+  for (const record of records) {
+    if (record.seq < floor || record.type !== 'user/message') continue;
+    const event = (await ctx.sessionQuery.readEvent({ sessionId, seq: record.seq, before: 0, after: 0 })).target;
+    if (event.data.id !== `botmosire-${batchId}`) continue;
+
+    const start = records.findLast(candidate => candidate.seq >= floor && candidate.seq < record.seq && candidate.type === 'turn/start');
+    const end = records.find(candidate => candidate.seq > record.seq && candidate.type === 'turn/end');
+    if (start && end && !records.some(candidate => candidate.type === 'turn/start' && candidate.seq > record.seq && candidate.seq < end.seq)) {
+      const boundary = (await ctx.sessionQuery.readEvent({ sessionId, seq: start.seq, before: 0, after: 0 })).target;
+      const terminal = (await ctx.sessionQuery.readEvent({ sessionId, seq: end.seq, before: 0, after: 0 })).target;
+      if (boundary.data.turn !== undefined && boundary.data.turn === terminal.data.turn) {
+        return { id: batchId, phase: 'finished', outcome: terminal.data.reason?.kind ?? 'unknown' };
+      }
+    }
+    return { id: batchId, phase: 'accepted' };
+  }
+}
+
+export function apply(ctx: Context, config: Config): void {
+  const inChannel = (file: string) => join(config.channel, file);
+  const unregister = ctx.mcpManager.register('botmosire', {
+    transport: 'stdio', command: process.execPath,
+    args: [config.entry, '--data-dir', config.dir, '--mcp-stdio'],
+  });
+  let disposed = false;
+  let working = false;
+  let resume: Awaited<ReturnType<Context['agents']['resume']>> | undefined;
+  let tryResumeAfter = 0;
+  let lastCancel: string | undefined;
+  let progress: DshReport['batch'];
+  let scannedSeq: number | undefined;
+  let scannedBatch: string | undefined;
+  const mcpState = () => ctx.mcpManager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown';
+
+  async function tick(): Promise<void> {
+    if (disposed || working) return;
+    working = true;
+    let agent: Agent | undefined;
+    let issue: string | undefined;
+    try {
+      const lease = read<{ time: number }>(inChannel('lease.json'));
+      if (!lease || Date.now() - lease.time >= leaseMs) {
+        process.kill(process.pid, 'SIGTERM');
+        return;
+      }
+      agent = ctx.agents.get(config.sessionId);
+      if (!agent && Date.now() >= tryResumeAfter) {
+        tryResumeAfter = Date.now() + 2000;
+        resume = await ctx.agents.resume({
+          resumeSessionId: config.sessionId,
+          async setup(scope, restored) {
+            const preset = ctx.agentPresets.presetForSession(restored.session);
+            if (preset) await ctx.agentPresets.mount(scope, preset);
+          },
+        });
+        if (disposed) { await resume.dispose(); return; }
+        agent = resume.agent ?? ctx.agents.get(config.sessionId);
+      }
+      if (!agent || agent.session.id !== config.sessionId) return;
+
+      const cancel = read<{ id: string }>(inChannel('cancel.json'));
+      if (cancel && cancel.id !== lastCancel && /^[a-f0-9-]{36}$/.test(cancel.id)) {
+        lastCancel = cancel.id;
+        if (claim(inChannel(`cancel-${cancel.id}`), config.channel, agent.session.seq) && agent.status === 'running') {
+          agent.cancel({ kind: 'user' });
+        }
+      }
+      const offer = read<Batch>(inChannel('offer.json'));
+      if (!offer || offer.sessionId !== config.sessionId || !/^[a-f0-9-]{36}$/.test(offer.id)) {
+        progress = undefined;
+        scannedBatch = undefined;
+        return;
+      }
+
+      if (scannedBatch !== offer.id) {
+        scannedBatch = offer.id;
+        scannedSeq = undefined;
+        progress = undefined;
+      }
+      if (progress?.phase === 'finished') return;
+      const path = join(config.intents, `${offer.id}.json`);
+      const intent = read<{ floor: number }>(path);
+      if (intent) {
+        if (scannedSeq === agent.session.seq) return;
+        const seq = agent.session.seq;
+        const evidence = await findEvidence(ctx, config.sessionId, offer.id, intent.floor);
+        if (evidence && !await ctx.sessions.flush(agent.session)) throw new Error('DSH storage did not acknowledge flush');
+        progress = evidence ?? { id: offer.id, phase: 'uncertain' };
+        scannedSeq = seq;
+        return;
+      }
+      if (offer.acceptedAt) {
+        progress = { id: offer.id, phase: 'uncertain' };
+        return;
+      }
+      if (offer.debug && offer.debug.expiresAt <= Date.now()) {
+        progress = { id: offer.id, phase: 'expired' };
+        return;
+      }
+      if (offer.debug && mcpState() !== 'connected') return;
+      if (agent.status === 'idle' && claim(path, config.intents, agent.session.seq)) {
+        const text = offer.debug
+          ? JSON.stringify({ source: 'debug', requestId: offer.debug.requestId, question: offer.messages[0].text,
+            instructions: 'Answer this operator question by calling the BotMosire MCP tool debug_reply with this requestId and your answer as text.' })
+          : offer.messages.map(event => JSON.stringify({ source: event.source, id: event.id, sequence: event.sequence, text: event.text,
+            qq: event.qq && { kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender, mentioned: event.qq.mentioned, replyId: event.qq.replyId } })).join('\n');
+        agent.followup({
+          id: `botmosire-${offer.id}`, role: 'user',
+          content: [{ type: 'text', text }],
+          source: { kind: 'botmosire-inbox', batchId: offer.id },
+        });
+      }
+    } catch {
+      issue = agent ? 'DSH_BRIDGE_ERROR' : 'DSH_SESSION_UNAVAILABLE';
+    } finally {
+      working = false;
+      if (!disposed) {
+        writeJson(inChannel('report.json'), {
+          generation: config.generation, sessionId: config.sessionId, time: Date.now(),
+          ready: agent?.session.id === config.sessionId && !issue, busy: agent?.status === 'running',
+          mcp: mcpState(),
+          error: issue, batch: progress,
+        } satisfies DshReport);
+      }
+    }
+  }
+
+  const run = () => { void tick().catch(() => console.error('BotMosire bridge could not write its status')); };
+  const timer = setInterval(run, 200);
+  ctx.effect(() => async () => {
+    disposed = true;
+    clearInterval(timer);
+    unregister();
+    await resume?.dispose();
+  });
+  run();
+}
