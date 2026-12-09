@@ -9,6 +9,8 @@ import { readDshPresetSelection } from './dsh-operations.js';
 import { privateDirectory, writeJson } from './local.js';
 import { contextBatchFile, type ContextBatch } from './memory-format.js';
 import { version } from './version.js';
+import type { DshLaunchSettings } from './runtime-config.js';
+import type { ModelRequest, ModelSelection } from './dsh-model.js';
 
 export interface DshOptions {
   sessionId: string;
@@ -30,6 +32,8 @@ export interface DshReport {
   presets?: { id: string; name?: string; available: boolean }[];
   drained?: string;
   error?: string;
+  modelControl?: boolean;
+  model?: { next: ModelSelection | null; lastUsed: ModelSelection | null };
   batch?: { id: string; phase: 'uncertain' | 'accepted' | 'finished' | 'expired'; outcome?: string };
 }
 
@@ -46,8 +50,55 @@ export class DshRuntime {
   private draining?: string;
   private exit: { code: number | null; signal: string | null } | null = null;
   private activeBridge?: { path: string; version: string };
+  private modelPending = false;
 
-  constructor(private readonly dir: string, private readonly options: DshOptions, private readonly entry: string) {}
+  constructor(private readonly dir: string, private options: DshOptions, private readonly entry: string) {}
+
+  launchSettings(): DshLaunchSettings {
+    const { home, profile, port } = this.options;
+    return { home, profile, port };
+  }
+
+  setLaunchSettings(settings: DshLaunchSettings): void {
+    this.options = { ...this.options, ...settings };
+  }
+
+  async modelCommand(value: ModelRequest): Promise<unknown> {
+    const channel = this.channel;
+    const report = this.report();
+    if (!channel || !report?.ready) throw new Error('The bound DSH session is not ready');
+    if (!report.modelControl) throw new Error('The active DSH bridge does not support session model control');
+    if (this.draining) throw new Error('The DSH session is draining');
+    if (this.modelPending) throw new Error('The DSH model control is busy; retry shortly');
+    const id = randomUUID();
+    const expires = Date.now() + 8500;
+    const request = join(channel, 'model-request.json');
+    const response = join(channel, 'model-response.json');
+    this.modelPending = true;
+    try {
+      writeJson(request, { id, expires, value });
+      while (this.channel === channel && Date.now() < expires) {
+        let result: { id: string; ok: boolean; value?: unknown; error?: string };
+        try {
+          result = JSON.parse(readFileSync(response, 'utf8')) as typeof result;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          await delay(50);
+          continue;
+        }
+        if (result.id === id) {
+          if (!result.ok) throw new Error(result.error ?? 'DSH model control failed');
+          return result.value;
+        }
+        await delay(50);
+      }
+      throw new Error('DSH model control did not confirm the result; read the current selection before retrying');
+    } finally {
+      this.modelPending = false;
+      rmSync(request, { force: true });
+      rmSync(response, { force: true });
+    }
+  }
 
   tick(): void {
     if (!this.child && !this.stopping && Date.now() >= this.retryAt) this.start();

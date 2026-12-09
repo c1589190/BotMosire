@@ -25,6 +25,14 @@ const tools = [
   { name: 'mock_info', description: 'Query the simulated source' },
 ].map(tool => ({ ...tool, inputSchema: { type: 'object', properties: {} as Record<string, unknown>, additionalProperties: false, required: [] as string[] } }));
 tools.push(
+  { name: 'bm_config', description: 'Describe, read, update, or reset BotMosire runtime settings. Get the scope before updating. DSH launch changes return an operation ID.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['describe', 'get', 'update', 'reset'] },
+      scope: { ...string, enum: ['inbox', 'onebot', 'dsh'] }, patch: { type: 'object' }, expectedRevision: string },
+      additionalProperties: false, required: ['action', 'scope'] } },
+  { name: 'harness_model', description: 'Get, list, set, or restore the bound DSH session model. Set supplies a model with an optional provider or adjusts reasoningEffort alone. Use null for the model default. The next unprepared request uses the new selection.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore'] },
+      provider: string, model: string, reasoningEffort: { type: ['string', 'null'] } },
+      additionalProperties: false, required: ['action'] } },
   { name: 'memory_write', description: 'Save a durable note, or import a whole UTF-8 file from downloads or media. Use tags and source references for later retrieval.',
     inputSchema: { type: 'object', properties: { text: { ...string, maxLength: memoryTextLimit }, file: string, tags: string,
       source_kind: { ...string, enum: memorySourceKinds }, source_ref: string, context_ref: { ...string, description: 'session=<id>#seq=<n>' } },
@@ -43,7 +51,7 @@ tools.push(
   { name: 'harness_lifecycle', description: 'Schedule a restart of the managed DSH process and return an operation ID. The bound session resumes after the current turn finishes.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['restart'] }, requestId: string },
       additionalProperties: false, required: ['action'] } },
-  { name: 'harness_operation_status', description: 'Read a managed DSH restart or preset change result by operation ID.',
+  { name: 'harness_operation_status', description: 'Read a managed DSH restart, preset, or launch configuration result by operation ID.',
     inputSchema: { type: 'object', properties: { operation: string }, additionalProperties: false, required: ['operation'] } },
   { name: 'harness_preset', description: 'List native DSH presets, apply a registered preset to the bound session, or return to its original preset. Use and reset schedule a DSH restart.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['list', 'use', 'reset'] }, preset: string, requestId: string },
@@ -151,6 +159,8 @@ const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
   if (name === 'qq_remote_history' || Object.hasOwn(directoryReads, name)) return ['qq-read', { ...args, tool: name }];
   switch (name) {
+    case 'bm_config': return ['runtime-config', args];
+    case 'harness_model': return ['dsh-model', args];
     case 'memory_write':
     case 'memory_search':
     case 'memory_view':

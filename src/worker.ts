@@ -11,7 +11,9 @@ import type { ContextBatch } from './memory-format.js';
 import { openMemory } from './memory-sqlite.js';
 import { Notebook, type MemoryRequest } from './memory.js';
 import type { BoardMessage, BoardQuery, HistoryQuery } from './message-board.js';
-import { OneBot, readOneBotAccounts, type QqTarget, type SendResult } from './onebot.js';
+import { readOneBotAccounts, type OneBot, type OneBotConfig, type QqTarget, type SendResult } from './onebot.js';
+import { OneBotReload } from './onebot-reload.js';
+import { readConfig } from './runtime-config.js';
 
 export const roles = ['inbox', 'source', 'agent'] as const;
 export type Role = typeof roles[number];
@@ -21,10 +23,11 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   let inbox: Inbox | undefined;
   let memory: ReturnType<typeof openMemory> | undefined;
   let agentBatch: Batch | null = null;
-  const sources = role === 'source' && sessionId ? readOneBotAccounts(sessionId).map(config => new OneBot(config)) : [];
-  let offered: { source: OneBot; events: SourceEvent[] }[] = [];
+  const onebot = role === 'source' ? new OneBotReload(readConfig<OneBotConfig[] | null>(dir, 'onebot')?.settings ??
+    (sessionId ? readOneBotAccounts(sessionId) : [])) : undefined;
 
   function selectSource(account?: string): OneBot {
+    const sources = onebot!.active;
     if (account === undefined && sources.length === 1) return sources[0];
     const source = sources.find(candidate => {
       const status = candidate.status();
@@ -42,6 +45,9 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   function handle(action: string, payload: unknown): unknown {
     if (inbox) {
       switch (action) {
+        case 'low-priority-interval':
+          inbox.lowIntervalMs = payload as number | null;
+          return inbox.status().lowPriorityIntervalMs;
         case 'memory': {
           const [operation, args] = payload as MemoryRequest;
           const database = memory ??= openMemory(dir);
@@ -99,24 +105,21 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         }
       }
     }
-    if (role === 'source') {
+    if (onebot) {
+      const sources = onebot.active;
+      if (action === 'prepare-onebot-settings') return onebot.prepare(payload as OneBotConfig[]);
+      if (action === 'commit-onebot-settings') return onebot.commit();
+      if (action === 'discard-onebot-settings') return onebot.discard();
+      if (action === 'events') return onebot.events();
+      if (action === 'confirm-events') return onebot.confirm(payload);
+      if (action === 'status') {
+        const buffered = onebot.buffered();
+        if (!sources.length) return buffered ? { kind: 'onebot11', ready: false, buffered } : null;
+        if (sources.length === 1) return { ...sources[0].status(), buffered };
+        const accounts = sources.map(source => source.status());
+        return { kind: 'onebot11', ready: accounts.every(account => account.ready), accounts, buffered };
+      }
       if (sources.length) {
-        if (action === 'status') {
-          if (sources.length === 1) return sources[0].status();
-          const accounts = sources.map(source => source.status());
-          return { kind: 'onebot11', ready: accounts.every(account => account.ready), accounts,
-            buffered: accounts.reduce((sum, account) => sum + account.buffered, 0) };
-        }
-        if (action === 'events') {
-          offered = sources.map(source => ({ source, events: source.events() }));
-          return offered.flatMap(item => item.events);
-        }
-        if (action === 'confirm-events') {
-          if (payload !== offered.reduce((sum, item) => sum + item.events.length, 0)) throw new Error('OneBot event batch mismatch');
-          for (const item of offered) item.source.confirm(item.events.length);
-          offered = [];
-          return;
-        }
         if (action === 'directories') return selectSource().directories();
         if (action === 'file') {
           const { message, query } = payload as { message: BoardMessage; query: ImageQuery };
@@ -186,7 +189,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
     try {
       memory?.close();
       inbox?.close();
-      for (const source of sources) source.stop();
+      onebot?.stop();
     } finally {
       release?.();
       process.exit(0);

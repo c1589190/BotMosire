@@ -27,7 +27,7 @@ export interface QqMessage extends QqTarget {
   sentAt?: number;
   recalled?: boolean;
 }
-interface Config {
+export interface OneBotConfig {
   url: string;
   token?: string;
   account?: string;
@@ -117,14 +117,17 @@ export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceE
   };
 }
 
-export function readOneBotAccounts(path: string): Config[] {
+export function readOneBotAccounts(path: string): OneBotConfig[] {
   const info = lstatSync(path);
   if (!info.isFile() || (info.mode & 0o077) || info.uid !== process.getuid?.() || info.size > 16384) {
     throw new Error('OneBot configuration must be an owner-only regular file');
   }
-  const root = object(JSON.parse(readFileSync(path, 'utf8')));
+  return parseOneBotAccounts(object(JSON.parse(readFileSync(path, 'utf8'))));
+}
+
+export function parseOneBotAccounts(root: Data, allowEmpty = false): OneBotConfig[] {
   if (root.accounts === undefined) return [parseConfig(root)];
-  if (!Array.isArray(root.accounts) || !root.accounts.length || root.accounts.length > 8) {
+  if (!Array.isArray(root.accounts) || (!allowEmpty && !root.accounts.length) || root.accounts.length > 8) {
     throw new Error('Configure one to eight OneBot accounts');
   }
   const accounts = root.accounts.map(item => parseConfig(object(item)));
@@ -134,7 +137,7 @@ export function readOneBotAccounts(path: string): Config[] {
   return accounts;
 }
 
-function parseConfig(raw: Data): Config {
+function parseConfig(raw: Data): OneBotConfig {
   let url: URL;
   try { url = new URL(String(raw.url ?? '')); } catch { throw new Error('Invalid OneBot WebSocket URL'); }
   if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) {
@@ -158,7 +161,7 @@ interface Pending {
 }
 
 export class OneBot {
-  private readonly config: Config;
+  private config: OneBotConfig;
   private ws?: WebSocket;
   private retry?: NodeJS.Timeout;
   private readonly pending = new Map<string, Pending>();
@@ -176,9 +179,17 @@ export class OneBot {
   private discovery?: ReturnType<OneBot['discover']>;
   private provider: { name: string; version: string; protocol?: string } | null = null;
 
-  constructor(config: Config) {
+  constructor(config: OneBotConfig) {
     this.config = config;
     this.connect();
+  }
+
+  matchesConnection(config: OneBotConfig): boolean {
+    return this.config.url === config.url && this.config.token === config.token && this.config.account === config.account;
+  }
+
+  setPolicy(config: OneBotConfig): void {
+    this.config = config;
   }
 
   private connect(): void {

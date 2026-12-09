@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { DshRuntime } from './dsh.js';
 import { lock, privateDirectory, writeJson } from './local.js';
 import { readMaintenance } from './upgrade.js';
+import { readConfig, saveConfig, type DshLaunchSettings, type SavedConfig } from './runtime-config.js';
 
 export const operationIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 export function validPresetId(value: unknown): value is string {
@@ -18,9 +19,16 @@ export interface DshOperationRequest {
   requestId?: string;
 }
 
+interface LaunchChange {
+  previous: SavedConfig<DshLaunchSettings | null>;
+  previousEffective: DshLaunchSettings;
+  next: SavedConfig<DshLaunchSettings | null>;
+  effective: DshLaunchSettings;
+}
+
 interface Receipt {
   id: string;
-  action: 'restart' | 'preset';
+  action: 'restart' | 'preset' | 'launch';
   state: State;
   createdAt: number;
   finishedAt?: number;
@@ -30,6 +38,7 @@ interface Receipt {
   previousSelection: string | null;
   selection?: string | null;
   expectedPreset?: string;
+  launch?: LaunchChange;
   preset?: string;
   error?: string;
 }
@@ -112,6 +121,9 @@ export class DshOperations {
       const receipt = readDshOperation(this.dir, id);
       if (receipt.state === 'RESTARTING' || receipt.state === 'ROLLING_BACK') {
         if (receipt.action === 'preset') setSelection(this.dir, receipt.previousSelection);
+        if (receipt.launch && readConfig(this.dir, 'dsh')?.revision === receipt.launch.next.revision) {
+          saveConfig(this.dir, 'dsh', receipt.launch.previous);
+        }
       }
       if (!['SUCCEEDED', 'ROLLED_BACK', 'FAILED'].includes(receipt.state)) {
         this.save({ ...receipt, state: 'FAILED', finishedAt: Date.now(), error: 'The BotMosire supervisor was interrupted' });
@@ -122,12 +134,23 @@ export class DshOperations {
     }
   }
 
-  enqueue(request: DshOperationRequest): Receipt {
+  launchChange(next: SavedConfig<DshLaunchSettings | null>, effective: DshLaunchSettings): Receipt {
+    const previous = readConfig<DshLaunchSettings | null>(this.dir, 'dsh') ?? { revision: 'startup', settings: null };
+    return this.enqueue({}, { previous, previousEffective: this.dsh.launchSettings(), next, effective });
+  }
+
+  activeLaunch(): string | undefined {
+    if (!this.pending || !existsSync(this.activePath)) return;
+    const { id } = JSON.parse(readFileSync(this.activePath, 'utf8')) as { id: string };
+    if (readDshOperation(this.dir, id).action === 'launch') return id;
+  }
+
+  enqueue(request: DshOperationRequest, launch?: LaunchChange): Receipt {
     const id = request.requestId ?? randomUUID();
     const path = receiptPath(this.dir, id);
     if (existsSync(path)) {
       const saved = readDshOperation(this.dir, id);
-      if (saved.selection !== request.preset) throw new Error('DSH operation ID already used for a different request');
+      if (saved.launch || saved.selection !== request.preset) throw new Error('DSH operation ID already used for a different request');
       return saved;
     }
     if (this.pending) throw new Error('Another DSH operation is in progress');
@@ -136,15 +159,15 @@ export class DshOperations {
       if (readMaintenance(this.dir)) throw new Error('Another maintenance operation is in progress');
       const report = this.dsh.report();
       if (!report?.ready || report.mcp !== 'connected') throw new Error('The bound DSH session is not ready');
-      const expectedPreset = request.preset === null ? report.nativePreset : request.preset;
+      const expectedPreset = request.preset === null ? report.nativePreset : request.preset ?? (launch ? report.preset : undefined);
       if (request.preset !== undefined && (!expectedPreset ||
           !report.presets?.some(row => row.id === expectedPreset && row.available))) {
         throw new Error('The requested DSH preset is missing or unavailable');
       }
       privateDirectory(join(this.dir, 'dsh-operations'));
-      const receipt: Receipt = { id, action: request.preset === undefined ? 'restart' : 'preset', state: 'QUEUED',
+      const receipt: Receipt = { id, action: launch ? 'launch' : request.preset === undefined ? 'restart' : 'preset', state: 'QUEUED',
         createdAt: Date.now(), previousGeneration: report.generation, sessionId: report.sessionId,
-        previousSelection: readDshPresetSelection(this.dir) ?? null, selection: request.preset, expectedPreset };
+        previousSelection: readDshPresetSelection(this.dir) ?? null, selection: request.preset, expectedPreset, launch };
       this.save(receipt);
       writeJson(this.activePath, { id });
       writeJson(this.maintenancePath, { id, until: Date.now() + drainMs + reconnectMs * 2 + 20000 });
@@ -203,8 +226,13 @@ export class DshOperations {
         setSelection(this.dir, initial.selection ?? null);
         applied = true;
       }
+      if (initial.launch) {
+        this.dsh.setLaunchSettings(initial.launch.effective);
+        applied = true;
+      }
       await this.dsh.restart(signal);
       const report = await waitReady(initial.previousGeneration, initial.expectedPreset);
+      if (initial.launch) saveConfig(this.dir, 'dsh', initial.launch.next);
       receipt.generation = report.generation;
       receipt.preset = report.preset;
       finish('SUCCEEDED');
@@ -214,10 +242,13 @@ export class DshOperations {
         stage('ROLLING_BACK');
         try {
           const generation = this.dsh.status().generation;
-          setSelection(this.dir, initial.previousSelection);
+          if (initial.launch) {
+            this.dsh.setLaunchSettings(initial.launch.previousEffective);
+            if (readConfig(this.dir, 'dsh')?.revision === initial.launch.next.revision) saveConfig(this.dir, 'dsh', initial.launch.previous);
+          } else setSelection(this.dir, initial.previousSelection);
           if (!signal.aborted) {
             await this.dsh.restart(signal);
-            const report = await waitReady(generation, initial.previousSelection ?? undefined);
+            const report = await waitReady(generation, initial.launch ? initial.expectedPreset : initial.previousSelection ?? undefined);
             receipt.generation = report.generation;
             receipt.preset = report.preset;
             finish('ROLLED_BACK', reason);

@@ -6,15 +6,16 @@ import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
 import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
+import { controlDshModel, currentDshModel, type ModelAgent, type ModelLlm, type ModelRequest } from './dsh-model.js';
 
-interface Session {
-  id: string;
+type Session = ModelAgent['session'] & {
   seq: number;
-}
+};
 interface Agent {
   session: Session;
   status: string;
   ctx?: unknown;
+  model?: ModelAgent['model'];
   followup(message: unknown): void;
   cancel(cause: { kind: 'user' }): void;
 }
@@ -43,6 +44,7 @@ interface Context {
   };
   sessions: { flush(session: Session): Promise<boolean> };
   sessionQuery: SessionQuery;
+  llm: ModelLlm;
   mcpManager: {
     register(name: string, options: { transport: 'stdio'; command: string; args: string[] }): () => void;
     list(): { name: string; status?: { state?: string } }[];
@@ -50,7 +52,7 @@ interface Context {
 }
 
 export const name = 'botmosire-bridge';
-export const inject = ['agents', 'agentPresets', 'sessions', 'sessionQuery', 'mcpManager'];
+export const inject = ['agents', 'agentPresets', 'sessions', 'sessionQuery', 'mcpManager', 'llm'];
 
 function read<T>(path: string): T | undefined {
   try {
@@ -125,10 +127,30 @@ export function apply(ctx: Context, config: Config): void {
   let nextInventory = 0;
   let refreshingInventory = false;
   let drained: string | undefined;
+  let lastModelControl: string | undefined;
+  let modelControlBusy = false;
   const mcpState = () => ctx.mcpManager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown';
   const nativePreset = (agent: Agent) => ctx.agentPresets.presetForSession(agent.session) ?? ctx.agentPresets.defaultId;
   const effectivePreset = (agent: Agent) => agent.ctx && ctx.agentPresets.composedPreset ?
     ctx.agentPresets.composedPreset(agent.ctx) : mountedPreset;
+
+  const modelRequestPath = inChannel('model-request.json');
+  function handleModelControl(agent: Agent): void {
+    if (modelControlBusy || !agent.model || !ctx.llm) return;
+    const request = read<{ id: string; expires: number; value: ModelRequest }>(modelRequestPath);
+    if (!request || lastModelControl === request.id || request.expires <= Date.now()) return;
+    lastModelControl = request.id;
+    modelControlBusy = true;
+    const live = () => !disposed && request.expires > Date.now() &&
+      ctx.agents.get(config.sessionId) === agent && read<{ id: string }>(modelRequestPath)?.id === request.id;
+    const reply = (result: { ok: true; value: unknown } | { ok: false; error: string }) => {
+      if (live()) writeJson(inChannel('model-response.json'), { id: request.id, ...result });
+    };
+    void controlDshModel(agent, ctx.llm, config.dir, request.value, () => ctx.sessions.flush(agent.session), live)
+      .then(value => reply({ ok: true, value }), error => reply({ ok: false,
+        error: error instanceof Error ? error.message.slice(0, 300) : 'DSH model operation failed' }))
+      .catch(() => undefined).finally(() => { modelControlBusy = false; });
+  }
 
   async function tick(): Promise<void> {
     if (disposed || working) return;
@@ -169,6 +191,7 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const drainId = read<{ id: string }>(inChannel('drain.json'))?.id;
+      if (!drainId) handleModelControl(agent);
       if (!drainId || agent.status !== 'idle') drained = undefined;
       else if (drained !== drainId && await ctx.sessions.flush(agent.session) && agent.status === 'idle') drained = drainId;
       if (agent.status === 'idle' && !drainId) {
@@ -249,6 +272,8 @@ export function apply(ctx: Context, config: Config): void {
           nativePreset: agent && nativePreset(agent),
           preset: agent && effectivePreset(agent),
           presets,
+          modelControl: !!agent?.model && !!ctx.llm,
+          model: agent && currentDshModel(agent),
           drained: agent?.status === 'idle' ? drained : undefined,
           error: issue, batch: progress,
         } satisfies DshReport);

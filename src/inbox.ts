@@ -47,7 +47,7 @@ export interface Batch {
 export class Inbox {
   private readonly db: DatabaseSync;
 
-  constructor(path: string, sessionId = 'mock-session', private readonly lowIntervalMs: number | null = defaultLowPriorityMs) {
+  constructor(path: string, sessionId = 'mock-session', public lowIntervalMs: number | null = defaultLowPriorityMs) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;

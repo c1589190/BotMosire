@@ -188,6 +188,36 @@ botmosire --data-dir DIR harness preset reset
 
 `cordis` 是 DSH 原生 Creator 预设。也可以在 DSH Web 另开 Creator 会话，用原生工作流安装插件或创作自定义预设，再用 `harness_preset use` 把它应用到 Bot 会话。希望保持原人设时，在 DSH 中基于原预设创建副本并添加所需的 Creator 工具，再选择该副本。Agent 使用者与所有者 CLI 共用管理接口。[DSH Creator 与原生预设](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/client/ui-agent-preset/README.md) · [DSH 插件管理](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/boot/plugin-manager/README.md)
 
+## 在线配置
+
+`bm_config` 和 CLI 均支持 `describe`、`get`、`update`、`reset`。按 `inbox`、`onebot` 或 `dsh` 选择范围。一次提交可修改同组多个字段。读取会返回修订号，更新或重置可带上刚读到的修订号以发现并发修改。重置恢复启动参数或 OneBot 启动配置文件提供的基线。
+
+```bash
+botmosire --data-dir DIR config describe inbox
+botmosire --data-dir DIR config get inbox
+botmosire --data-dir DIR config update inbox '{"lowPriorityIntervalSeconds":1800}'
+botmosire --data-dir DIR config update inbox '{"lowPriorityIntervalSeconds":null}'
+botmosire --data-dir DIR config reset inbox
+botmosire --data-dir DIR config update dsh '{"port":3081}'
+```
+
+Inbox 用新间隔重算未投递的低优先级消息。间隔设为 `null` 时，积压仍在面板里。已生效的策略由运行目录持久保存。DSH 的 `home`、`profile` 和 `port` 由托管重启应用。请求先返回操作 ID，随后可用 `harness_operation_status` 或 `harness operation` 查询恢复结果。
+
+OneBot 更新传入 `accounts` 列表。对保留的账号只填账号 ID 和要改的字段，其余沿用现值。只有一个现有账号且只提交一项时，也可省略账号 ID。改变 `peers`、`readOnly` 或 `settleMs` 时沿用连接，改变连接信息时先验证候选登录。空列表停用 OneBot。查询只展示连接来源及是否已配置凭据。给带凭据的 CLI 配置文件设为仅所有者可读，并用 `config update onebot @FILE` 提交。
+
+## 当前会话的模型和思考等级
+
+`harness_model` 支持 `get`、`list`、`set`、`restore`，作用于 BotMosire 绑定的 DSH 会话。模型 ID 和思考档位以 `list` 返回的 provider 目录为准。只传 `reasoningEffort` 时沿用当前模型，该字段为 `null` 时恢复适配器默认档位。切到不同模型且省略档位时，使用目标模型的默认档位。
+
+```bash
+botmosire --data-dir DIR harness model get
+botmosire --data-dir DIR harness model list
+botmosire --data-dir DIR harness model set '{"reasoningEffort":"medium"}'
+botmosire --data-dir DIR harness model restore
+```
+
+`next` 是下一次尚未准备的模型请求将采用的选择，`lastUsed` 是最近一次已记录请求的配置。工具调用后如果本轮还有续答，续答就可能使用新选择。`saved` 表示 DSH 是否确认会话落盘。跨模型时 DSH 仍负责检查上下文容量和压缩，模型目录会同时显示可获知的上下文窗口。切换写入绑定会话的原生状态。分阶段升级时，会话模型工具在 bridge 更新后可用。
+
 ## Agent 发起分阶段升级
 
 使用 Python 3.12+ 和 systemd 用户服务。先在私有运行目录放置 `upgrade.json`，指定版本目录、运行时设置文件及服务名。服务启动器从运行时设置读取 `release` 指向的版本。该设置还保存绑定的 `session` 和 Node 可执行文件路径 `node`。

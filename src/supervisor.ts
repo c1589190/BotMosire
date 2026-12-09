@@ -13,8 +13,13 @@ import { DshOperations } from './dsh-operations.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
 import { defaultLowPriorityMs } from './inbox-schedule.js';
 import type { BoardMessage } from './message-board.js';
-import type { OneBot, QqTarget, SendResult } from './onebot.js';
+import { readOneBotAccounts, type OneBot, type OneBotConfig, type QqTarget, type SendResult } from './onebot.js';
+import { describeOneBot, patchOneBot } from './onebot-reload.js';
 import { lock, privateDirectory, writeJson } from './local.js';
+import {
+  configFields, dshLaunchSettings, inboxSettings, readConfig, saveConfig,
+  type ConfigRequest, type ConfigScope, type DshLaunchSettings, type InboxSettings, type SavedConfig,
+} from './runtime-config.js';
 import { readMaintenance, type Maintenance } from './upgrade.js';
 import { version } from './version.js';
 import { roles, type Role } from './worker.js';
@@ -45,6 +50,11 @@ class Supervisor {
   private maintenance: Maintenance | null = null;
   private nextContextSync = 0;
   private contextSyncError: string | null = null;
+  private readonly configurationWork = new Set<Promise<void>>();
+  private readonly configuring = new Set<ConfigScope>();
+  private inboxConfig?: SavedConfig<InboxSettings | null>;
+  private sourceConfig?: SavedConfig<OneBotConfig[] | null>;
+  private sourceStartup: OneBotConfig[] = [];
 
   constructor(private readonly dir: string, private readonly entry: string, private readonly manual: boolean,
     private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string,
@@ -64,7 +74,12 @@ class Supervisor {
     const stop = () => { this.stopping = true; };
     try {
       privateDirectory(this.channel);
+      this.inboxConfig = readConfig(this.dir, 'inbox');
+      this.sourceConfig = readConfig(this.dir, 'onebot');
+      this.sourceStartup = this.onebotConfig ? readOneBotAccounts(this.onebotConfig) : [];
       this.dshOperations?.recoverInterrupted();
+      const launch = readConfig<DshLaunchSettings | null>(this.dir, 'dsh')?.settings;
+      if (launch) this.dsh?.setLaunchSettings(launch);
       process.once('SIGTERM', stop);
       process.once('SIGINT', stop);
       this.saveStatus();
@@ -73,7 +88,7 @@ class Supervisor {
           this.maintenance = readMaintenance(this.dir);
           this.startWorkers();
           await this.receiveCommands();
-          if (!this.stopping && this.onebotConfig) await this.pollOneBot();
+          if (!this.stopping) await this.pollOneBot();
           if (!this.stopping && this.workers.get('inbox')?.ready) this.dsh?.tick();
           if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
           if (!this.stopping && this.dsh) await this.syncMemoryContext();
@@ -93,6 +108,7 @@ class Supervisor {
       try {
         await this.dshOperations?.shutdown();
         const stops = await Promise.allSettled([this.dsh?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
+        await Promise.allSettled(this.configurationWork);
         if (stops.some(stop => stop.status === 'rejected')) throw new Error('Could not stop all workers');
         this.saveStatus();
       } finally {
@@ -118,7 +134,7 @@ class Supervisor {
         this.failures.set(role, count);
         this.retryAt.set(role, Date.now() + Math.min(2000, 100 * 2 ** Math.min(count, 5)));
       }, role === 'inbox' ? this.dshOptions?.sessionId : role === 'source' ? this.onebotConfig : undefined,
-      role === 'inbox' ? this.lowIntervalMs : undefined);
+      role === 'inbox' ? this.effectiveLowInterval : undefined);
       this.workers.set(role, worker);
     }
   }
@@ -216,6 +232,11 @@ class Supervisor {
 
   private async execute(command: Command): Promise<unknown> {
     switch (command[0]) {
+      case 'runtime-config': return this.configure(command[1]);
+      case 'dsh-model':
+        if (!this.dsh) throw new Error('DSH Web is not configured');
+        if (readMaintenance(this.dir)) throw new Error('Another maintenance operation is in progress');
+        return this.dsh.modelCommand(command[1]);
       case 'memory': return this.worker('inbox').call('memory', command.slice(1));
       case 'upgrade-reload-bridge': {
         const report = this.dsh?.report();
@@ -280,14 +301,14 @@ class Supervisor {
       case 'qq-forward':
       case 'qq-voice':
       case 'qq-transcribe': {
-        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         const query = command[1];
         const message = await this.worker('inbox').call<BoardMessage>('qq-message', query.sequence);
         return this.worker('source').call(command[0].slice(3), { message, query });
       }
       case 'qq-capabilities':
       case 'qq-source-status':
-        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         return this.worker('source').call(command[0] === 'qq-capabilities' ? 'capabilities' : 'status');
       case 'qq-operation-status':
         return this.worker('inbox').call('lookup-send', command[1]);
@@ -375,7 +396,7 @@ class Supervisor {
         return this.sendQq(operation, target, prepared.text, prepared.history, { wire: prepared.wire });
       }
       case 'qq-read': {
-        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         const { events, ...page } = await this.worker('source')
           .call<{ events?: SourceEvent[] } & Record<string, unknown>>('query', command[1]);
         if (!events) return page;
@@ -383,7 +404,7 @@ class Supervisor {
         return { ...page, stored };
       }
       case 'qq-directories':
-        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         return this.worker('source').call('directories');
       case 'qq-reply': {
         const target = await this.worker('inbox').call<QqTarget>('target', command[2]);
@@ -409,6 +430,90 @@ class Supervisor {
         return { enabled: true };
       case 'finish':
         return { batchId: await this.finishBatch() };
+    }
+  }
+
+  private get effectiveLowInterval(): number | null {
+    const settings = this.inboxConfig?.settings;
+    return settings ? (settings.lowPriorityIntervalSeconds === null ? null : settings.lowPriorityIntervalSeconds * 1000) : this.lowIntervalMs;
+  }
+
+  private get effectiveSources(): OneBotConfig[] { return this.sourceConfig?.settings ?? this.sourceStartup; }
+  private get sourceEnabled(): boolean { return this.effectiveSources.length > 0; }
+
+  private async configure(request: ConfigRequest): Promise<unknown> {
+    const { action, scope, patch, expectedRevision } = request;
+    if (action === 'describe') return { scope, fields: configFields[scope] };
+    if (scope === 'dsh') return this.configureDsh(request);
+    const inbox = scope === 'inbox';
+    const current = inbox ? this.inboxConfig : this.sourceConfig;
+    const revision = current?.revision ?? 'startup';
+    const snapshot = (applying: boolean) => inbox ? {
+      scope, revision: this.inboxConfig?.revision ?? 'startup',
+      settings: { lowPriorityIntervalSeconds: this.effectiveLowInterval === null ? null : this.effectiveLowInterval / 1000 }, applying,
+    } : {
+      scope, revision: this.sourceConfig?.revision ?? 'startup', settings: describeOneBot(this.effectiveSources), applying,
+    };
+    if (action === 'get') return snapshot(this.configuring.has(scope));
+    if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error('Configuration revision changed; read the scope again');
+    if (this.configuring.has(scope)) throw new Error('Configuration is already being applied for this scope');
+    if (readMaintenance(this.dir)) throw new Error('Another maintenance operation is in progress');
+    this.configuring.add(scope);
+    const nextRevision = randomUUID();
+    try {
+      if (inbox) {
+        const worker = this.worker('inbox');
+        const next = { revision: nextRevision, settings: patch ? inboxSettings(patch) : null };
+        saveConfig(this.dir, scope, next);
+        this.inboxConfig = next;
+        const confirmed = await this.applyPersisted(worker, 'low-priority-interval', this.effectiveLowInterval);
+        this.needsOffer = true;
+        return snapshot(!confirmed);
+      }
+      const worker = this.worker('source');
+      const next = { revision: nextRevision, settings: patch ? patchOneBot(this.effectiveSources, patch) : null };
+      try {
+        await worker.call('prepare-onebot-settings', next.settings ?? this.sourceStartup);
+        if (this.stopping || readMaintenance(this.dir)) throw new Error('Maintenance started before OneBot configuration could be committed');
+        saveConfig(this.dir, scope, next);
+        this.sourceConfig = next;
+      } catch (error) {
+        await worker.call('discard-onebot-settings').catch(() => undefined);
+        throw error;
+      }
+      const confirmed = await this.applyPersisted(worker, 'commit-onebot-settings');
+      return snapshot(!confirmed);
+    } finally {
+      this.configuring.delete(scope);
+    }
+  }
+
+  private configureDsh({ action, expectedRevision, patch }: ConfigRequest): unknown {
+    if (!this.dsh || !this.dshOperations || !this.dshOptions) throw new Error('DSH Web is not configured');
+    const { home, profile, port } = this.dshOptions;
+    const startup = { home, profile, port };
+    const saved = readConfig<DshLaunchSettings | null>(this.dir, 'dsh');
+    const revision = saved?.revision ?? 'startup';
+    const current = saved?.settings ?? startup;
+    if (action === 'get') {
+      const operationId = this.dshOperations.activeLaunch();
+      return { scope: 'dsh', revision, settings: current, applying: !!operationId, operationId };
+    }
+    if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error('Configuration revision changed; read the scope again');
+    const settings = patch ? dshLaunchSettings({ ...current, ...patch }) : null;
+    const receipt = this.dshOperations.launchChange({ revision: randomUUID(), settings }, settings ?? startup);
+    this.maintenance = readMaintenance(this.dir);
+    return receipt;
+  }
+
+  private async applyPersisted(worker: WorkerProcess, action: string, payload?: unknown): Promise<boolean> {
+    try {
+      await worker.call(action, payload);
+      return true;
+    } catch {
+      // A replacement worker loads the committed settings at startup.
+      await worker.stop();
+      return false;
     }
   }
 
@@ -440,7 +545,7 @@ class Supervisor {
     management?: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect;
   }): Promise<Outbound> {
     const { wire, recall, forward, management } = dispatch ?? {};
-    if (!this.onebotConfig) throw new Error('OneBot is not configured');
+    if (!this.sourceEnabled) throw new Error('OneBot is not configured');
     const inbox = this.worker('inbox');
     const source = this.workers.get('source');
     if (source?.ready) {
@@ -467,7 +572,7 @@ class Supervisor {
   }
 
   private async receiveCommands(): Promise<void> {
-    const commands = readdirSync(this.channel).filter(name => requestPattern.test(name)).slice(0, this.onebotConfig ? 1 : 16);
+    const commands = readdirSync(this.channel).filter(name => requestPattern.test(name)).slice(0, this.sourceEnabled ? 1 : 16);
     for (const name of commands) {
       if (this.stopping) return;
       const path = join(this.channel, name);
@@ -481,7 +586,12 @@ class Supervisor {
       rmSync(path, { force: true });
       try {
         const command = validateCommand(JSON.parse(raw));
-        if (command[0] === 'qq-read' || command[0] === 'qq-request-decide' || command[0] === 'qq-upload-file' || command[0] === 'qq-message-action' || command[0] === 'qq-manage' || command[0] === 'qq-send-forward' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
+        if (command[0] === 'runtime-config' || command[0] === 'dsh-model') {
+          if (this.configurationWork.size >= 8) throw new Error('Configuration control is busy');
+          const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
+          this.configurationWork.add(operation);
+          void operation.then(() => this.configurationWork.delete(operation));
+        } else if (command[0] === 'qq-read' || command[0] === 'qq-request-decide' || command[0] === 'qq-upload-file' || command[0] === 'qq-message-action' || command[0] === 'qq-manage' || command[0] === 'qq-send-forward' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
           if (this.mediaRequests.size >= 2) throw new Error('QQ media reader is busy. Retry shortly.');
           const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
           this.mediaRequests.add(operation);
@@ -524,7 +634,7 @@ class Supervisor {
       agentRun: this.current,
       inbox: this.inboxStatus,
       onebot: this.sourceStatus,
-      onebotConfigured: !!this.onebotConfig,
+      onebotConfigured: this.sourceEnabled,
       lastError: this.lastError,
       contextSyncError: this.contextSyncError,
       lastExit: this.lastExit,

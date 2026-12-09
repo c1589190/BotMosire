@@ -88,7 +88,8 @@ QQ 等聊天回复经 Inbox 先记录发送操作 ID、账号和目标，校验�
 | `harness_status` | 查看实际运行的宿主、版本、profile、模型、会话、就绪状态和最近故障。 |
 | `harness_lifecycle` | 启动、停止、有序重启或取消当前运行。CLI 可在 Agent 离线时启动它。 |
 | `harness_session` | 查看、新建、恢复会话，执行当前宿主声明支持的会话操作，例如上下文压缩。 |
-| `harness_config` | 查看和应用 profile、模型、工作区、工具和插件配置。需要重启才能应用的变更交给同一套托管流程。 |
+| `bm_config` | 查看、修改或重置 Inbox、OneBot 和 DSH 启动配置。需要重启的变更使用托管操作回执。 |
+| `harness_model` | 通过宿主读取模型目录并修改绑定会话的模型和推理等级。 |
 | `harness_switch` | 选择已安装的宿主或版本，切换并验证就绪，也可请求恢复上一套有效配置。 |
 | `harness_operation_status` | 按操作 ID 查询进度和最终结果，CLI 和重启后的主 Agent 都可读取。 |
 

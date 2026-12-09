@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { readStatus, submit, validateCommand } from './control.js';
 import { runDebug } from './debug-cli.js';
@@ -16,8 +17,11 @@ botmosire --version
 botmosire [--data-dir DIR] run [--manual-agent]
 botmosire [--data-dir DIR] run --dsh-session ID [--dsh-home DIR] [--dsh-profile NAME] [--dsh-port PORT]
 botmosire [--data-dir DIR] status
+botmosire [--data-dir DIR] config get|describe|reset SCOPE [REVISION]
+botmosire [--data-dir DIR] config update SCOPE JSON|@FILE [REVISION]
 botmosire [--data-dir DIR] harness restart [REQUEST_ID] | operation OPERATION_ID
 botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset [REQUEST_ID]
+botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore
 botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
@@ -163,6 +167,18 @@ async function main(args: string[]): Promise<void> {
     console.log(JSON.stringify(readStatus(dir), null, 2));
     return;
   }
+  if (action === 'config') {
+    const [, operation, scope, input, revision] = args;
+    let request: unknown;
+    if (operation === 'update' && input && args.length <= 5) {
+      const patch = JSON.parse(input.startsWith('@') ? readFileSync(input.slice(1), 'utf8') : input);
+      request = { action: operation, scope, patch, expectedRevision: revision };
+    } else if (operation !== 'update' && args.length <= 4) {
+      request = { action: operation, scope, expectedRevision: input };
+    } else throw new Error('Expected config get, describe, update, or reset');
+    console.log(JSON.stringify(await submit(dir, validateCommand(['runtime-config', request])), null, 2));
+    return;
+  }
   if (action === 'debug') {
     console.log(JSON.stringify(await runDebug(dir, args.slice(1)), null, 2));
     return;
@@ -186,13 +202,19 @@ async function main(args: string[]): Promise<void> {
     if (command === 'operation' && args.length === 3) result = readDshOperation(dir, subcommand);
     else {
       let input: unknown[];
-      if (command === 'restart' && args.length <= 3) input = ['dsh-operation', { requestId: subcommand }];
+      if (command === 'model' && (subcommand === 'get' || subcommand === 'restore') && args.length === 3) {
+        input = ['dsh-model', { action: subcommand }];
+      } else if (command === 'model' && subcommand === 'list' && args.length <= 4) {
+        input = ['dsh-model', { action: subcommand, provider: preset }];
+      } else if (command === 'model' && subcommand === 'set' && args.length === 4) {
+        input = ['dsh-model', { ...JSON.parse(preset), action: subcommand }];
+      } else if (command === 'restart' && args.length <= 3) input = ['dsh-operation', { requestId: subcommand }];
       else if (command === 'preset' && subcommand === 'list' && args.length === 3) input = ['dsh-preset-list'];
       else if (command === 'preset' && subcommand === 'use' && args.length >= 4 && args.length <= 5) {
         input = ['dsh-operation', { preset, requestId }];
       } else if (command === 'preset' && subcommand === 'reset' && args.length <= 4) {
         input = ['dsh-operation', { preset: null, requestId: preset }];
-      } else throw new Error('Expected harness restart, operation, or preset');
+      } else throw new Error('Expected harness restart, operation, preset, or model');
       result = await submit(dir, validateCommand(input));
     }
     console.log(JSON.stringify(result, null, 2));
