@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Batch } from './inbox.js';
+import { readDshPresetSelection } from './dsh-operations.js';
 import { privateDirectory, writeJson } from './local.js';
 import { version } from './version.js';
 
@@ -23,6 +24,10 @@ export interface DshReport {
   busy: boolean;
   mcp: string;
   bridgeVersion?: string;
+  nativePreset?: string;
+  preset?: string;
+  presets?: { id: string; name?: string; available: boolean }[];
+  drained?: string;
   error?: string;
   batch?: { id: string; phase: 'uncertain' | 'accepted' | 'finished' | 'expired'; outcome?: string };
 }
@@ -37,6 +42,7 @@ export class DshRuntime {
   private nextLease = 0;
   private stopping = false;
   private offered?: string;
+  private draining?: string;
   private exit: { code: number | null; signal: string | null } | null = null;
   private activeBridge?: { path: string; version: string };
 
@@ -61,7 +67,8 @@ export class DshRuntime {
     const patch = join(channel, 'bridge.yml');
     writeFileSync(patch, JSON.stringify([{ insert: [{
       id: 'botmosire-bridge', name: pathToFileURL(bridge.path).href,
-      config: { channel, intents, generation, sessionId: this.options.sessionId, dir: this.dir, entry: this.entry },
+      config: { channel, intents, generation, sessionId: this.options.sessionId, dir: this.dir, entry: this.entry,
+        preset: readDshPresetSelection(this.dir) },
     }] }]), { mode: 0o600 });
 
     writeJson(join(channel, 'lease.json'), { time: Date.now() });
@@ -77,6 +84,7 @@ export class DshRuntime {
     this.channel = channel;
     this.generation = generation;
     this.offered = undefined;
+    this.draining = undefined;
     this.nextLease = Date.now() + 1000;
     child.once('close', (code, signal) => {
       this.exit = { code, signal };
@@ -119,12 +127,24 @@ export class DshRuntime {
     }
   }
 
-  async restartBridge(): Promise<void> {
+  async restart(signal?: AbortSignal): Promise<void> {
     this.bridge();
     await this.stop();
+    signal?.throwIfAborted();
     this.stopping = false;
     this.retryAt = 0;
     this.tick();
+  }
+
+  requestDrain(id: string): void {
+    if (!this.channel || this.draining === id) return;
+    writeJson(join(this.channel, 'drain.json'), { id });
+    this.draining = id;
+  }
+
+  clearDrain(): void {
+    if (this.channel && this.draining) rmSync(join(this.channel, 'drain.json'), { force: true });
+    this.draining = undefined;
   }
 
   offer(batch: Batch): void {

@@ -150,6 +150,25 @@ Agent 对应使用 `qq_media_view` 和 `qq_forward_view`，拿到图片 `path` �
 
 `qq transcribe SEQUENCE SEGMENT` 或 MCP `qq_transcribe` 会把选中的音频发给 DeepSeek ASR，成功结果会缓存。给 BotMosire 进程配置 `BOTMOSIRE_ASR_API_KEY` 或 `DEEPSEEK_API_KEY` 后使用。服务返回文本和时长，另有语言字段时一并返回。[DeepSeek ASR 接口](https://api-docs.deepseek.com/api/asr/)
 
+## Agent 重启 DSH 与应用预设
+
+`harness_lifecycle` 的 `restart` 操作让 Agent 一次提交重启请求。BotMosire 返回操作 ID，等绑定会话当前轮结束并确认已落盘后，只重启 DSH。这个 DSH 进程的 Web 客户端会重连。Inbox 和来源继续收件，新批次等原会话和 MCP 恢复后再投递。通过 `harness_operation_status` 查询结果。自带 UUID 重试同一请求时会返回已有操作。
+
+```bash
+botmosire --data-dir DIR harness restart
+botmosire --data-dir DIR harness operation OPERATION_ID
+```
+
+`harness_preset` 的 `list` 会显示 DSH 原生预设、会话原预设和当前生效预设。通过 `use` 选择已注册预设，或通过 `reset` 恢复原预设。两者均返回操作 ID。BotMosire 用同一 DSH 会话加载选定的组合，恢复失败时尝试切回上一套。应用范围是 BotMosire 绑定的会话，DSH Web 的历史预设标签可能仍显示会话创建时的预设。
+
+```bash
+botmosire --data-dir DIR harness preset list
+botmosire --data-dir DIR harness preset use cordis
+botmosire --data-dir DIR harness preset reset
+```
+
+`cordis` 是 DSH 原生 Creator 预设。也可以在 DSH Web 另开 Creator 会话，用原生工作流安装插件或创作自定义预设，再用 `harness_preset use` 把它应用到 Bot 会话。希望保持原人设时，在 DSH 中基于原预设创建副本并添加所需的 Creator 工具，再选择该副本。Agent 使用者与所有者 CLI 共用管理接口。[DSH Creator 与原生预设](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/client/ui-agent-preset/README.md) · [DSH 插件管理](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/boot/plugin-manager/README.md)
+
 ## Agent 发起分阶段升级
 
 使用 Python 3.12+ 和 systemd 用户服务。先在私有运行目录放置 `upgrade.json`，指定版本目录、运行时设置文件及服务名。服务启动器从运行时设置读取 `release` 指向的版本。该设置还保存绑定的 `session` 和 Node 可执行文件路径 `node`。

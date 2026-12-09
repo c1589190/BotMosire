@@ -23,6 +23,7 @@ let turn;
 const session = { id: config.sessionId, get seq() { return log.length; } };
 const agent = {
   session,
+  ctx: {},
   get status() { return turn !== undefined || existsSync(busy) ? 'running' : 'idle'; },
   followup(input) {
     if (this.status !== 'idle') throw new Error('Session is busy');
@@ -50,9 +51,11 @@ apply({
   },
   agentPresets: {
     presetForSession() { return 'standard'; },
-    async mount(_ctx, id) { preset = id; },
+    async mount(_ctx, id) { preset = id === 'fails-after-restart' ? 'standard' : id; },
+    composedPreset() { return preset; },
+    async list() { return [{ id: 'standard' }, { id: 'cordis' }, { id: 'fails-after-restart' }, { id: 'broken', broken: 'fixture' }]; },
   },
-  sessions: { async flush() { return preset === 'standard'; } },
+  sessions: { async flush() { return typeof preset === 'string'; } },
   sessionQuery: {
     async listEvents() { return log; },
     async readEvent({ seq }) { return { target: log[seq] }; },

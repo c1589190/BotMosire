@@ -6,6 +6,7 @@ import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { debugIdPattern } from './debug.js';
+import { operationIdPattern, validPresetId, type DshOperationRequest } from './dsh-operations.js';
 import { writeJson } from './local.js';
 import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import type { BoardQuery, HistoryQuery } from './message-board.js';
@@ -52,6 +53,8 @@ export type Command =
   | ['inbox-ack', InboxSelection]
   | ['inbox-ack-scope', ScopeSelection]
   | ['upgrade-reload-bridge', string]
+  | ['dsh-operation', DshOperationRequest]
+  | ['dsh-preset-list']
   | ['agent-start' | 'agent-stop' | 'finish' | 'dsh-cancel'];
 
 export type Reply = { ok: true; value: unknown } | { ok: false; error: string };
@@ -135,6 +138,14 @@ export function validateCommand(value: unknown): Command {
   if (value.length === 3 && action === 'qq-recall') return [action, checkOperation(id), checkSequence(body)];
 
   if (action === 'upgrade-reload-bridge' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, id];
+  if (action === 'dsh-preset-list' && value.length === 1) return [action];
+  if (action === 'dsh-operation' && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
+    const { preset, requestId } = id;
+    if ((preset === undefined || preset === null || validPresetId(preset)) &&
+        (requestId === undefined || (typeof requestId === 'string' && operationIdPattern.test(requestId)))) {
+      return [action, { preset, requestId }];
+    }
+  }
   if ((action === 'debug-ask' || action === 'debug-reply') && typeof id === 'string' && debugIdPattern.test(id) &&
       typeof body === 'string' && body.trim()) {
     if (action === 'debug-ask' && value.length === 4 && Buffer.byteLength(body) <= 4096 &&

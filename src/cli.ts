@@ -6,6 +6,7 @@ import { runDebug } from './debug-cli.js';
 import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
 import { runUpgrade } from './upgrade.js';
+import { readDshOperation } from './dsh-operations.js';
 import { version } from './version.js';
 import { roles, runWorker, type Role } from './worker.js';
 
@@ -14,6 +15,8 @@ botmosire --version
 botmosire [--data-dir DIR] run [--manual-agent]
 botmosire [--data-dir DIR] run --dsh-session ID [--dsh-home DIR] [--dsh-profile NAME] [--dsh-port PORT]
 botmosire [--data-dir DIR] status
+botmosire [--data-dir DIR] harness restart [REQUEST_ID] | operation OPERATION_ID
+botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset [REQUEST_ID]
 botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
@@ -163,6 +166,24 @@ async function main(args: string[]): Promise<void> {
   }
   if (action === 'upgrade') {
     console.log(JSON.stringify(await runUpgrade(dir, args.slice(1)), null, 2));
+    return;
+  }
+  if (action === 'harness') {
+    const [, command, subcommand, preset, requestId] = args;
+    let result: unknown;
+    if (command === 'operation' && args.length === 3) result = readDshOperation(dir, subcommand);
+    else {
+      let input: unknown[];
+      if (command === 'restart' && args.length <= 3) input = ['dsh-operation', { requestId: subcommand }];
+      else if (command === 'preset' && subcommand === 'list' && args.length === 3) input = ['dsh-preset-list'];
+      else if (command === 'preset' && subcommand === 'use' && args.length >= 4 && args.length <= 5) {
+        input = ['dsh-operation', { preset, requestId }];
+      } else if (command === 'preset' && subcommand === 'reset' && args.length <= 4) {
+        input = ['dsh-operation', { preset: null, requestId: preset }];
+      } else throw new Error('Expected harness restart, operation, or preset');
+      result = await submit(dir, validateCommand(input));
+    }
+    console.log(JSON.stringify(result, null, 2));
     return;
   }
   if (action === '--reload-upgrade-bridge' && args.length === 2) {

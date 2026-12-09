@@ -2,6 +2,7 @@ import { managementActions, messageEffects } from './qq-management.js';
 import { directoryReads } from './qq-directory.js';
 import { createInterface } from 'node:readline';
 import { readStatus, submit, validateCommand } from './control.js';
+import { readDshOperation } from './dsh-operations.js';
 import { runUpgrade } from './upgrade.js';
 import { version } from './version.js';
 
@@ -23,6 +24,14 @@ const tools = [
   { name: 'mock_info', description: 'Query the simulated source' },
 ].map(tool => ({ ...tool, inputSchema: { type: 'object', properties: {} as Record<string, unknown>, additionalProperties: false, required: [] as string[] } }));
 tools.push(
+  { name: 'harness_lifecycle', description: 'Schedule a restart of the managed DSH process and return an operation ID. The bound session resumes after the current turn finishes.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['restart'] }, requestId: string },
+      additionalProperties: false, required: ['action'] } },
+  { name: 'harness_operation_status', description: 'Read a managed DSH restart or preset change result by operation ID.',
+    inputSchema: { type: 'object', properties: { operation: string }, additionalProperties: false, required: ['operation'] } },
+  { name: 'harness_preset', description: 'List native DSH presets, apply a registered preset to the bound session, or return to its original preset. Use and reset schedule a DSH restart.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['list', 'use', 'reset'] }, preset: string, requestId: string },
+      additionalProperties: false, required: ['action'] } },
   ...Object.entries(directoryReads).map(([name, rule]) => ({
     name, description: rule.label,
     inputSchema: { type: 'object', properties: { account: string, offset: index, limit: { ...positive, maximum: 100 },
@@ -127,6 +136,14 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
   if (name === 'qq_remote_history' || Object.hasOwn(directoryReads, name)) return ['qq-read', { ...args, tool: name }];
   switch (name) {
     case 'harness_cancel': return ['dsh-cancel'];
+    case 'harness_lifecycle':
+      if (args.action === 'restart') return ['dsh-operation', { requestId: args.requestId }];
+      throw new Error('Expected restart');
+    case 'harness_preset':
+      if (args.action === 'list' && args.preset === undefined && args.requestId === undefined) return ['dsh-preset-list'];
+      if (args.action === 'use' && typeof args.preset === 'string') return ['dsh-operation', { preset: args.preset, requestId: args.requestId }];
+      if (args.action === 'reset' && args.preset === undefined) return ['dsh-operation', { preset: null, requestId: args.requestId }];
+      throw new Error('Expected list, use with a preset ID, or reset');
     case 'debug_reply': return ['debug-reply', args.requestId, args.text];
     case 'mock_info': return ['tool', 'mock.info'];
     case 'qq_directories': return ['qq-directories'];
@@ -212,8 +229,10 @@ export async function serveMcp(dir: string): Promise<void> {
             Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
           throw new Error('Unknown tool or unexpected arguments');
         }
-        const value = params.name === 'harness_status' ? readStatus(dir) : params.name === 'harness_upgrade'
-          ? await runUpgrade(dir, upgradeCommand(args)) : await submit(dir, validateCommand(toolCommand(params.name, args)));
+        const value = params.name === 'harness_status' ? readStatus(dir) :
+          params.name === 'harness_operation_status' ? readDshOperation(dir, args.operation) :
+            params.name === 'harness_upgrade' ? await runUpgrade(dir, upgradeCommand(args)) :
+              await submit(dir, validateCommand(toolCommand(params.name, args)));
         result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
       } catch (error) {
         result = { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }] };

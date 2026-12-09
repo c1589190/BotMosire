@@ -12,6 +12,7 @@ interface Session {
 interface Agent {
   session: Session;
   status: string;
+  ctx?: unknown;
   followup(message: unknown): void;
   cancel(cause: { kind: 'user' }): void;
 }
@@ -27,6 +28,7 @@ interface Config {
   dir: string;
   entry: string;
   generation: string;
+  preset?: string;
 }
 interface Context {
   effect(setup: () => () => void | Promise<void>): void;
@@ -35,7 +37,13 @@ interface Context {
     resume(options: { resumeSessionId: string; setup(scope: unknown, agent: Agent): Promise<void> }):
       Promise<{ agent?: Agent; dispose(): Promise<void> }>;
   };
-  agentPresets: { presetForSession(session: Session): string; mount(scope: unknown, preset: string): Promise<void> };
+  agentPresets: {
+    defaultId?: string;
+    presetForSession(session: Session): string | undefined;
+    mount(scope: unknown, preset: string): Promise<unknown>;
+    composedPreset?(scope: unknown): string | undefined;
+    list?(): Promise<{ id: string; name?: string; broken?: string }[]>;
+  };
   sessions: { flush(session: Session): Promise<boolean> };
   sessionQuery: {
     listEvents(id: string): Promise<Pick<Event, 'seq' | 'type'>[]>;
@@ -116,7 +124,15 @@ export function apply(ctx: Context, config: Config): void {
   let progress: DshReport['batch'];
   let scannedSeq: number | undefined;
   let scannedBatch: string | undefined;
+  let mountedPreset: string | undefined;
+  let presets: DshReport['presets'];
+  let nextInventory = 0;
+  let refreshingInventory = false;
+  let drained: string | undefined;
   const mcpState = () => ctx.mcpManager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown';
+  const nativePreset = (agent: Agent) => ctx.agentPresets.presetForSession(agent.session) ?? ctx.agentPresets.defaultId;
+  const effectivePreset = (agent: Agent) => agent.ctx && ctx.agentPresets.composedPreset ?
+    ctx.agentPresets.composedPreset(agent.ctx) : mountedPreset;
 
   async function tick(): Promise<void> {
     if (disposed || working) return;
@@ -129,20 +145,36 @@ export function apply(ctx: Context, config: Config): void {
         process.kill(process.pid, 'SIGTERM');
         return;
       }
+      if (!refreshingInventory && Date.now() >= nextInventory && ctx.agentPresets.list) {
+        nextInventory = Date.now() + 3000;
+        refreshingInventory = true;
+        void ctx.agentPresets.list().then(rows => {
+          presets = rows.map(row => ({ id: row.id, name: row.name, available: !row.broken }));
+        }).catch(() => { presets = undefined; }).finally(() => { refreshingInventory = false; });
+      }
       agent = ctx.agents.get(config.sessionId);
       if (!agent && Date.now() >= tryResumeAfter) {
         tryResumeAfter = Date.now() + 2000;
         resume = await ctx.agents.resume({
           resumeSessionId: config.sessionId,
           async setup(scope, restored) {
-            const preset = ctx.agentPresets.presetForSession(restored.session);
+            const preset = config.preset ?? nativePreset(restored);
             if (preset) await ctx.agentPresets.mount(scope, preset);
+            mountedPreset = preset;
           },
         });
         if (disposed) { await resume.dispose(); return; }
         agent = resume.agent ?? ctx.agents.get(config.sessionId);
       }
       if (!agent || agent.session.id !== config.sessionId) return;
+      if (config.preset && effectivePreset(agent) !== config.preset) {
+        issue = 'DSH_PRESET_MISMATCH';
+        return;
+      }
+
+      const drainId = read<{ id: string }>(inChannel('drain.json'))?.id;
+      if (!drainId || agent.status !== 'idle') drained = undefined;
+      else if (drained !== drainId && await ctx.sessions.flush(agent.session) && agent.status === 'idle') drained = drainId;
 
       const cancel = read<{ id: string }>(inChannel('cancel.json'));
       if (cancel && cancel.id !== lastCancel && /^[a-f0-9-]{36}$/.test(cancel.id)) {
@@ -211,6 +243,10 @@ export function apply(ctx: Context, config: Config): void {
           ready: agent?.session.id === config.sessionId && !issue, busy: agent?.status === 'running',
           mcp: mcpState(),
           bridgeVersion: version,
+          nativePreset: agent && nativePreset(agent),
+          preset: agent && effectivePreset(agent),
+          presets,
+          drained: agent?.status === 'idle' ? drained : undefined,
           error: issue, batch: progress,
         } satisfies DshReport);
       }

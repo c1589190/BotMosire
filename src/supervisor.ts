@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WorkerProcess } from './child.js';
 import { requestPattern, validateCommand, type Command, type Reply } from './control.js';
 import { DshRuntime, type DshOptions } from './dsh.js';
+import { DshOperations } from './dsh-operations.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
 import { defaultLowPriorityMs } from './inbox-schedule.js';
 import type { BoardMessage } from './message-board.js';
@@ -37,6 +38,7 @@ class Supervisor {
   private inboxStatus: ReturnType<Inbox['status']> | null = null;
   private lastError: string | null = null;
   private readonly dsh?: DshRuntime;
+  private readonly dshOperations?: DshOperations;
   private dshBatch: Batch | null = null;
   private sourceStatus: ReturnType<OneBot['status']> | null = null;
   private readonly mediaRequests = new Set<Promise<void>>();
@@ -46,7 +48,12 @@ class Supervisor {
     private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string,
     private readonly lowIntervalMs: number | null = defaultLowPriorityMs) {
     this.channel = join(dir, `control-${this.instance}`);
-    if (dshOptions) this.dsh = new DshRuntime(dir, dshOptions, entry);
+    if (dshOptions) {
+      this.dsh = new DshRuntime(dir, dshOptions, entry);
+      this.dshOperations = new DshOperations(dir, this.dsh, id =>
+        this.maintenance?.id === id && this.inboxStatus !== null && !this.inboxStatus.active &&
+        !this.dshBatch && this.mediaRequests.size === 0);
+    }
   }
 
   async run(): Promise<void> {
@@ -55,6 +62,7 @@ class Supervisor {
     const stop = () => { this.stopping = true; };
     try {
       privateDirectory(this.channel);
+      this.dshOperations?.recoverInterrupted();
       process.once('SIGTERM', stop);
       process.once('SIGINT', stop);
       this.saveStatus();
@@ -80,6 +88,7 @@ class Supervisor {
     } finally {
       this.stopping = true;
       try {
+        await this.dshOperations?.shutdown();
         const stops = await Promise.allSettled([this.dsh?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
         if (stops.some(stop => stop.status === 'rejected')) throw new Error('Could not stop all workers');
         this.saveStatus();
@@ -196,9 +205,20 @@ class Supervisor {
             report?.ready !== true || report.busy || inbox.active || this.mediaRequests.size) {
           throw new Error('DSH bridge reload requires an idle maintenance window');
         }
-        await this.dsh.restartBridge();
+        await this.dsh.restart();
         this.needsOffer = true;
         return { restarted: true };
+      }
+      case 'dsh-operation': {
+        if (!this.dshOperations) throw new Error('DSH Web is not configured');
+        const receipt = this.dshOperations.enqueue(command[1]);
+        this.maintenance = readMaintenance(this.dir);
+        return receipt;
+      }
+      case 'dsh-preset-list': {
+        const report = this.dsh?.report();
+        if (!report?.presets) throw new Error('DSH preset inventory is not ready');
+        return { sessionId: report.sessionId, nativePreset: report.nativePreset, preset: report.preset, presets: report.presets };
       }
       case 'publish': {
         const [, id, text] = command;
