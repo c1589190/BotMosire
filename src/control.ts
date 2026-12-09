@@ -1,3 +1,6 @@
+import { approvalFields, messageEffects, type MessageEffect, validateFileUpload, validateManagement, type FileUpload, type ManagementCommand } from './qq-management.js';
+import { validateQqRead, type QqRead } from './qq-directory.js';
+import { checkId, checkMessage, checkOperation, checkSequence, type MessageIntent } from './qq-outbound.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -5,10 +8,18 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { debugIdPattern } from './debug.js';
 import { writeJson } from './local.js';
 import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
-import type { HistoryQuery } from './message-board.js';
+import type { BoardQuery, HistoryQuery } from './message-board.js';
 
 export interface ImageQuery { sequence: number; segment: number; node?: number; imageSegment?: number; part?: number }
 export interface ForwardQuery { sequence: number; segment: number; offset: number; limit: number }
+export interface OutboundForward {
+  operation: string;
+  account?: string;
+  kind: 'private' | 'group';
+  peer: string;
+  sequences: number[];
+  merged: boolean;
+}
 export interface VoiceQuery { sequence: number; segment: number }
 
 export type Command =
@@ -17,14 +28,26 @@ export type Command =
   | ['debug-ask', string, string, number]
   | ['debug-reply', string, string]
   | ['qq-recent', number]
-  | ['qq-directories']
+  | ['qq-directories' | 'qq-capabilities' | 'qq-source-status']
+  | ['qq-mentions' | 'qq-search', BoardQuery]
+  | ['qq-request-decide', { operation: string; sequence: number; approve: boolean; reason?: string }]
+  | ['qq-upload-file', FileUpload]
+  | ['qq-message-action', { operation: string; sequence: number; action: MessageEffect; emoji?: number }]
+  | ['qq-manage', ManagementCommand]
+  | ['qq-signals', { account?: string; kind?: 'notice' | 'request'; before?: number; limit: number }]
+  | ['qq-read', QqRead]
+  | ['qq-message-get', number]
+  | ['qq-message', MessageIntent]
+  | ['qq-operation-status', string]
+  | ['qq-send-forward', OutboundForward]
+  | ['qq-recall', string, number]
   | ['qq-reply', string, number, string]
   | ['qq-send', string, 'private' | 'group', string, string]
   | ['qq-history', HistoryQuery]
   | ['qq-quote', number, number]
-  | ['qq-image', ImageQuery]
+  | ['qq-image' | 'qq-file', ImageQuery]
   | ['qq-forward', ForwardQuery]
-  | ['qq-voice' | 'qq-transcribe', VoiceQuery]
+  | ['qq-voice' | 'qq-transcribe' | 'qq-provider-transcribe', VoiceQuery]
   | ['inbox-panel', PanelRequest]
   | ['inbox-ack', InboxSelection]
   | ['inbox-ack-scope', ScopeSelection]
@@ -61,6 +84,56 @@ function indexes(value: unknown, max: number, count = 100): value is number[] | 
 export function validateCommand(value: unknown): Command {
   if (!Array.isArray(value)) throw new Error('Invalid command');
   const [action, id, body] = value;
+  if (value.length === 1 && (action === 'qq-capabilities' || action === 'qq-source-status')) return [action];
+  if (value.length === 2 && action === 'qq-message' && id && typeof id === 'object' && !Array.isArray(id)) {
+    return [action, checkMessage(id)];
+  }
+  if (value.length === 2 && action === 'qq-request-decide' && id && typeof id === 'object' && !Array.isArray(id)) {
+    return [action, { operation: checkOperation(id.operation), sequence: checkSequence(id.sequence),
+      ...approvalFields(id.approve, id.reason) }];
+  }
+  if (value.length === 2 && action === 'qq-upload-file' && id && typeof id === 'object' && !Array.isArray(id)) {
+    return [action, validateFileUpload(id)];
+  }
+  if (value.length === 2 && action === 'qq-message-action' && id && typeof id === 'object' && !Array.isArray(id)) {
+    const effect = id.action;
+    if (typeof effect === 'string' && Object.hasOwn(messageEffects, effect) &&
+        ((effect === 'react' || effect === 'unreact') ? integer(id.emoji, 0) : id.emoji === undefined)) {
+      return [action, { operation: checkOperation(id.operation), sequence: checkSequence(id.sequence),
+        action: effect as MessageEffect, emoji: id.emoji as number | undefined }];
+    }
+  }
+  if (value.length === 2 && action === 'qq-manage') return [action, validateManagement(id)];
+  if (value.length === 2 && action === 'qq-signals' && id && typeof id === 'object' && !Array.isArray(id)) {
+    const { account, kind, before, limit = 20 } = id;
+    if ((account === undefined || qqPeer(account)) && (kind === undefined || kind === 'notice' || kind === 'request') &&
+        (before === undefined || integer(before, 1)) && integer(limit, 1, 30)) return [action, { account, kind, before, limit }];
+  }
+  if (value.length === 2 && action === 'qq-read') return [action, validateQqRead(id)];
+  if (value.length === 2 && action === 'qq-message-get') return [action, checkSequence(id)];
+  if (value.length === 2 && (action === 'qq-search' || action === 'qq-mentions') && id &&
+      typeof id === 'object' && !Array.isArray(id)) {
+    const { account, kind, peer, messageId, batchId, before, since, limit = 20, term } = id;
+    if ((account === undefined || qqPeer(account)) && (kind === undefined || kind === 'group' || kind === 'private') &&
+        (peer === undefined || qqPeer(peer)) && (batchId === undefined || (typeof batchId === 'string' && uuidPattern.test(batchId))) &&
+        (messageId === undefined || (typeof messageId === 'string' && /^-?[0-9]{1,24}$/.test(messageId))) &&
+        (before === undefined || integer(before, 1)) && (since === undefined || integer(since, 0)) &&
+        (term === undefined || (typeof term === 'string' && term.trim() && term.length <= 500)) && integer(limit, 1, 30)) {
+      return [action, { account, kind, peer, messageId, batchId, before, since, limit, term }];
+    }
+  }
+  if (value.length === 2 && action === 'qq-operation-status') return [action, checkOperation(id)];
+  if (value.length === 2 && action === 'qq-send-forward' && id && typeof id === 'object' && !Array.isArray(id)) {
+    const { operation, account, kind, peer, sequences, merged } = id;
+    if ((kind === 'private' || kind === 'group') && indexes(sequences, Number.MAX_SAFE_INTEGER, 30) &&
+        sequences && new Set(sequences).size === sequences.length && (merged === undefined || typeof merged === 'boolean') &&
+        (merged !== false || sequences.length === 1)) {
+      return [action, { operation: checkOperation(operation), account: account === undefined ? undefined : checkId(account),
+        kind, peer: checkId(peer), sequences, merged: merged ?? sequences.length > 1 }];
+    }
+  }
+  if (value.length === 3 && action === 'qq-recall') return [action, checkOperation(id), checkSequence(body)];
+
   if (action === 'upgrade-reload-bridge' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, id];
   if ((action === 'debug-ask' || action === 'debug-reply') && typeof id === 'string' && debugIdPattern.test(id) &&
       typeof body === 'string' && body.trim()) {
@@ -99,16 +172,16 @@ export function validateCommand(value: unknown): Command {
         (before === undefined || integer(before, 1)) && (after === undefined || integer(after, 0)) &&
         (before === undefined || after === undefined)) return [action, { account, kind, peer, limit, before, after }];
   }
-  if ((action === 'qq-image' || action === 'qq-forward') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
+  if ((action === 'qq-image' || action === 'qq-file' || action === 'qq-forward') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
     const { sequence, segment, node, imageSegment, part, offset = 0, limit = 15 } = id;
     if (integer(sequence, 1) && integer(segment, 0, 79)) {
-      if (action === 'qq-image' && (node === undefined || integer(node, 0)) &&
+      if ((action === 'qq-image' || action === 'qq-file') && (node === undefined || integer(node, 0)) &&
           (imageSegment === undefined || (node !== undefined && integer(imageSegment, 0, 79))) &&
           (part === undefined || integer(part, 1, 24))) return [action, { sequence, segment, node, imageSegment, part }];
       if (action === 'qq-forward' && integer(offset, 0) && integer(limit, 1, 30)) return [action, { sequence, segment, offset, limit }];
     }
   }
-  if ((action === 'qq-voice' || action === 'qq-transcribe') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
+  if ((action === 'qq-voice' || action === 'qq-transcribe' || action === 'qq-provider-transcribe') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
     if (integer(id.sequence, 1) && integer(id.segment, 0, 79)) return [action, { sequence: id.sequence, segment: id.segment }];
   }
   const operationOk = typeof id === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(id);
@@ -147,8 +220,8 @@ export async function submit(dir: string, command: Command): Promise<unknown> {
   const response = join(channel, `${id}.response`);
   writeJson(request, command);
   try {
-    const timeout = command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-image' || command[0] === 'qq-voice' ? 35000 :
-      command[0] === 'qq-forward' ? 18000 : 10000;
+    const timeout = command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
+      command[0] === 'qq-forward' || command[0] === 'qq-read' || command[0] === 'qq-send-forward' || command[0] === 'qq-manage' || command[0] === 'qq-request-decide' || command[0] === 'qq-message-action' ? 18000 : 10000;
     const expires = Date.now() + timeout;
     while (Date.now() < expires) {
       let reply: Reply;

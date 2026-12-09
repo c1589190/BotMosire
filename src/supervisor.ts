@@ -1,3 +1,7 @@
+import { messageEffects } from './qq-management.js';
+import type { QqSignal } from './qq-events.js';
+import type { ManagementCommand, ProviderMessageEffect, ProviderUpload, RequestDecision } from './qq-management.js';
+import { encodeLocalFile, prepareParts, type WireSegment } from './qq-outbound.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -215,6 +219,12 @@ class Supervisor {
         return this.worker('inbox').call('debug-reply', command.slice(1));
       case 'qq-recent':
         return this.worker('inbox').call('recent', command[1]);
+      case 'qq-signals':
+      case 'qq-search':
+      case 'qq-mentions':
+        return this.worker('inbox').call(command[0].slice(3), command[1]);
+      case 'qq-message-get':
+        return this.worker('inbox').call('qq-message', command[1]);
       case 'qq-history':
         return this.worker('inbox').call('history', command[1]);
       case 'qq-quote':
@@ -225,6 +235,8 @@ class Supervisor {
         return this.worker('inbox').call('panel-ack', command[1]);
       case 'inbox-ack-scope':
         return this.worker('inbox').call('panel-ack-scope', command[1]);
+      case 'qq-file':
+      case 'qq-provider-transcribe':
       case 'qq-image':
       case 'qq-forward':
       case 'qq-voice':
@@ -233,6 +245,103 @@ class Supervisor {
         const query = command[1];
         const message = await this.worker('inbox').call<BoardMessage>('qq-message', query.sequence);
         return this.worker('source').call(command[0].slice(3), { message, query });
+      }
+      case 'qq-capabilities':
+      case 'qq-source-status':
+        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        return this.worker('source').call(command[0] === 'qq-capabilities' ? 'capabilities' : 'status');
+      case 'qq-operation-status':
+        return this.worker('inbox').call('lookup-send', command[1]);
+      case 'qq-recall': {
+        const [, operation, sequence] = command;
+        const message = await this.worker('inbox').call<BoardMessage>('qq-message', sequence);
+        if (message.direction !== 'outbound') throw new Error('Recall expects a confirmed outgoing message');
+        const { account, kind, peer, messageId } = message.qq;
+        return this.sendQq(operation, { account, kind, peer }, '', undefined, { recall: { sequence, messageId } });
+      }
+      case 'qq-request-decide': {
+        const { operation, sequence, approve, reason } = command[1];
+        const request = await this.worker('inbox').call<QqSignal>('request', sequence);
+        const { account, flag, group, user, subType, type } = request;
+        if (!flag || (type !== 'friend' && type !== 'group') || !user ||
+            (type === 'group' && (!group || (subType !== 'add' && subType !== 'invite')))) {
+          throw new Error('QQ request does not carry a usable approval reference');
+        }
+        const target: QqTarget = { account, kind: type === 'group' ? 'group' : 'private', peer: group ?? user };
+        if (type === 'friend' && reason !== undefined) throw new Error('OneBot friend decisions do not accept a rejection reason');
+        const action = type === 'group' ? 'set_group_add_request' : 'set_friend_add_request';
+        const params: RequestDecision['params'] = type === 'group' ?
+          { flag, approve, sub_type: subType!, reason: reason ?? '' } : { flag, approve };
+        return this.sendQq(operation, target, '[' + action + ']', [
+          { type: 'operation', data: { action, sequence, approve, reason } },
+        ], { management: { action, params } });
+      }
+      case 'qq-message-action': {
+        const { operation, sequence, action, emoji } = command[1];
+        const { qq } = await this.worker('inbox').call<BoardMessage>('qq-message', sequence);
+        const { account, kind, peer, messageId } = qq;
+        if ((action === 'feature' || action === 'unfeature') && kind !== 'group') {
+          throw new Error('Featuring messages requires a group');
+        }
+        const effect = messageEffects[action];
+        const params: ProviderMessageEffect['params'] = { message_id: messageId };
+        if (emoji !== undefined) params.emoji_id = emoji;
+        return this.sendQq(operation, { account, kind, peer }, '[' + effect + ']',
+          [{ type: 'operation', data: { effect, sequence, emoji } }], { management: { action: effect, params } });
+      }
+      case 'qq-upload-file': {
+        const { operation, account, kind, peer, path, name, folder } = command[1];
+        const target = await this.selectTarget(operation, kind, peer, account);
+        const file = await encodeLocalFile(path);
+        const action = kind === 'group' ? 'upload_group_file' : 'upload_private_file';
+        const params = { [kind === 'group' ? 'group_id' : 'user_id']: peer, name, ...(folder ? { folder_id: folder } : {}) };
+        const parts = [{ type: 'file', data: { ...params, sha256: file.sha256, size: file.size } }];
+        return this.sendQq(operation, target, '[file upload]', parts,
+          { management: { action, params: { ...params, file: file.payload } } });
+      }
+      case 'qq-manage': {
+        const request = command[1];
+        const { operation, account, action, params } = request;
+        const kind = typeof params.group_id === 'string' ? 'group' : 'private';
+        const peer = String(params.group_id ?? params.user_id ?? account ?? '');
+        const target = await this.selectTarget(operation, kind, peer, account);
+        if (!target.peer) target.peer = target.account;
+        return this.sendQq(operation, target, '[' + action + ']', [{ type: 'operation', data: { action, params } }],
+          { management: request });
+      }
+      case 'qq-send-forward': {
+        const { operation, account, kind, peer, sequences, merged } = command[1];
+        const target = await this.selectTarget(operation, kind, peer, account);
+        const ids: string[] = [];
+        for (const sequence of sequences) {
+          const { qq } = await this.worker('inbox').call<BoardMessage>('qq-message', sequence);
+          if (qq.account !== target.account || qq.recalled) throw new Error('Forward expects available messages from the selected account');
+          ids.push(qq.messageId);
+        }
+        return this.sendQq(operation, target, '[forward]', [{ type: 'forward', data: { sequences, merged } }],
+          { forward: { ids, merged } });
+      }
+      case 'qq-message': {
+        const { operation, sequence, account, kind, peer, parts } = command[1];
+        const target = sequence !== undefined ? await this.worker('inbox').call<QqTarget>('target', sequence) :
+          await this.selectTarget(operation, kind!, peer!, account);
+        if (target.kind !== 'group' && parts.some(part => part.type === 'at')) throw new Error('Native mentions require a group');
+        const prepared = await prepareParts(parts, async reference => {
+          const { qq } = await this.worker('inbox').call<BoardMessage>('qq-message', reference);
+          if (qq.account !== target.account || qq.kind !== target.kind || qq.peer !== target.peer) {
+            throw new Error('Quote must belong to the selected account and conversation');
+          }
+          return qq.messageId;
+        });
+        return this.sendQq(operation, target, prepared.text, prepared.history, { wire: prepared.wire });
+      }
+      case 'qq-read': {
+        if (!this.onebotConfig) throw new Error('OneBot is not configured');
+        const { events, ...page } = await this.worker('source')
+          .call<{ events?: SourceEvent[] } & Record<string, unknown>>('query', command[1]);
+        if (!events) return page;
+        const stored = await this.worker('inbox').call('import-history', events);
+        return { ...page, stored };
       }
       case 'qq-directories':
         if (!this.onebotConfig) throw new Error('OneBot is not configured');
@@ -243,10 +352,7 @@ class Supervisor {
       }
       case 'qq-send': {
         const [, operation, kind, peer, body] = command;
-        const existing = await this.worker('inbox').call<Outbound | null>('lookup-send', operation);
-        const account = existing?.target.account ?? (await this.worker('source').call<ReturnType<OneBot['status']>>('status')).account;
-        if (!account) throw new Error('OneBot account not ready');
-        return this.sendQq(operation, { account, kind, peer }, body);
+        return this.sendQq(operation, await this.selectTarget(operation, kind, peer), body);
       }
       case 'dsh-cancel':
         if (!this.dsh) throw new Error('DSH Web is not configured');
@@ -280,15 +386,42 @@ class Supervisor {
     }
   }
 
-  private async sendQq(operation: string, target: QqTarget, body: string): Promise<Outbound> {
+  private async selectTarget(operation: string, kind: QqTarget['kind'], peer: string, requested?: string): Promise<QqTarget> {
+    const existing = await this.worker('inbox').call<Outbound | null>('lookup-send', operation);
+    const account = requested ?? existing?.target.account ??
+      (await this.worker('source').call<ReturnType<OneBot['status']>>('status')).account;
+    if (!account) throw new Error('Select an account or wait for the OneBot login');
+    return { account, kind, peer };
+  }
+
+  private async sendQq(operation: string, target: QqTarget, body: string, parts?: WireSegment[], dispatch?: {
+    wire?: WireSegment[];
+    recall?: { sequence: number; messageId: string };
+    forward?: { ids: string[]; merged: boolean };
+    management?: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect;
+  }): Promise<Outbound> {
+    const { wire, recall, forward, management } = dispatch ?? {};
     if (!this.onebotConfig) throw new Error('OneBot is not configured');
     const inbox = this.worker('inbox');
-    const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body });
-    if (!intent.fresh) return intent.record;
     const source = this.workers.get('source');
+    if (source?.ready) {
+      const state = await source.call<ReturnType<OneBot['status']> & { accounts?: ReturnType<OneBot['status']>[] }>('status');
+      const accounts = state.accounts ?? [state];
+      if (accounts.every(item => item.account !== target.account && item.expectedAccount !== target.account)) {
+        const existing = await inbox.call<Outbound | null>('lookup-send', operation);
+        if (!existing || existing.target.account !== target.account) throw new Error('Requested OneBot account is unavailable');
+      }
+    }
+    const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body, parts, recallOf: recall?.sequence });
+    if (!intent.fresh) return intent.record;
     let result: SendResult = { status: 'FAILED_BEFORE_SEND' };
     if (source?.ready) {
-      try { result = await source.call<SendResult>('send', { target, text: body }); }
+      try {
+        result = recall ? await source.call<SendResult>('recall', { target, id: recall.messageId }) :
+          management ? await source.call<SendResult>('manage', { target, request: management }) :
+          forward ? await source.call<SendResult>('send-forward', { target, ...forward }) :
+            await source.call<SendResult>('send', { target, text: body, parts: wire });
+      }
       catch { result = { status: 'UNKNOWN' }; }
     }
     return inbox.call('finish-send', { operation, result });
@@ -309,7 +442,7 @@ class Supervisor {
       rmSync(path, { force: true });
       try {
         const command = validateCommand(JSON.parse(raw));
-        if (command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
+        if (command[0] === 'qq-read' || command[0] === 'qq-request-decide' || command[0] === 'qq-upload-file' || command[0] === 'qq-message-action' || command[0] === 'qq-manage' || command[0] === 'qq-send-forward' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
           if (this.mediaRequests.size >= 2) throw new Error('QQ media reader is busy. Retry shortly.');
           const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
           this.mediaRequests.add(operation);
@@ -352,6 +485,7 @@ class Supervisor {
       agentRun: this.current,
       inbox: this.inboxStatus,
       onebot: this.sourceStatus,
+      onebotConfigured: !!this.onebotConfig,
       lastError: this.lastError,
       lastExit: this.lastExit,
     };

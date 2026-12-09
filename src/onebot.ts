@@ -1,11 +1,20 @@
-import { randomUUID } from 'node:crypto';
+import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { privateDirectory } from './local.js';
+import { fetchQqMedia } from './qq-media-io.js';
+import { qqSignal } from './qq-events.js';
+import type { ManagementCommand, ProviderMessageEffect, ProviderUpload, RequestDecision } from './qq-management.js';
+import { directoryReads, type QqRead } from './qq-directory.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import WebSocket from 'ws';
 import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
 import type { SourceEvent } from './inbox.js';
 import type { BoardMessage } from './message-board.js';
+import type { WireSegment } from './qq-outbound.js';
 import { fetchQqImage, openQqImage } from './qq-image.js';
 import { fetchQqVoice, prepareVoice, transcribeVoice } from './qq-voice.js';
+import { llonebot832 } from './onebot-capabilities.js';
 
 type Data = Record<string, unknown>;
 export interface QqTarget { account: string; kind: 'private' | 'group'; peer: string }
@@ -16,6 +25,7 @@ export interface QqMessage extends QqTarget {
   mentioned: boolean;
   replyId?: string;
   sentAt?: number;
+  recalled?: boolean;
 }
 interface Config {
   url: string;
@@ -25,7 +35,7 @@ interface Config {
   readOnly?: boolean;
   settleMs: number;
 }
-export type SendResult = { status: 'SENT' | 'UNKNOWN' | 'FAILED_BEFORE_SEND'; messageId?: string };
+export type SendResult = { status: 'SENT' | 'APPLIED' | 'RECALLED' | 'UNKNOWN' | 'FAILED_BEFORE_SEND' | 'REJECTED'; messageId?: string; forwardId?: string; retcode?: number };
 
 function object(value: unknown): Data {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Data : {};
@@ -107,12 +117,24 @@ export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceE
   };
 }
 
-function readConfig(path: string): Config {
+export function readOneBotAccounts(path: string): Config[] {
   const info = lstatSync(path);
   if (!info.isFile() || (info.mode & 0o077) || info.uid !== process.getuid?.() || info.size > 16384) {
     throw new Error('OneBot configuration must be an owner-only regular file');
   }
-  const raw = object(JSON.parse(readFileSync(path, 'utf8')));
+  const root = object(JSON.parse(readFileSync(path, 'utf8')));
+  if (root.accounts === undefined) return [parseConfig(root)];
+  if (!Array.isArray(root.accounts) || !root.accounts.length || root.accounts.length > 8) {
+    throw new Error('Configure one to eight OneBot accounts');
+  }
+  const accounts = root.accounts.map(item => parseConfig(object(item)));
+  if (accounts.some(config => !config.account) || new Set(accounts.map(config => config.account)).size !== accounts.length) {
+    throw new Error('OneBot account entries require unique expected account IDs');
+  }
+  return accounts;
+}
+
+function parseConfig(raw: Data): Config {
   let url: URL;
   try { url = new URL(String(raw.url ?? '')); } catch { throw new Error('Invalid OneBot WebSocket URL'); }
   if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.hash) {
@@ -148,11 +170,14 @@ export class OneBot {
   private failures = 0;
   private dropped = 0;
   private observed = 0;
+  private lastMetaAt?: number;
   private connections = 0;
   private fault: string | null = null;
+  private discovery?: ReturnType<OneBot['discover']>;
+  private provider: { name: string; version: string; protocol?: string } | null = null;
 
-  constructor(path: string) {
-    this.config = readConfig(path);
+  constructor(config: Config) {
+    this.config = config;
     this.connect();
   }
 
@@ -183,16 +208,28 @@ export class OneBot {
         return;
       }
       if (!this.account) return;
-      const event = oneBotEvent(frame, this.account, this.config.settleMs);
-      if (!event?.qq) return;
+      if (frame.post_type === 'meta_event' && qqId(frame.self_id) === this.account) {
+        this.lastMetaAt = Date.now();
+        return;
+      }
+      const event = oneBotEvent(frame, this.account, this.config.settleMs) ?? qqSignal(frame, this.account);
+      if (!event) return;
       this.observed++;
-      if (!this.allows(event.qq)) return;
+      if (event.qq && !this.allows(event.qq)) return;
+      if (event.signal) {
+        const { group, user } = event.signal;
+        const peer = group ?? user;
+        if (peer && !this.allows({ account: this.account, kind: group ? 'group' : 'private', peer })) return;
+      }
       if (this.queue.length >= 128) { this.dropped++; return; }
       this.queue.push(event);
     });
     socket.once('close', () => {
       if (heartbeat) clearInterval(heartbeat);
       this.account = undefined;
+      this.discovery = undefined;
+      this.provider = null;
+      this.lastMetaAt = undefined;
       for (const entry of this.pending.values()) entry.settle(new Error('OneBot disconnected'));
       if (!this.stopping) {
         this.fault ??= 'ONEBOT_DISCONNECTED';
@@ -222,13 +259,13 @@ export class OneBot {
     return this.config.peers?.includes(target.kind + ':' + target.peer) ?? true;
   }
 
-  private action(action: string, params: Data = {}): Promise<Data> {
+  private action(action: string, params: Data = {}, timeout = 4500): Promise<Data> {
     const ws = this.ws;
     if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error('OneBot not connected'));
     const echo = randomUUID();
     const frame = JSON.stringify({ action, params, echo });
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => settle(new Error('OneBot action timed out')), 4500);
+      const timer = setTimeout(() => settle(new Error('OneBot action timed out')), timeout);
       const settle: Pending['settle'] = (error, reply) => {
         clearTimeout(timer);
         this.pending.delete(echo);
@@ -244,9 +281,122 @@ export class OneBot {
   confirm(count: number): void { this.queue.splice(0, count); }
 
   status() {
-    return { kind: 'onebot11', ready: !!this.account, account: this.account, observed: this.observed,
+    return { kind: 'onebot11', ready: !!this.account, account: this.account, expectedAccount: this.config.account, observed: this.observed,
       buffered: this.queue.length, dropped: this.dropped, connections: this.connections,
-      readOnly: this.config.readOnly, fault: this.fault };
+      readOnly: this.config.readOnly, provider: this.provider, lastMetaAt: this.lastMetaAt, fault: this.fault };
+  }
+
+  async capabilities() {
+    if (!this.account) return { ...this.status(), actions: [], probes: [] };
+    this.discovery ??= this.discover(this.ws);
+    const result = await this.discovery;
+    return { ...this.status(), ...result };
+  }
+
+  private async discover(socket?: WebSocket) {
+    const names = ['get_version_info', 'get_status', 'can_send_image', 'can_send_record'];
+    const probes = await Promise.all(names.map(async action => {
+      try {
+        const reply = await this.action(action);
+        if (reply.status !== 'ok' || reply.retcode !== 0) {
+          return { action, state: reply.retcode === 1404 ? 'UNSUPPORTED' : 'REJECTED', retcode: reply.retcode };
+        }
+        const data = object(reply.data);
+        if (action === 'get_version_info' && socket === this.ws && typeof data.app_name === 'string' &&
+            typeof data.app_version === 'string') {
+          this.provider = { name: data.app_name, version: data.app_version,
+            protocol: typeof data.protocol_version === 'string' ? data.protocol_version : undefined };
+        }
+        const available = action === 'get_status' ? data.online : data.yes;
+        return { action, state: 'CONFIRMED', available: typeof available === 'boolean' ? available : undefined };
+      } catch (error) {
+        return { action, state: error instanceof Error && error.message.endsWith('timed out') ? 'TIMEOUT' : 'DISCONNECTED' };
+      }
+    }));
+    if (socket !== this.ws || !this.account) return { provider: null, actions: [], probes: [] };
+    const provider = this.provider;
+    return { provider, actions: provider?.name === 'LLOneBot' && provider.version === '8.3.2' ? llonebot832 : [], probes };
+  }
+
+  private historyEvent(frame: Data, target: QqTarget): SourceEvent | undefined {
+    const sender = qqId(frame.user_id ?? object(frame.sender).user_id);
+    const messageId = qqId(frame.message_id, true);
+    if (!sender || !messageId || (frame.self_id !== undefined && qqId(frame.self_id) !== target.account) ||
+        (frame.message_type !== undefined && frame.message_type !== target.kind)) return;
+    if (target.kind === 'group' && frame.group_id !== undefined && qqId(frame.group_id) !== target.peer) return;
+    if (target.kind === 'private' && sender !== target.account && sender !== target.peer) return;
+    const recipient = qqId(frame.target_id ?? frame.peer_id);
+    if (target.kind === 'private' && sender === target.account && recipient && recipient !== target.peer) return;
+    const segments = segmentsOf(frame.message ?? frame.raw_message);
+    const sentAt = typeof frame.time === 'number' && Number.isSafeInteger(frame.time * 1000) ? frame.time * 1000 : undefined;
+    return { source: 'onebot:' + target.account, id: [target.kind, target.peer, messageId].join(':'),
+      text: segmentText(segments, 16000), direction: sender === target.account ? 'outbound' : undefined,
+      qq: { ...target, messageId, sender, segments, sentAt,
+        mentioned: sender !== target.account && segments.some(part => part.type === 'at' && qqId(part.data.qq) === target.account),
+        replyId: qqId(segments.find(part => part.type === 'reply')?.data.id, true) } };
+  }
+
+  async query(query: QqRead) {
+    const account = this.account;
+    if (!account || (query.account && query.account !== account)) throw new Error('Requested QQ account is unavailable');
+    if (query.tool === 'qq_remote_history') {
+      const { kind, peer, cursor, limit } = query;
+      if (!kind || !peer || !this.allows({ account, kind, peer })) throw new Error('QQ conversation unavailable');
+      const action = kind === 'group' ? 'get_group_msg_history' : 'get_friend_msg_history';
+      const data = object(await this.queryAction(action, { [kind === 'group' ? 'group_id' : 'user_id']: numericId(peer),
+        ...(cursor ? { message_seq: numericId(cursor) } : {}), count: limit }, account));
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      const events = messages.flatMap(raw => {
+        const item = this.historyEvent(object(raw), { account, kind, peer });
+        return item ? [item] : [];
+      });
+      // LLOneBot returns source sequence numbers inside each message. An absent or tied cursor
+      // cannot prove a safe next position.
+      const positions = messages.map(item => qqId(object(item).message_seq)).filter((id): id is string => !!id);
+      const smallest = positions.reduce<bigint | null>((min, id) => min === null || BigInt(id) < min ? BigInt(id) : min, null);
+      const nextCursor = smallest !== null && smallest > 1n && (!cursor || smallest - 1n < BigInt(cursor)) &&
+        messages.length >= limit ? String(smallest - 1n) : null;
+      return { account, kind, peer, source: 'provider', messages: events.map(event => ({ text: event.text, qq: event.qq })), nextCursor,
+        ...(query.import ? { events } : {}) };
+    }
+    const { action } = directoryReads[query.tool];
+    if (query.group && !this.allows({ account, kind: 'group', peer: query.group })) throw new Error('QQ group is outside the configured scope');
+    if (query.user && !query.group && !this.allows({ account, kind: 'private', peer: query.user })) throw new Error('QQ user is outside the configured scope');
+    const data = await this.queryAction(action, {
+      ...query.fields,
+      ...(query.group ? { group_id: numericId(query.group) } : {}),
+      ...(query.user ? { user_id: numericId(query.user) } : {}),
+      ...(query.tool === 'qq_group_honor' ? { type: 'all' } : {}),
+    }, account);
+    if (!Array.isArray(data)) {
+      const value = object(data);
+      if (query.tool === 'qq_group_root_files' || query.tool === 'qq_group_folder_files') {
+        const rows = [
+          ...(Array.isArray(value.folders) ? value.folders.map(folder => ({ kind: 'folder', item: folder })) : []),
+          ...(Array.isArray(value.files) ? value.files.map(file => ({ kind: 'file', item: file })) : []),
+        ];
+        const end = query.offset + query.limit;
+        return { account, source: 'provider', entries: rows.slice(query.offset, end), nextOffset: end < rows.length ? end : null };
+      }
+      return { account, source: 'provider', data };
+    }
+    const rows = query.tool === 'qq_groups' || query.tool === 'qq_contacts' ? data.filter(item => {
+      const kind = query.tool === 'qq_groups' ? 'group' : 'private';
+      const peer = qqId(object(item)[kind === 'group' ? 'group_id' : 'user_id']);
+      return peer && this.allows({ account, kind, peer });
+    }) : data;
+    const end = query.offset + query.limit;
+    return { account, source: 'provider', entries: rows.slice(query.offset, end), nextOffset: end < rows.length ? end : null };
+  }
+
+  private async queryAction(action: string, params: Data, account: string): Promise<unknown> {
+    const reply = await this.action(action, params, 12000);
+    if (this.account !== account) throw new Error('QQ account changed during query');
+    if (reply.status !== 'ok' || reply.retcode !== 0) {
+      throw new Error(reply.retcode === 1404 ? `QQ provider does not support ${action}` :
+        `QQ provider rejected ${action} (retcode ${typeof reply.retcode === 'number' ? reply.retcode : 'unknown'})`);
+    }
+    return reply.data;
   }
 
   async directories() {
@@ -305,6 +455,56 @@ export class OneBot {
         return fetchQqImage(file.url ?? content ?? file.file, deadline);
       }
     }, this.stoppingSignal.signal);
+  }
+
+  async file(dir: string, message: BoardMessage, query: ImageQuery) {
+    const qq = message.qq;
+    this.assertReadable(qq);
+    let segment: QqMessage['segments'][number] | undefined = qq.segments[query.segment];
+    if (query.node !== undefined) {
+      const node = (await this.forwardNodes(segment))[query.node];
+      if (!node) throw new Error('Forwarded message not found');
+      const attached = segmentsOf(node.content ?? node.message);
+      segment = query.imageSegment === undefined ? attached.find(item => item.type === 'file' || item.type === 'video') :
+        attached[query.imageSegment];
+    }
+    if (!segment || !['file', 'video'].includes(segment.type)) throw new Error('Selected QQ segment is not a file or video');
+    const id = segment.data.file_id ?? segment.data.file ?? segment.data.fileId;
+    const deadline = AbortSignal.any([this.stoppingSignal.signal, AbortSignal.timeout(19000)]);
+    const limit = 8 * 1024 * 1024;
+    let bytes = await fetchQqMedia(segment.data.url, deadline, limit);
+    let data: Data = {};
+    if (!bytes && typeof id === 'string' && id.length > 0 && id.length <= 2048 && !deadline.aborted) {
+      data = object(await this.queryAction('get_file', { file_id: id, download: true }, qq.account));
+      const encoded = typeof data.base64 === 'string' && 'base64://' + data.base64;
+      bytes = await fetchQqMedia(encoded || data.url || data.file, deadline, limit);
+    }
+    if (!bytes?.length) throw new Error('The QQ provider did not provide downloadable file bytes or a usable QQ URL');
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const media = join(dir, 'media');
+    privateDirectory(media);
+    const path = join(media, digest + (segment.type === 'video' ? '.video' : '.bin'));
+    const staging = await mkdtemp(join(media, '.file-'));
+    try {
+      const temporary = join(staging, 'data');
+      await writeFile(temporary, bytes, { mode: 0o600 });
+      await rename(temporary, path);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+    return { path, size: bytes.length, type: segment.type, sha256: digest,
+      name: typeof data.file_name === 'string' ? data.file_name : undefined };
+  }
+
+  async providerTranscript(message: BoardMessage, segment: number) {
+    const qq = message.qq;
+    this.assertReadable(qq);
+    if (qq.segments[segment]?.type !== 'record' || qq.segments.filter(part => part.type === 'record').length !== 1) {
+      throw new Error('The provider transcribes messages that contain exactly one voice segment');
+    }
+    const result = object(await this.queryAction('voice_msg_to_text', { message_id: numericId(qq.messageId) }, qq.account));
+    if (typeof result.text !== 'string' || !result.text.trim()) throw new Error('The QQ provider returned no transcription');
+    return { source: 'onebot-provider', text: result.text };
   }
 
   async voice(dir: string, message: BoardMessage, query: VoiceQuery, transcribe: boolean) {
@@ -381,7 +581,7 @@ export class OneBot {
     throw new Error('OneBot did not return the forwarded messages');
   }
 
-  async send(target: QqTarget, text: string): Promise<SendResult> {
+  async send(target: QqTarget, content: string | WireSegment[]): Promise<SendResult> {
     if (this.config.readOnly || !this.account || target.account !== this.account ||
         !this.allows(target) || this.ws?.readyState !== WebSocket.OPEN || !qqId(target.peer)) {
       return { status: 'FAILED_BEFORE_SEND' };
@@ -389,11 +589,61 @@ export class OneBot {
     const peer = numericId(target.peer);
     try {
       const reply = await this.action(target.kind === 'group' ? 'send_group_msg' : 'send_private_msg', {
-        [target.kind === 'group' ? 'group_id' : 'user_id']: peer, message: [{ type: 'text', data: { text } }],
+        [target.kind === 'group' ? 'group_id' : 'user_id']: peer, message: typeof content === 'string' ? [{ type: 'text', data: { text: content } }] : content,
       });
       const messageId = qqId(object(reply.data).message_id, true);
       return reply.status === 'ok' && reply.retcode === 0 && messageId ?
-        { status: 'SENT', messageId } : { status: 'UNKNOWN' };
+        { status: 'SENT', messageId } : { status: 'UNKNOWN', retcode: typeof reply.retcode === 'number' ? reply.retcode : undefined };
+    } catch {
+      return { status: 'UNKNOWN' };
+    }
+  }
+
+  async manage(target: QqTarget, request: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect): Promise<SendResult> {
+    const { action, params } = request;
+    const accountAction = action === 'set_qq_profile' || action === 'set_online_status';
+    if (this.config.readOnly || this.account !== target.account || (!accountAction && !this.allows(target)) ||
+        this.ws?.readyState !== WebSocket.OPEN) return { status: 'FAILED_BEFORE_SEND' };
+    const fields = Object.fromEntries(Object.entries(params).map(([field, value]) =>
+      [field, (field === 'group_id' || field === 'user_id' || field === 'message_id') && typeof value === 'string' ? numericId(value) : value]));
+    try {
+      const reply = await this.action(action, fields, action.startsWith('upload_') ? 30000 : 12000);
+      if (reply.status === 'ok' && reply.retcode === 0) return { status: 'APPLIED' };
+      if (reply.status === 'failed' && typeof reply.retcode === 'number') return { status: 'REJECTED', retcode: reply.retcode };
+      return { status: 'UNKNOWN' };
+    } catch {
+      return { status: 'UNKNOWN' };
+    }
+  }
+
+  async sendForward(target: QqTarget, ids: string[], merged: boolean): Promise<SendResult> {
+    if (this.config.readOnly || !this.account || target.account !== this.account ||
+        !this.allows(target) || this.ws?.readyState !== WebSocket.OPEN) return { status: 'FAILED_BEFORE_SEND' };
+    const address = { [target.kind === 'group' ? 'group_id' : 'user_id']: numericId(target.peer) };
+    const action = merged ? 'send_forward_msg' : target.kind === 'group' ? 'forward_group_single_msg' : 'forward_friend_single_msg';
+    try {
+      const reply = await this.action(action, merged ?
+        { ...address, message_type: target.kind, messages: ids.map(id => ({ type: 'node', data: { id: numericId(id) } })) } :
+        { ...address, message_id: numericId(ids[0]) }, 12000);
+      const data = object(reply.data);
+      const messageId = qqId(data.message_id, true);
+      if (reply.status === 'ok' && reply.retcode === 0 && messageId) {
+        return { status: 'SENT', messageId, forwardId: typeof data.forward_id === 'string' ? data.forward_id : undefined };
+      }
+      return { status: 'UNKNOWN', retcode: typeof reply.retcode === 'number' ? reply.retcode : undefined };
+    } catch {
+      return { status: 'UNKNOWN' };
+    }
+  }
+
+  async recall(target: QqTarget, id: string): Promise<SendResult> {
+    if (this.config.readOnly || target.account !== this.account || !this.allows(target) ||
+        this.ws?.readyState !== WebSocket.OPEN) return { status: 'FAILED_BEFORE_SEND' };
+    try {
+      const reply = await this.action('delete_msg', { message_id: numericId(id) });
+      if (reply.status === 'ok' && reply.retcode === 0) return { status: 'RECALLED', messageId: id };
+      if (reply.status === 'failed' && typeof reply.retcode === 'number') return { status: 'REJECTED', retcode: reply.retcode };
+      return { status: 'UNKNOWN' };
     } catch {
       return { status: 'UNKNOWN' };
     }

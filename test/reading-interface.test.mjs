@@ -39,19 +39,43 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
   const lab = mkdtempSync(join(tmpdir(), 'botmosire-reading-interface-'));
   const dir = join(lab, 'runtime');
   const config = join(lab, 'onebot.json');
-  writeFileSync(config, JSON.stringify({ url: `ws://127.0.0.1:${server.address().port}`, account: '111',
-    token: 'fixture-token', peers: ['private:222', 'group:333'] }), { mode: 0o600 });
+  const url = `ws://127.0.0.1:${server.address().port}`;
+  writeFileSync(config, JSON.stringify({ accounts: [
+    { url, account: '111', token: 'fixture-token', peers: ['private:222', 'group:333'] },
+    { url, account: '777', token: 'secondary-token', peers: ['private:222'] },
+  ] }), { mode: 0o600 });
   const operations = [];
   const sockets = [];
   const fixtureImage = { type: 'image', data: { file: `base64://${png}` } };
   server.on('connection', (socket, request) => {
-    if (request.headers.authorization !== 'Bearer fixture-token') { socket.close(1008); return; }
-    sockets.push(socket);
+    const account = request.headers.authorization === 'Bearer fixture-token' ? 111 :
+      request.headers.authorization === 'Bearer secondary-token' ? 777 : 0;
+    if (!account) { socket.close(1008); return; }
+    sockets[account === 111 ? 0 : 1] = socket;
     socket.on('message', bytes => {
       const { action, params, echo } = JSON.parse(bytes.toString());
-      operations.push({ action, params });
+      operations.push({ account, action, params });
       let data;
-      if (action === 'get_login_info') data = { user_id: 111 };
+      if (action === 'get_login_info') data = { user_id: account };
+      if (action === 'get_version_info') data = { app_name: 'LLOneBot', app_version: '8.3.2', protocol_version: 'v11' };
+      if (action === 'get_status') data = { online: true };
+      if (action === 'can_send_image' || action === 'can_send_record') data = { yes: true };
+      if (action === 'send_private_msg' && account === 777) { socket.terminate(); return; }
+      if (action === 'send_private_msg') data = { message_id: 1000 };
+      if (action === 'delete_msg' && params.message_id === 1000) data = {};
+      if (action === 'get_friend_msg_history') {
+        data = { messages: [{ message_type: 'private', message_seq: 17, message_id: -500, user_id: 222, message: 'older' }] };
+      }
+      if (action === 'send_forward_msg') data = { message_id: 1001, forward_id: 'sent-forward' };
+      if (action === 'forward_friend_single_msg') data = { message_id: 1002 };
+      if (action === 'set_group_add_request' || action === 'set_group_card') data = {};
+      if (action === 'set_msg_emoji_like') data = {};
+      if (action === 'upload_group_file') data = {};
+      if (action === 'get_group_root_files') data = { folders: [{ folder_id: 'work' }], files: [{ file_id: 'fixture' }] };
+      if (action === 'get_file' && params.file_id === 'fixture-file') {
+        data = { file_name: 'fixture.txt', base64: Buffer.from('file attachment').toString('base64') };
+      }
+      if (action === 'voice_msg_to_text') data = { text: 'provider voice result' };
       if (action === 'get_forward_msg' && params.message_id === 'fixture-forward') {
         data = { messages: [{ sender: { user_id: 222 }, content: [{ type: 'text', data: { text: 'inside forward' } }, fixtureImage] }] };
       }
@@ -115,7 +139,8 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     await status(s => s.onebot?.ready);
     const send = (message_id, message, user_id = 222) => sockets[0].send(JSON.stringify({ post_type: 'message',
       self_id: 111, user_id, message_type: 'private', message_id, message }));
-    send(40, [fixtureImage, { type: 'forward', data: { id: 'fixture-forward' } }, { type: 'record', data: { file: 'fixture.silk' } }]);
+    send(40, [fixtureImage, { type: 'forward', data: { id: 'fixture-forward' } }, { type: 'record', data: { file: 'fixture.silk' } },
+      { type: 'file', data: { file_id: 'fixture-file' } }]);
     send(41, '[CQ:reply,id=40] request');
     send(999, 'out of scope', 444);
     await status(s => s.inbox?.messages === 2 && s.inbox.active?.acceptedAt);
@@ -137,6 +162,9 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
       assert.match(voice.path, /voice\.wav$/);
       assert.equal(operations.filter(entry => entry.action === 'get_record').length, 1);
     }
+    const file = await mcp('qq_file_view', { sequence, segment: 3 });
+    assert.equal(readFileSync(file.path, 'utf8'), 'file attachment');
+    assert.equal((await mcp('qq_provider_transcribe', { sequence, segment: 2 })).text, 'provider voice result');
 
     const panel = await mcp('inbox_panel', {});
     send(42, 'late entry');
@@ -151,6 +179,121 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     assert.deepEqual(low.entries.map(entry => entry.preview), ['low priority']);
     const bulk = await mcp('inbox_ack_scope', { through: low.through, priority: 'low', kind: 'group', peer: '333' });
     assert.equal(bulk.acknowledgedCount, 1);
+
+    const { result: listed } = await call(['--mcp-stdio'], { method: 'tools/list' });
+    assert.ok(!listed.tools.some(tool => tool.name === 'mock_info'));
+    const { accounts } = await mcp('qq_capabilities', {});
+    assert.equal(accounts.length, 2);
+    const capabilities = accounts.find(source => source.account === '111');
+    assert.equal(capabilities.provider.version, '8.3.2');
+    assert.equal(new Set(capabilities.actions.map(action => action.action)).size, 123);
+    assert.equal(capabilities.probes.find(probe => probe.action === 'can_send_image').available, true);
+
+    const parts = [{ type: 'reply', value: String(sequence) }, { type: 'text', value: 'with image' },
+      { type: 'image', value: image.path }, { type: 'face', value: '14' }];
+    const intent = { operation: 'picture', sequence, parts };
+    const first = await mcp('qq_reply', intent);
+    assert.equal(first.status, 'SENT');
+    assert.deepEqual(await mcp('qq_reply', intent), first);
+    const sends = operations.filter(entry => entry.action === 'send_private_msg');
+    assert.equal(sends.length, 1);
+    assert.deepEqual(sends[0].params.message.map(segment => segment.type), ['reply', 'text', 'image', 'face']);
+    assert.equal(String(sends[0].params.message[0].data.id), '40');
+    assert.equal(sends[0].params.message[2].data.file, 'base64://' + png);
+    const { result: foreign } = await call(['--mcp-stdio'], { method: 'tools/call',
+      params: { name: 'qq_send', arguments: { operation: 'cross-peer', account: '111', kind: 'group', peer: '333', parts } } });
+    assert.equal(foreign.isError, true);
+    assert.match(foreign.content[0].text, /conversation/);
+    const { result: otherAccount } = await call(['--mcp-stdio'], { method: 'tools/call',
+      params: { name: 'qq_send', arguments: { operation: 'cross-account', account: '777', kind: 'private', peer: '222', parts } } });
+    assert.equal(otherAccount.isError, true);
+    assert.match(otherAccount.content[0].text, /account and conversation/);
+    assert.equal(operations.some(entry => entry.action === 'send_group_msg'), false);
+    assert.equal(sends[0].account, 111);
+
+    const history = await call(['qq', 'history', '111', 'private', '222', '--limit', '1']);
+    const sent = history.messages[0];
+    assert.equal(sent.direction, 'outbound');
+    assert.match(sent.qq.segments[2].data.sha256, /^[a-f0-9]{64}$/);
+    assert.equal((await mcp('qq_recall', { operation: 'recall', sequence: sent.sequence })).status, 'RECALLED');
+    assert.equal((await mcp('qq_message_get', { sequence: sent.sequence })).qq.recalled, true);
+    assert.equal((await mcp('qq_operation_status', { operation: 'recall' })).recallOf, sent.sequence);
+
+    sockets[0].send(JSON.stringify({ post_type: 'message', message_type: 'group', self_id: 111, user_id: 222,
+      group_id: 333, message_id: 44, message: '[CQ:at,qq=111] test mention' }));
+    await status(s => s.inbox?.active?.acceptedAt);
+    await call(['mock', 'finish']);
+    await status(s => s.inbox?.messages === 6 && s.inbox?.active?.acceptedAt);
+    await call(['mock', 'finish']);
+    await status(s => !s.inbox?.active);
+    const mentions = await mcp('qq_mentions', { account: '111', peer: '333' });
+    assert.equal(mentions.messages.length, 1);
+    assert.ok(mentions.messages[0].finishedAt);
+    const completedBatch = await mcp('qq_search', { batchId: mentions.messages[0].batchId });
+    assert.ok(completedBatch.messages.some(message => message.sequence === mentions.messages[0].sequence));
+    assert.ok(completedBatch.messages.every(message => message.batchId === mentions.messages[0].batchId));
+    assert.equal((await mcp('inbox_panel', { mentionsOnly: true })).revision, null);
+
+    const remoteQuery = { account: '777', kind: 'private', peer: '222', limit: 1, import: true };
+    const older = await mcp('qq_remote_history', remoteQuery);
+    assert.equal(older.nextCursor, '16');
+    assert.equal(older.messages[0].qq.account, '777');
+    assert.equal(older.stored[0].duplicate, false);
+    assert.equal((await mcp('qq_remote_history', remoteQuery)).stored[0].duplicate, true);
+    const found = await mcp('qq_search', { account: '777', kind: 'private', peer: '222', messageId: '-500' });
+    assert.equal(found.messages[0].sequence, older.stored[0].sequence);
+    await status(s => !s.inbox?.active && s.inbox.queued === 0);
+    const single = await mcp('qq_forward', { operation: 'forward-one', account: '111', kind: 'private',
+      peer: '222', sequences: [sequence] });
+    assert.equal(single.messageId, '1002');
+    const merged = await mcp('qq_forward', { operation: 'forward-many', account: '111', kind: 'group',
+      peer: '333', sequences: [sequence, mentions.messages[0].sequence] });
+    assert.equal(merged.forwardId, 'sent-forward');
+    assert.deepEqual(operations.find(entry => entry.action === 'send_forward_msg').params.messages,
+      [{ type: 'node', data: { id: 40 } }, { type: 'node', data: { id: 44 } }]);
+
+    const request = { post_type: 'request', request_type: 'group', sub_type: 'add', self_id: 111,
+      user_id: 222, group_id: 333, flag: 'provider-request-ticket', time: 123456 };
+    for (let i = 0; i < 2; i++) sockets[0].send(JSON.stringify(request));
+    await status(s => s.inbox?.messages === 10);
+    const events = await mcp('qq_events', { account: '111', kind: 'request' });
+    assert.equal(events.signals.length, 1);
+    assert.equal(events.signals[0].flag, undefined);
+    const decide = { operation: 'decide', sequence: events.signals[0].sequence, approve: false, reason: 'fixture' };
+    const decision = await mcp('qq_request_decide', decide);
+    assert.equal(decision.status, 'APPLIED');
+    assert.equal(JSON.stringify(decision).includes('provider-request-ticket'), false);
+    assert.deepEqual(await mcp('qq_request_decide', decide), decision);
+    assert.deepEqual(operations.filter(entry => entry.action === 'set_group_add_request').map(entry => entry.params),
+      [{ flag: 'provider-request-ticket', approve: false, sub_type: 'add', reason: 'fixture' }]);
+
+    const manage = { operation: 'card', account: '111', action: 'set_group_card',
+      params: { group_id: '333', user_id: '222', card: 'fixture' } };
+    const managed = await mcp('qq_manage', manage);
+    assert.equal(managed.status, 'APPLIED');
+    assert.deepEqual(await mcp('qq_operation_status', { operation: 'card' }), managed);
+    const rejected = await mcp('qq_manage', { ...manage, operation: 'denied', action: 'set_group_admin',
+      params: { group_id: '333', user_id: '222', enable: true } });
+    assert.equal(rejected.status, 'REJECTED');
+    assert.equal(rejected.retcode, 1);
+    assert.equal((await mcp('qq_message_action', { operation: 'react', sequence, action: 'react', emoji: 14 })).status, 'APPLIED');
+    assert.deepEqual(operations.find(entry => entry.action === 'set_msg_emoji_like').params, { message_id: 40, emoji_id: 14 });
+
+    const files = await mcp('qq_group_root_files', { account: '111', group: '333', limit: 1 });
+    assert.equal(files.entries[0].kind, 'folder');
+    assert.equal(files.nextOffset, 1);
+    const upload = { operation: 'upload', account: '111', kind: 'group', peer: '333', path: file.path, name: 'fixture.txt' };
+    assert.equal((await mcp('qq_upload_file', upload)).status, 'APPLIED');
+    assert.equal((await mcp('qq_upload_file', upload)).status, 'APPLIED');
+    assert.deepEqual(operations.filter(entry => entry.action === 'upload_group_file').map(entry => entry.params),
+      [{ group_id: 333, name: 'fixture.txt', file: 'base64://' + Buffer.from('file attachment').toString('base64') }]);
+
+    const interrupted = { operation: 'send-disconnected', account: '777', kind: 'private', peer: '222',
+      parts: [{ type: 'text', value: 'dispatch without a receipt' }] };
+    const uncertain = await mcp('qq_send', interrupted);
+    assert.equal(uncertain.status, 'UNKNOWN');
+    assert.deepEqual(await mcp('qq_send', interrupted), uncertain);
+    assert.equal(operations.filter(entry => entry.action === 'send_private_msg' && entry.account === 777).length, 1);
   } finally {
     try {
       if (owner.child.exitCode === null && owner.child.signalCode === null) {

@@ -1,3 +1,5 @@
+import { managementActions, messageEffects } from './qq-management.js';
+import { directoryReads } from './qq-directory.js';
 import { createInterface } from 'node:readline';
 import { readStatus, submit, validateCommand } from './control.js';
 import { runUpgrade } from './upgrade.js';
@@ -9,12 +11,70 @@ const string = { type: 'string' };
 const limit = { ...positive, maximum: 30 };
 const panelFilter = { source: string, kind: { ...string, enum: ['private', 'group'] }, peer: string, batchId: string,
   priority: { ...string, enum: ['immediate', 'low'] }, mentionsOnly: { type: 'boolean' } };
+const boardFilters = { account: string, kind: { ...string, enum: ['private', 'group'] }, peer: string,
+  before: positive, since: { ...index, description: 'Earliest message time in Unix milliseconds.' }, limit, batchId: string };
+const messageParts = { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object',
+  properties: { type: { ...string, enum: ['text', 'image', 'face', 'at', 'reply', 'record', 'video'] },
+    value: { ...string, description: 'Text, an absolute local media path, a QQ ID, or a local message sequence for a quote.' } },
+  required: ['type', 'value'], additionalProperties: false } };
 const tools = [
   { name: 'harness_status', description: 'Read BotMosire and bound DSH session status' },
   { name: 'harness_cancel', description: 'Request cancellation of the current run in the bound DSH session' },
   { name: 'mock_info', description: 'Query the simulated source' },
 ].map(tool => ({ ...tool, inputSchema: { type: 'object', properties: {} as Record<string, unknown>, additionalProperties: false, required: [] as string[] } }));
 tools.push(
+  ...Object.entries(directoryReads).map(([name, rule]) => ({
+    name, description: rule.label,
+    inputSchema: { type: 'object', properties: { account: string, offset: index, limit: { ...positive, maximum: 100 },
+      ...Object.fromEntries([...rule.fields, ...('optional' in rule ? rule.optional : [])].map(field => [field, string])) }, additionalProperties: false, required: [...rule.fields] },
+  })),
+  { name: 'qq_remote_history', description: 'Page provider history without adding it to live Inbox delivery.',
+    inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
+      peer: string, cursor: string, limit, import: { type: 'boolean', description: 'Store returned messages without scheduling Inbox delivery.' } },
+      additionalProperties: false, required: ['kind', 'peer'] } },
+
+  { name: 'qq_events', description: 'List QQ notices and requests received by this instance.',
+    inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['notice', 'request'] },
+      before: positive, limit }, additionalProperties: false, required: [] } },
+  { name: 'qq_mentions', description: 'Read retained QQ mentions, including from completed Inbox batches.',
+    inputSchema: { type: 'object', properties: boardFilters, additionalProperties: false, required: [] } },
+  { name: 'qq_search', description: 'Page local QQ messages by conversation, QQ message ID, batch, date, or text.',
+    inputSchema: { type: 'object', properties: { ...boardFilters, term: string, messageId: string }, additionalProperties: false, required: [] } },
+  { name: 'qq_message_get', description: 'Read a single QQ message by its local sequence.',
+    inputSchema: { type: 'object', properties: { sequence: positive }, additionalProperties: false, required: ['sequence'] } },
+  { name: 'qq_capabilities', description: 'Show QQ provider version and capability evidence.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
+  { name: 'qq_source_status', description: 'Show the actual QQ source connection and account.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
+  { name: 'qq_send', description: 'Send QQ text or ordered message parts to a private or group conversation.',
+    inputSchema: { type: 'object', properties: { operation: string, account: string, kind: { ...string, enum: ['private', 'group'] },
+      peer: string, text: string, parts: messageParts }, additionalProperties: false, required: ['operation', 'kind', 'peer'] } },
+  { name: 'qq_request_decide', description: 'Approve or decline a QQ request returned by qq_events without exposing its provider flag.',
+    inputSchema: { type: 'object', properties: { operation: string, sequence: positive, approve: { type: 'boolean' }, reason: string },
+      additionalProperties: false, required: ['operation', 'sequence', 'approve'] } },
+  { name: 'qq_message_action', description: 'Mark a QQ message as read, add or remove an emoji reaction, or feature a group message.',
+    inputSchema: { type: 'object', properties: { operation: string, sequence: positive,
+      action: { ...string, enum: Object.keys(messageEffects) }, emoji: index },
+      additionalProperties: false, required: ['operation', 'sequence', 'action'] } },
+  { name: 'qq_upload_file', description: 'Upload a local file into a private QQ chat or group file directory.',
+    inputSchema: { type: 'object', properties: { operation: string, account: string, kind: { ...string, enum: ['private', 'group'] },
+      peer: string, path: string, name: string, folder: string }, additionalProperties: false, required: ['operation', 'kind', 'peer', 'path'] } },
+  { name: 'qq_manage', description: 'Apply a structured QQ account, friend or group change. Reuse the operation ID to retrieve its result.',
+    inputSchema: { type: 'object', properties: { operation: string, account: string,
+      action: { ...string, enum: Object.keys(managementActions) },
+      params: { type: 'object', description: Object.entries(managementActions).map(([name, rule]) =>
+        name + ' requires ' + rule.required.join(', ') + ('optional' in rule ? ' and accepts ' + rule.optional.join(', ') : '')).join('. ') } },
+      additionalProperties: false, required: ['operation', 'action', 'params'] } },
+  { name: 'qq_forward', description: 'Forward stored QQ messages from the selected account to a conversation.',
+    inputSchema: { type: 'object', properties: { operation: string, account: string, kind: { ...string, enum: ['private', 'group'] },
+      peer: string, sequences: { type: 'array', items: positive, minItems: 1, maxItems: 30 },
+      merged: { type: 'boolean', description: 'Send a merged forward. Defaults to true when forwarding several messages.' } },
+      additionalProperties: false, required: ['operation', 'kind', 'peer', 'sequences'] } },
+  { name: 'qq_recall', description: 'Recall a confirmed outgoing QQ message by its local sequence.',
+    inputSchema: { type: 'object', properties: { operation: string, sequence: positive }, additionalProperties: false, required: ['operation', 'sequence'] } },
+  { name: 'qq_operation_status', description: 'Read a persisted QQ send or recall result by operation ID.',
+    inputSchema: { type: 'object', properties: { operation: string }, additionalProperties: false, required: ['operation'] } },
+
   { name: 'debug_reply', description: 'Answer a local operator debug question using its request ID. The result is stored for the operator.',
     inputSchema: { type: 'object', properties: { requestId: { type: 'string' }, text: { type: 'string' } },
       additionalProperties: false, required: ['requestId', 'text'] } },
@@ -22,9 +82,9 @@ tools.push(
     inputSchema: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
   { name: 'qq_recent', description: 'Read recent inbox messages and their conversation identifiers',
     inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 30 } }, additionalProperties: false, required: [] } },
-  { name: 'qq_reply', description: 'Send text to the QQ conversation associated with an inbox sequence. Reuse the same operation ID for retries.',
-    inputSchema: { type: 'object', properties: { operation: { type: 'string' }, sequence: { type: 'integer' }, text: { type: 'string' } },
-      additionalProperties: false, required: ['operation', 'sequence', 'text'] } },
+  { name: 'qq_reply', description: 'Send text or ordered parts to the QQ conversation associated with a local message sequence. Reuse the same operation ID for retries.',
+    inputSchema: { type: 'object', properties: { operation: string, sequence: positive, text: string, parts: messageParts },
+      additionalProperties: false, required: ['operation', 'sequence'] } },
   { name: 'qq_history', description: 'Page local QQ conversation history including confirmed outgoing messages. Use nextCursor with the same before or after direction.',
     inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
       peer: string, limit, before: positive, after: index }, additionalProperties: false, required: ['account', 'kind', 'peer'] } },
@@ -45,6 +105,12 @@ tools.push(
   { name: 'qq_forward_view', description: 'Expand one merged forward by message sequence and zero-based segment. Returned image indices can be passed to qq_media_view.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index, offset: index, limit },
       additionalProperties: false, required: ['sequence', 'segment'] } },
+  { name: 'qq_file_view', description: 'Open a file or video from a QQ message or forwarded node.',
+    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, node: index, entrySegment: index },
+      additionalProperties: false, required: ['sequence', 'segment'] } },
+  { name: 'qq_provider_transcribe', description: 'Transcribe one QQ voice message using the provider implementation.',
+    inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
+      additionalProperties: false, required: ['sequence', 'segment'] } },
   { name: 'qq_voice_view', description: 'Download a QQ voice message as a local WAV without sending it to a transcription provider.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
       additionalProperties: false, required: ['sequence', 'segment'] } },
@@ -58,13 +124,28 @@ tools.push(
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 
 function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
+  if (name === 'qq_remote_history' || Object.hasOwn(directoryReads, name)) return ['qq-read', { ...args, tool: name }];
   switch (name) {
     case 'harness_cancel': return ['dsh-cancel'];
     case 'debug_reply': return ['debug-reply', args.requestId, args.text];
     case 'mock_info': return ['tool', 'mock.info'];
     case 'qq_directories': return ['qq-directories'];
     case 'qq_recent': return ['qq-recent', args.limit ?? 10];
-    case 'qq_reply': return ['qq-reply', args.operation, args.sequence, args.text];
+    case 'qq_events': return ['qq-signals', args];
+    case 'qq_mentions': return ['qq-mentions', args];
+    case 'qq_search': return ['qq-search', args];
+    case 'qq_message_get': return ['qq-message-get', args.sequence];
+    case 'qq_capabilities': return ['qq-capabilities'];
+    case 'qq_source_status': return ['qq-source-status'];
+    case 'qq_send':
+    case 'qq_reply': return ['qq-message', args];
+    case 'qq_request_decide': return ['qq-request-decide', args];
+    case 'qq_message_action': return ['qq-message-action', args];
+    case 'qq_upload_file': return ['qq-upload-file', args];
+    case 'qq_manage': return ['qq-manage', args];
+    case 'qq_forward': return ['qq-send-forward', args];
+    case 'qq_recall': return ['qq-recall', args.operation, args.sequence];
+    case 'qq_operation_status': return ['qq-operation-status', args.operation];
     case 'qq_history': return ['qq-history', args];
     case 'qq_quote': return ['qq-quote', args.sequence, args.context ?? 3];
     case 'inbox_panel': return ['inbox-panel', args];
@@ -72,6 +153,8 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'inbox_ack_scope': return ['inbox-ack-scope', args];
     case 'qq_media_view': return ['qq-image', args];
     case 'qq_forward_view': return ['qq-forward', args];
+    case 'qq_file_view': return ['qq-file', { sequence: args.sequence, segment: args.segment, node: args.node, imageSegment: args.entrySegment }];
+    case 'qq_provider_transcribe': return ['qq-provider-transcribe', args];
     case 'qq_voice_view': return ['qq-voice', args];
     case 'qq_transcribe': return ['qq-transcribe', args];
     default: throw new Error('Unknown MCP tool');
@@ -91,6 +174,13 @@ export async function serveMcp(dir: string): Promise<void> {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   function send(message: unknown) {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message as object }) + '\n');
+  }
+  function availableTools() {
+    try {
+      const status = readStatus(dir) as { onebotConfigured?: boolean; onebot?: unknown };
+      if (status.onebotConfigured || status.onebot) return tools.filter(tool => tool.name !== 'mock_info');
+    } catch { /* Runtime may still be starting. */ }
+    return tools;
   }
   for await (const line of input) {
     let request;
@@ -113,10 +203,10 @@ export async function serveMcp(dir: string): Promise<void> {
         capabilities: { tools: {} }, serverInfo: { name: 'botmosire', version },
       };
     } else if (method === 'ping') result = {};
-    else if (method === 'tools/list') result = { tools };
+    else if (method === 'tools/list') result = { tools: availableTools() };
     else if (method === 'tools/call') {
       try {
-        const tool = tools.find(tool => tool.name === params?.name);
+        const tool = availableTools().find(tool => tool.name === params?.name);
         const args = params?.arguments ?? {};
         if (!tool || typeof args !== 'object' || Array.isArray(args) ||
             Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {

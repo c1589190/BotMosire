@@ -1,9 +1,11 @@
+import type { QqSignal } from './qq-events.js';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { debugSource, findDebug, type DebugRequest } from './debug.js';
 import { readPanel, confirmPanel, confirmScope, confirmSequences, type PanelRequest, type InboxSelection, type ScopeSelection } from './inbox-panel.js';
 import { defaultLowPriorityMs, lowDueAt, queuedLow, recordLowTurn } from './inbox-schedule.js';
-import { readHistory, readQuote, readQqMessage, type HistoryQuery } from './message-board.js';
+import { readHistory, readQuote, readQqMessage, searchBoard, type BoardQuery, type HistoryQuery } from './message-board.js';
+import type { WireSegment } from './qq-outbound.js';
 import type { QqMessage, QqTarget, SendResult } from './onebot.js';
 
 export interface SourceEvent {
@@ -15,6 +17,8 @@ export interface SourceEvent {
   wake?: boolean;
   readyAt?: number;
   direction?: 'outbound';
+  historical?: boolean;
+  signal?: QqSignal;
   priority?: 'low';
 }
 
@@ -24,6 +28,10 @@ export interface Outbound {
   text: string;
   status: 'PENDING' | SendResult['status'];
   messageId: string | null;
+  parts?: WireSegment[];
+  recallOf?: number;
+  retcode?: number;
+  forwardId?: string;
 }
 
 export interface Batch {
@@ -89,6 +97,12 @@ export class Inbox {
         answered_at INTEGER,
         answer TEXT
       );
+      CREATE TABLE IF NOT EXISTS qq_signals (
+        sequence INTEGER PRIMARY KEY REFERENCES messages(sequence),
+        account TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        signal TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS qq_outbound (
         operation TEXT PRIMARY KEY NOT NULL,
         target TEXT NOT NULL,
@@ -118,6 +132,10 @@ export class Inbox {
     if (!this.db.prepare('PRAGMA table_info(qq_outbound)').all().some(column => column.name === 'message_sequence')) {
       this.db.exec('ALTER TABLE qq_outbound ADD COLUMN message_sequence INTEGER REFERENCES messages(sequence)');
     }
+    const outboundColumns = this.db.prepare('PRAGMA table_info(qq_outbound)').all();
+    for (const [column, type] of [['parts', 'TEXT'], ['recall_of', 'INTEGER'], ['retcode', 'INTEGER'], ['forward_id', 'TEXT']]) {
+      if (!outboundColumns.some(row => row.name === column)) this.db.exec(`ALTER TABLE qq_outbound ADD COLUMN ${column} ${type}`);
+    }
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_by_qq_conversation ON messages (
       json_extract(qq, '$.account'), json_extract(qq, '$.kind'), json_extract(qq, '$.peer'), sequence
     ) WHERE qq IS NOT NULL`);
@@ -130,18 +148,42 @@ export class Inbox {
   }
 
   ingest(event: SourceEvent): { sequence: number; duplicate: boolean } {
+    if (!event.signal) return this.storeEvent(event);
+    const signal = event.signal;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const receipt = this.storeEvent(event);
+      if (!receipt.duplicate) {
+        this.db.prepare('INSERT INTO qq_signals VALUES (?, ?, ?, ?)').run(receipt.sequence, signal.account, signal.kind, JSON.stringify(signal));
+        if (signal.messageId && (signal.type === 'group_recall' || signal.type === 'friend_recall')) {
+          const kind = signal.type === 'group_recall' ? 'group' : 'private';
+          const peer = kind === 'group' ? signal.group : signal.user;
+          if (peer) this.db.prepare(`UPDATE messages SET qq = json_set(qq, '$.recalled', json('true'))
+            WHERE source = ? AND event_id = ? AND qq IS NOT NULL`)
+            .run('onebot:' + signal.account, [kind, peer, signal.messageId].join(':'));
+        }
+      }
+      this.db.exec('COMMIT');
+      return receipt;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private storeEvent(event: SourceEvent): { sequence: number; duplicate: boolean } {
     let wake = event.wake ?? true;
-    if (!wake && event.qq?.replyId) {
+    if (!event.historical && !wake && event.qq?.replyId) {
       const { account, kind, peer, replyId } = event.qq;
       const target = JSON.stringify({ account, kind, peer });
       wake = !!this.db.prepare(`SELECT 1 FROM qq_outbound WHERE status = 'SENT' AND target = ? AND message_id = ? LIMIT 1`)
         .get(target, replyId);
     }
-    const low = !wake && event.priority === 'low';
+    const low = !event.historical && !wake && event.priority === 'low';
     const inserted = this.db.prepare(`
       INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction, priority, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (source, event_id) DO NOTHING RETURNING sequence
-    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(wake || low), event.readyAt ?? 0,
+    `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(!event.historical && (wake || low)), event.readyAt ?? 0,
       event.direction ?? 'inbound', low ? 'low' : 'immediate', Date.now());
     if (inserted) return { sequence: Number(inserted.sequence), duplicate: false };
 
@@ -328,6 +370,33 @@ export class Inbox {
       WHERE source <> ? AND direction = 'inbound' ORDER BY sequence DESC LIMIT ?`).all(debugSource, limit).map(row => this.message(row));
   }
 
+  request(sequence: number): QqSignal {
+    const row = this.db.prepare("SELECT signal FROM qq_signals WHERE sequence = ? AND kind = 'request'").get(sequence);
+    if (typeof row?.signal !== 'string') throw new Error('QQ request not found');
+    return JSON.parse(row.signal) as QqSignal;
+  }
+
+  signals(query: { account?: string; kind?: 'notice' | 'request'; before?: number; limit: number }) {
+    const rows = this.db.prepare(`SELECT sequence, json_remove(signal, '$.flag') AS signal FROM qq_signals
+      WHERE (? IS NULL OR account = ?) AND (? IS NULL OR kind = ?) AND (? IS NULL OR sequence < ?)
+      ORDER BY sequence DESC LIMIT ?`).all(query.account ?? null, query.account ?? null,
+      query.kind ?? null, query.kind ?? null, query.before ?? null, query.before ?? null, query.limit + 1);
+    const signals = rows.slice(0, query.limit).map(row => ({ sequence: Number(row.sequence), ...JSON.parse(String(row.signal)) }));
+    return { signals, nextCursor: rows.length > query.limit ? signals.at(-1)?.sequence ?? null : null };
+  }
+
+  search(query: BoardQuery, mentions: boolean) { return searchBoard(this.db, query, mentions); }
+  importHistory(events: SourceEvent[]) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const records = events.map(event => this.ingest({ ...event, historical: true }));
+      this.db.exec('COMMIT');
+      return records;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   history(query: HistoryQuery) { return readHistory(this.db, query); }
   quote(sequence: number, context: number) { return readQuote(this.db, sequence, context); }
   qqMessage(sequence: number) { return readQqMessage(this.db, sequence); }
@@ -345,22 +414,31 @@ export class Inbox {
     return { account, kind, peer };
   }
 
-  beginSend(operation: string, target: QqTarget, text: string): { fresh: boolean; record: Outbound } {
+  beginSend(operation: string, target: QqTarget, text: string, parts?: WireSegment[], recallOf?: number): { fresh: boolean; record: Outbound } {
     const key = JSON.stringify({ account: target.account, kind: target.kind, peer: target.peer });
-    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status) VALUES (?, ?, ?, 'PENDING')
-      ON CONFLICT (operation) DO NOTHING`).run(operation, key, text).changes;
+    // A single text part has the same intent as the original text-only command.
+    if (parts?.length === 1 && parts[0].type === 'text' && parts[0].data.text === text) parts = undefined;
+    const packed = parts ? JSON.stringify(parts) : null;
+    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of)
+      VALUES (?, ?, ?, 'PENDING', ?, ?) ON CONFLICT (operation) DO NOTHING`)
+      .run(operation, key, text, packed, recallOf ?? null).changes;
     const record = this.outbound(operation);
-    if (JSON.stringify(record.target) !== key || record.text !== text) throw new Error('Operation ID already used for another send');
+    if (JSON.stringify(record.target) !== key || record.text !== text || record.recallOf !== recallOf ||
+        (record.parts ? JSON.stringify(record.parts) : null) !== packed) throw new Error('Operation ID already used for another send');
     return { fresh, record };
   }
 
   finishSend(operation: string, result: SendResult): Outbound {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const updated = this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ? WHERE operation = ? AND status = 'PENDING'`)
-        .run(result.status, result.messageId ?? null, operation);
+      const updated = this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ?, retcode = ?, forward_id = ? WHERE operation = ? AND status = 'PENDING'`)
+        .run(result.status, result.messageId ?? null, result.retcode ?? null, result.forwardId ?? null, operation);
       const record = this.outbound(operation);
-      if (updated.changes) this.indexSent(record);
+      if (updated.changes && record.recallOf && record.status === 'RECALLED') {
+        const message = readQqMessage(this.db, record.recallOf);
+        this.db.prepare('UPDATE messages SET qq = ? WHERE sequence = ?')
+          .run(JSON.stringify({ ...message.qq, recalled: true }), message.sequence);
+      } else if (updated.changes) this.indexSent(record);
       this.db.exec('COMMIT');
       return record;
     } catch (error) {
@@ -376,16 +454,20 @@ export class Inbox {
       source: `onebot:${account}`, id: `${kind}:${peer}:${record.messageId}`, text: record.text,
       direction: 'outbound', wake: false,
       qq: { ...record.target, sender: account, messageId: record.messageId, mentioned: false,
-        segments: [{ type: 'text', data: { text: record.text } }] },
+        segments: record.forwardId ? [{ type: 'forward', data: { id: record.forwardId } }] : record.parts ?? [{ type: 'text', data: { text: record.text } }] },
     });
     this.db.prepare('UPDATE qq_outbound SET message_sequence = ? WHERE operation = ?').run(event.sequence, record.operation);
   }
 
   lookupSend(operation: string): Outbound | null {
-    const row = this.db.prepare('SELECT target, body, status, message_id FROM qq_outbound WHERE operation = ?').get(operation);
+    const row = this.db.prepare('SELECT target, body, status, message_id, parts, recall_of, retcode, forward_id FROM qq_outbound WHERE operation = ?').get(operation);
     if (!row) return null;
     return { operation, target: JSON.parse(String(row.target)) as QqTarget, text: String(row.body),
-      status: row.status as Outbound['status'], messageId: row.message_id === null ? null : String(row.message_id) };
+      status: row.status as Outbound['status'], messageId: row.message_id === null ? null : String(row.message_id),
+      ...(typeof row.parts === 'string' ? { parts: JSON.parse(row.parts) as WireSegment[] } : {}),
+      ...(typeof row.forward_id === 'string' ? { forwardId: row.forward_id } : {}),
+      ...(typeof row.retcode === 'number' ? { retcode: row.retcode } : {}),
+      ...(typeof row.recall_of === 'number' ? { recallOf: row.recall_of } : {}) };
   }
 
   private outbound(operation: string): Outbound {

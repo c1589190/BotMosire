@@ -1,10 +1,13 @@
+import type { ManagementCommand, ProviderMessageEffect, ProviderUpload, RequestDecision } from './qq-management.js';
+import type { QqRead } from './qq-directory.js';
+import type { WireSegment } from './qq-outbound.js';
 import { join } from 'node:path';
 import { Inbox, type Batch, type SourceEvent } from './inbox.js';
 import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
 import type { PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import { lock } from './local.js';
-import type { BoardMessage, HistoryQuery } from './message-board.js';
-import { OneBot, type QqTarget, type SendResult } from './onebot.js';
+import type { BoardMessage, BoardQuery, HistoryQuery } from './message-board.js';
+import { OneBot, readOneBotAccounts, type QqTarget, type SendResult } from './onebot.js';
 
 export const roles = ['inbox', 'source', 'agent'] as const;
 export type Role = typeof roles[number];
@@ -13,7 +16,18 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   let release: (() => void) | undefined;
   let inbox: Inbox | undefined;
   let agentBatch: Batch | null = null;
-  const onebot = role === 'source' && sessionId ? new OneBot(sessionId) : undefined;
+  const sources = role === 'source' && sessionId ? readOneBotAccounts(sessionId).map(config => new OneBot(config)) : [];
+  let offered: { source: OneBot; events: SourceEvent[] }[] = [];
+
+  function selectSource(account?: string): OneBot {
+    if (account === undefined && sources.length === 1) return sources[0];
+    const source = sources.find(candidate => {
+      const status = candidate.status();
+      return account !== undefined && account === (status.account ?? status.expectedAccount);
+    });
+    if (!source) throw new Error(account ? 'Requested OneBot account is unavailable' : 'Select a OneBot account');
+    return source;
+  }
   if (role === 'inbox') {
     release = lock(join(dir, 'inbox.lock'));
     const interval = lowInterval === 'off' ? null : lowInterval === undefined ? undefined : Number(lowInterval);
@@ -23,6 +37,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   function handle(action: string, payload: unknown): unknown {
     if (inbox) {
       switch (action) {
+        case 'import-history': return inbox.importHistory(payload as SourceEvent[]);
         case 'ingest': return inbox.ingest(payload as SourceEvent);
         case 'offer': return inbox.offer(payload !== false);
         case 'active': return inbox.activeBatch();
@@ -32,6 +47,10 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
           return inbox.finish(result.id, result.outcome);
         }
         case 'status': return inbox.status();
+        case 'search':
+        case 'mentions': return inbox.search(payload as BoardQuery, action === 'mentions');
+        case 'request': return inbox.request(Number(payload));
+        case 'signals': return inbox.signals(payload as Parameters<Inbox['signals']>[0]);
         case 'recent': return inbox.recent(Number(payload));
         case 'history': return inbox.history(payload as HistoryQuery);
         case 'quote': {
@@ -54,8 +73,8 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         case 'target': return inbox.target(Number(payload));
         case 'lookup-send': return inbox.lookupSend(String(payload));
         case 'begin-send': {
-          const request = payload as { operation: string; target: QqTarget; text: string };
-          return inbox.beginSend(request.operation, request.target, request.text);
+          const request = payload as { operation: string; target: QqTarget; text: string; parts?: WireSegment[]; recallOf?: number };
+          return inbox.beginSend(request.operation, request.target, request.text, request.parts, request.recallOf);
         }
         case 'finish-send': {
           const request = payload as { operation: string; result: SendResult };
@@ -64,26 +83,65 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
       }
     }
     if (role === 'source') {
-      if (onebot) {
-        if (action === 'status') return onebot.status();
-        if (action === 'events') return onebot.events();
-        if (action === 'confirm-events') return onebot.confirm(Number(payload));
-        if (action === 'directories') return onebot.directories();
+      if (sources.length) {
+        if (action === 'status') {
+          if (sources.length === 1) return sources[0].status();
+          const accounts = sources.map(source => source.status());
+          return { kind: 'onebot11', ready: accounts.every(account => account.ready), accounts,
+            buffered: accounts.reduce((sum, account) => sum + account.buffered, 0) };
+        }
+        if (action === 'events') {
+          offered = sources.map(source => ({ source, events: source.events() }));
+          return offered.flatMap(item => item.events);
+        }
+        if (action === 'confirm-events') {
+          if (payload !== offered.reduce((sum, item) => sum + item.events.length, 0)) throw new Error('OneBot event batch mismatch');
+          for (const item of offered) item.source.confirm(item.events.length);
+          offered = [];
+          return;
+        }
+        if (action === 'directories') return selectSource().directories();
+        if (action === 'file') {
+          const { message, query } = payload as { message: BoardMessage; query: ImageQuery };
+          return selectSource(message.qq.account).file(dir, message, query);
+        }
+        if (action === 'provider-transcribe') {
+          const { message, query } = payload as { message: BoardMessage; query: VoiceQuery };
+          return selectSource(message.qq.account).providerTranscript(message, query.segment);
+        }
         if (action === 'image') {
           const { message, query } = payload as { message: BoardMessage; query: ImageQuery };
-          return onebot.image(dir, message, query);
+          return selectSource(message.qq.account).image(dir, message, query);
         }
         if (action === 'forward') {
           const { message, query } = payload as { message: BoardMessage; query: ForwardQuery };
-          return onebot.forward(message, query);
+          return selectSource(message.qq.account).forward(message, query);
         }
         if (action === 'voice' || action === 'transcribe') {
           const { message, query } = payload as { message: BoardMessage; query: VoiceQuery };
-          return onebot.voice(dir, message, query, action === 'transcribe');
+          return selectSource(message.qq.account).voice(dir, message, query, action === 'transcribe');
+        }
+        if (action === 'query') {
+          const query = payload as QqRead;
+          return selectSource(query.account).query(query);
+        }
+        if (action === 'capabilities') return sources.length === 1 ? sources[0].capabilities() :
+          Promise.all(sources.map(source => source.capabilities())).then(accounts => ({ accounts }));
+        if (action === 'manage') {
+          const { target, request } = payload as { target: QqTarget; request: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect };
+          return selectSource(target.account).manage(target, request);
+        }
+        if (action === 'send-forward') {
+          const { target, ids, merged } = payload as { target: QqTarget; ids: string[]; merged: boolean };
+          return selectSource(target.account).sendForward(target, ids, merged);
+        }
+        if (action === 'recall') {
+          const { target, id } = payload as { target: QqTarget; id: string };
+          return selectSource(target.account).recall(target, id);
         }
         if (action === 'send') {
-          const request = payload as { target: QqTarget; text: string };
-          return onebot.send(request.target, request.text);
+          const request = payload as { target: QqTarget; text: string; parts?: WireSegment[] };
+          return selectSource(request.target.account).send(request.target, request.parts ?? request.text);
         }
       }
       if (action === 'event') return { ...(payload as Pick<SourceEvent, 'id' | 'text'>), source: 'mock' };
@@ -110,7 +168,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   function stop(): void {
     try {
       inbox?.close();
-      onebot?.stop();
+      for (const source of sources) source.stop();
     } finally {
       release?.();
       process.exit(0);

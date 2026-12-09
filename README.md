@@ -79,7 +79,7 @@ npm run botmosire -- --data-dir .botmosire/web-runtime debug list --limit 10
 }
 ```
 
-`peers` 同时约束入站和外发。省略时接入该账号的所有会话。`readOnly: true` 停用外发。`settleMs` 控制非点名消息进入调度前的等待时间，默认 0 毫秒。每个来源进程连接一个账号。
+`peers` 约束入站、出站和按会话读取。省略时接入该账号的所有会话。`readOnly: true` 停用 QQ 写操作。`settleMs` 控制非点名消息进入调度前的等待时间，默认 0 毫秒。多账号部署使用 `{"accounts":[...]}`，其中每个连接都要填写唯一的 `account`。Agent 按目标或消息序号选择账号。多个账号可用且调用未携带消息序号时，须传入 `account`。
 
 ```bash
 npm run botmosire -- --data-dir .botmosire/web-runtime run \
@@ -93,7 +93,16 @@ npm run botmosire -- --data-dir .botmosire/web-runtime qq reply req-1 42 '收到
 
 私聊、群里点名以及群内引用该实例已确认发出的消息照常调度。新收到的普通群消息默认进入低优先级队列，一次等待两小时，并在一个简要批次里投递当时积压。新消息到达和托管进程重启都保留原截止时间。两轮低优先级注入之间至少间隔两小时。可用 `run --low-priority-interval SECONDS` 调整，或用 `off` 只留待手动查阅。改版前静默保存的消息仍可从历史查阅。
 
-Agent 用 MCP `qq_reply` 携带 Inbox 序号回复原会话。`qq_directories` 返回好友和群的数量。每次发送使用唯一操作 ID。查询上次结果时重复同一 ID、会话与正文。`UNKNOWN` 表示服务回执缺失，需查证实际消息后再决定是否另行发送。
+Agent 用 MCP `qq_reply` 携带消息序号回复原会话。通过 `qq_send` 指定账号和目的会话，可以主动发送。两个工具均支持纯文本或有序消息段。引用使用被引用消息的本地序号，`at` 使用 QQ 号，图片使用运行 BotMosire 的机器上的绝对路径。
+
+```bash
+botmosire --data-dir DIR qq message '{"operation":"picture-01","sequence":42,"parts":[{"type":"reply","value":"42"},{"type":"text","value":"这是配图"},{"type":"image","value":"/absolute/path/example.png"}]}'
+botmosire --data-dir DIR qq operation-status picture-01
+```
+
+用 `qq_operation_status` 查询发送、撤回、上传或管理结果。重试同一个操作 ID 会返回原回执。`UNKNOWN` 表示服务回执缺失，需查证实际消息。撤回使用 `qq_recall` 与已确认出站消息的本地序号。转发使用 `qq_forward`，传入目标和消息序号列表。
+
+`qq_source_status` 查询连接与账号，`qq_capabilities` 展示提供者版本、能力探针和已知动作的工具映射。`qq_contacts`、`qq_groups` 和 `qq_group_members` 返回可用于后续操作的目录；兼容入口 `qq_directories` 仍返回好友和群的数量。
 
 真实私聊、群聊、DSH Web 和故障恢复的结果见 [OneBot 真机验收](docs/onebot-live-acceptance.md)。
 
@@ -114,7 +123,11 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
 
 带 `revision` 的确认只处理该页，支持选择位置、区间和消息序号。按消息序号确认时可跨页选择。需要一次确认整个来源时，使用 `ack-scope` 加上面板返回的 `through` 和所需的过滤条件，覆盖该上界内的匹配待办。之后到达的消息继续排队。版本冲突时重新读取面板。MCP 对应使用 `inbox_panel`、`inbox_ack` 和 `inbox_ack_scope`。
 
-历史包含本实例保存的入站消息和已确认发送的文本。默认从最新开始。翻页用 `--before` 和上一页的 `nextCursor`，按升序读取用 `--after`。引用查询在同一账号和会话里定位原消息，返回其前后的消息。升级时补录的旧发送回执按本地补录顺序排列。Agent 可用 MCP `qq_history` 和 `qq_quote` 执行同样的操作。
+历史包含本实例保存的入站消息和已确认的出站消息。默认从最新开始。翻页用 `--before` 和上一页的 `nextCursor`，按升序读取用 `--after`。引用查询在同一账号和会话里定位原消息，返回其前后的消息。升级时补录的旧发送回执按本地补录顺序排列。Agent 可用 MCP `qq_history` 和 `qq_quote` 执行同样的操作。
+
+`qq_mentions` 按账号、会话或时间回查点名，包含已结束 Inbox 批次中的记录。`qq_search` 支持按关键词和批次查消息。`qq_remote_history` 读取提供者历史，传入 `import: true` 会保存本地副本。重复导入会去重，历史回补不会触发 Inbox 投递。
+
+`qq_events` 按本地序号列出 OneBot 通知和请求。对收到的好友或群请求，Agent 可用 `qq_request_decide` 按序号审批或拒绝。`qq_manage` 列出支持的账号、好友、群公告和群管理动作。
 
 ### 打开 QQ 图片与合并转发
 
@@ -128,6 +141,8 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT --n
 ```
 
 Agent 对应使用 `qq_media_view` 和 `qq_forward_view`，拿到图片 `path` 后用 DSH 的 `read_image` 打开。图片存入私有运行目录的 `media/`，分片需要 `ffmpeg` 和 `ffprobe`。支持 OneBot 返回图片数据或 QQ CDN 下载地址。跨机器部署时，provider 返回的本地文件路径无法直接打开。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)
+
+用 `qq_file_view` 取回 OneBot 提供下载内容的文件或视频，支持合并转发中的附件位置。`qq_upload_file` 把本地文件上传到私聊或群文件目录。群文件和相册可通过目录工具查看，部分改动通过 `qq_manage` 执行。`qq_provider_transcribe` 调用提供者的单语音消息转写。
 
 ### 读取和转写 QQ 语音
 

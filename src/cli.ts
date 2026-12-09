@@ -23,17 +23,28 @@ botmosire [--data-dir DIR] inbox ack --sequences LIST
 botmosire [--data-dir DIR] inbox ack-scope --through SEQUENCE [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions]
 botmosire [--data-dir DIR] run --onebot-config FILE [--low-priority-interval SECONDS|off] [DSH options]
 botmosire [--data-dir DIR] qq recent [LIMIT] | directories | reply OPERATION SEQUENCE TEXT | send OPERATION private|group PEER TEXT
+botmosire [--data-dir DIR] qq capabilities | source-status | operation-status OPERATION | recall OPERATION SEQUENCE
+botmosire [--data-dir DIR] qq message JSON | send-forward JSON | upload-file JSON | manage JSON | request-decide JSON
+botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE | mentions [JSON] | search [JSON] | signals [JSON]
 botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N]
 botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT]
 botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N]
 botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N]
 botmosire [--data-dir DIR] qq voice SEQUENCE SEGMENT | transcribe SEQUENCE SEGMENT
+botmosire [--data-dir DIR] qq file SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] | provider-transcribe SEQUENCE SEGMENT
 botmosire [--data-dir DIR] mock publish EVENT_ID MESSAGE
 botmosire [--data-dir DIR] mock tool mock.info
 botmosire [--data-dir DIR] mock agent-start | agent-stop | finish
 `.trim();
 
 function qqCommand(action: string, args: string[]): unknown[] {
+  if (['message', 'mentions', 'search', 'signals'].includes(action) && args.length <= 1) return [`qq-${action}`, JSON.parse(args[0] ?? '{}')];
+  if ((action === 'manage' || action === 'request-decide' || action === 'upload-file' || action === 'message-action') && args.length === 1) return [`qq-${action}`, JSON.parse(args[0])];
+  if (action === 'read' && args.length === 2) return ['qq-read', { ...JSON.parse(args[1]), tool: args[0] }];
+  if (action === 'message-get' && args.length === 1) return ['qq-message-get', Number(args[0])];
+  if (action === 'send-forward' && args.length === 1) return ['qq-send-forward', JSON.parse(args[0])];
+  if (action === 'recall' && args.length === 2) return ['qq-recall', args[0], Number(args[1])];
+
   if (action === 'history') {
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
       before: { type: 'string' }, after: { type: 'string' }, limit: { type: 'string' },
@@ -43,8 +54,8 @@ function qqCommand(action: string, args: string[]): unknown[] {
     return ['qq-history', { account, kind, peer, before: optionalNumber(values.before), after: optionalNumber(values.after),
       limit: optionalNumber(values.limit) }];
   }
-  if (action === 'image' || action === 'forward') {
-    const { positionals, values } = parseArgs({ args, allowPositionals: true, options: action === 'image' ? {
+  if (action === 'image' || action === 'file' || action === 'forward') {
+    const { positionals, values } = parseArgs({ args, allowPositionals: true, options: action !== 'forward' ? {
       node: { type: 'string' }, 'image-segment': { type: 'string' }, part: { type: 'string' },
     } : { offset: { type: 'string' }, limit: { type: 'string' } } });
     if (positionals.length !== 2) throw new Error(`Expected qq ${action} SEQUENCE SEGMENT`);
@@ -53,7 +64,7 @@ function qqCommand(action: string, args: string[]): unknown[] {
       imageSegment: optionalNumber(values['image-segment']), offset: optionalNumber(values.offset), limit: optionalNumber(values.limit) }];
   }
   if (action === 'recent' && args.length <= 1) return ['qq-recent', Number(args[0] ?? 10)];
-  if ((action === 'voice' || action === 'transcribe') && args.length === 2) {
+  if ((action === 'voice' || action === 'transcribe' || action === 'provider-transcribe') && args.length === 2) {
     return [`qq-${action}`, { sequence: Number(args[0]), segment: Number(args[1]) }];
   }
   if (action === 'quote' && args.length <= 2) return ['qq-quote', Number(args[0]), Number(args[1] ?? 3)];

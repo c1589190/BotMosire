@@ -52,3 +52,49 @@ export function readQuote(db: DatabaseSync, sequence: number, context: number) {
   const after = readHistory(db, { account, kind, peer, after: quoted.sequence, limit: context }).messages;
   return { replyId, quoted, before, after };
 }
+
+export interface BoardQuery {
+  account?: string;
+  kind?: QqTarget['kind'];
+  peer?: string;
+  messageId?: string;
+  batchId?: string;
+  before?: number;
+  since?: number;
+  limit: number;
+  term?: string;
+}
+
+export function searchBoard(db: DatabaseSync, query: BoardQuery, mentionsOnly = false) {
+  const filters = ['m.qq IS NOT NULL'];
+  const parameters: (string | number)[] = [];
+  for (const [column, value] of [["json_extract(m.qq, '$.account')", query.account],
+    ["json_extract(m.qq, '$.kind')", query.kind], ["json_extract(m.qq, '$.peer')", query.peer],
+    ["json_extract(m.qq, '$.messageId')", query.messageId],
+    ['m.batch_id', query.batchId]] as const) {
+    if (value === undefined) continue;
+    filters.push(column + ' = ?');
+    parameters.push(value);
+  }
+  if (mentionsOnly) filters.push("json_extract(m.qq, '$.mentioned') = 1");
+  if (query.term !== undefined) {
+    filters.push('instr(lower(m.body), lower(?)) > 0');
+    parameters.push(query.term);
+  }
+  if (query.before !== undefined) {
+    filters.push('m.sequence < ?');
+    parameters.push(query.before);
+  }
+  if (query.since !== undefined) {
+    filters.push("COALESCE(json_extract(m.qq, '$.sentAt'), m.received_at) >= ?");
+    parameters.push(query.since);
+  }
+  const rows = db.prepare(`SELECT m.sequence, m.direction, m.body, m.qq, m.batch_id, m.handled_at,
+    b.accepted_at, b.finished_at, b.outcome FROM messages m LEFT JOIN batches b ON m.batch_id = b.id
+    WHERE ${filters.join(' AND ')} ORDER BY m.sequence DESC LIMIT ?`).all(...parameters, query.limit + 1);
+  const messages = rows.slice(0, query.limit).map(row => ({
+    ...message(row), batchId: row.batch_id, acceptedAt: row.accepted_at, finishedAt: row.finished_at,
+    acknowledgedAt: row.handled_at, outcome: row.outcome,
+  }));
+  return { messages, nextCursor: rows.length > query.limit ? messages.at(-1)?.sequence ?? null : null };
+}
