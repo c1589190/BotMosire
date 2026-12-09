@@ -210,3 +210,7 @@ botmosire --data-dir DIR upgrade bridge v0.1.2
 `prepare` 下载对应 GitHub Release 并校验 SHA-256。已有发布包时可传 `--archive FILE`。`runtime` 和 `bridge` 各自立即返回操作 ID，随后由独立 systemd 用户单元执行。第一步等当前轮收尾，替换外部运行时并用旧桥接插件恢复原会话。第二步替换桥接插件并重启 DSH，外部运行时和 OneBot 来源保持在线。两步均等待同会话和 MCP 恢复。失败时恢复该步骤的旧选择，结果可查询。
 
 Agent 可调用 `harness_upgrade` 执行同样的操作。用 v0.1.1 引导时，可在 DSH 终端运行新版发布包中的 `python3 scripts/upgrade.py --data-dir DIR ...`。首次切换前由升级执行器确认一段空闲时间。支持暂停交接的运行时会在升级期间停止启动新 Inbox 回合。
+
+## Contributors
+
+- [M.Hikari (@c1589190)](https://github.com/c1589190) · 项目维护者
