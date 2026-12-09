@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Batch } from './inbox.js';
 import { readDshPresetSelection } from './dsh-operations.js';
 import { privateDirectory, writeJson } from './local.js';
+import { contextBatchFile, type ContextBatch } from './memory-format.js';
 import { version } from './version.js';
 
 export interface DshOptions {
@@ -145,6 +146,17 @@ export class DshRuntime {
   clearDrain(): void {
     if (this.channel && this.draining) rmSync(join(this.channel, 'drain.json'), { force: true });
     this.draining = undefined;
+  }
+
+  pendingMemoryContext(): { batch: ContextBatch; collected(): void } | undefined {
+    if (!this.channel) return;
+    const path = join(this.channel, contextBatchFile);
+    try {
+      const batch = JSON.parse(readFileSync(path, 'utf8')) as ContextBatch;
+      return { batch, collected: () => rmSync(path, { force: true }) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
 
   offer(batch: Batch): void {

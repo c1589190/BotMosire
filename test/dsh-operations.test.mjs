@@ -71,6 +71,14 @@ test('DSH restarts drain a live turn, preserve sources, and recover a failed pre
     assert.deepEqual(await cliCall('harness', 'restart', id), restarted);
     assert.deepEqual(await cliCall('harness', 'operation', id), restarted);
 
+    const catalog = await wait(async () => {
+      const result = await cliCall('memory', 'context');
+      return result.entries.filter(entry => entry.kind === 'user').length === 2 && result;
+    });
+    const first = await cliCall('memory', 'context', JSON.stringify({ view: catalog.entries[0].seq }));
+    assert.equal(first.session, 'operations-session');
+    assert.match(first.text, /finish the active turn/);
+
     const change = await cliCall('harness', 'preset', 'use', 'cordis');
     await settled(change.id, 'SUCCEEDED');
     assert.equal((await cliCall('harness', 'preset', 'list')).preset, 'cordis');
@@ -82,6 +90,7 @@ test('DSH restarts drain a live turn, preserve sources, and recover a failed pre
     const effective = await cliCall('harness', 'preset', 'list');
     assert.equal(effective.nativePreset, 'standard');
     assert.equal(effective.preset, 'standard');
+    assert.deepEqual(await cliCall('memory', 'context', JSON.stringify({ view: first.seq })), first);
   } finally {
     if (supervisor.exitCode === null && supervisor.signalCode === null) {
       const terminated = once(supervisor, 'exit', { signal: AbortSignal.timeout(5000) });

@@ -6,6 +6,10 @@ import { Inbox, type Batch, type SourceEvent } from './inbox.js';
 import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
 import type { PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import { lock } from './local.js';
+import { ContextCopy } from './memory-context.js';
+import type { ContextBatch } from './memory-format.js';
+import { openMemory } from './memory-sqlite.js';
+import { Notebook, type MemoryRequest } from './memory.js';
 import type { BoardMessage, BoardQuery, HistoryQuery } from './message-board.js';
 import { OneBot, readOneBotAccounts, type QqTarget, type SendResult } from './onebot.js';
 
@@ -15,6 +19,7 @@ export type Role = typeof roles[number];
 export function runWorker(role: Role, dir: string, sessionId?: string, lowInterval?: string): void {
   let release: (() => void) | undefined;
   let inbox: Inbox | undefined;
+  let memory: ReturnType<typeof openMemory> | undefined;
   let agentBatch: Batch | null = null;
   const sources = role === 'source' && sessionId ? readOneBotAccounts(sessionId).map(config => new OneBot(config)) : [];
   let offered: { source: OneBot; events: SourceEvent[] }[] = [];
@@ -37,6 +42,18 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   function handle(action: string, payload: unknown): unknown {
     if (inbox) {
       switch (action) {
+        case 'memory': {
+          const [operation, args] = payload as MemoryRequest;
+          const database = memory ??= openMemory(dir);
+          if (operation === 'context') return new ContextCopy(database, dir, sessionId).read(args);
+          const notebook = new Notebook(database, dir, sequence => inbox!.hasQqMessage(sequence));
+          if (operation === 'write') return notebook.write(args);
+          if (operation === 'search') return notebook.search(args);
+          if (operation === 'view') return notebook.view(args.id);
+          return notebook.rate(args.id, args.value);
+        }
+        case 'memory-context-append':
+          return new ContextCopy(memory ??= openMemory(dir), dir, sessionId).append(payload as ContextBatch);
         case 'import-history': return inbox.importHistory(payload as SourceEvent[]);
         case 'ingest': return inbox.ingest(payload as SourceEvent);
         case 'offer': return inbox.offer(payload !== false);
@@ -167,6 +184,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
 
   function stop(): void {
     try {
+      memory?.close();
       inbox?.close();
       for (const source of sources) source.stop();
     } finally {

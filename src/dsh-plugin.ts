@@ -1,8 +1,10 @@
 import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { captureDshContext, type SessionQuery } from './dsh-context.js';
 import { leaseMs, type DshReport } from './dsh.js';
 import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
+import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
 
 interface Session {
@@ -15,11 +17,6 @@ interface Agent {
   ctx?: unknown;
   followup(message: unknown): void;
   cancel(cause: { kind: 'user' }): void;
-}
-interface Event {
-  seq: number;
-  type: string;
-  data: { id?: string; turn?: string | number; reason?: { kind?: string } };
 }
 interface Config {
   sessionId: string;
@@ -45,10 +42,7 @@ interface Context {
     list?(): Promise<{ id: string; name?: string; broken?: string }[]>;
   };
   sessions: { flush(session: Session): Promise<boolean> };
-  sessionQuery: {
-    listEvents(id: string): Promise<Pick<Event, 'seq' | 'type'>[]>;
-    readEvent(options: { sessionId: string; seq: number; before: number; after: number }): Promise<{ target: Event }>;
-  };
+  sessionQuery: SessionQuery;
   mcpManager: {
     register(name: string, options: { transport: 'stdio'; command: string; args: string[] }): () => void;
     list(): { name: string; status?: { state?: string } }[];
@@ -112,11 +106,13 @@ async function findEvidence(ctx: Context, sessionId: string, batchId: string, fl
 
 export function apply(ctx: Context, config: Config): void {
   const inChannel = (file: string) => join(config.channel, file);
+  const captureContext = captureDshContext(ctx.sessionQuery, config.sessionId, inChannel(contextBatchFile));
   const unregister = ctx.mcpManager.register('botmosire', {
     transport: 'stdio', command: process.execPath,
     args: [config.entry, '--data-dir', config.dir, '--mcp-stdio'],
   });
   let disposed = false;
+  let contextError = false;
   let working = false;
   let resume: Awaited<ReturnType<Context['agents']['resume']>> | undefined;
   let tryResumeAfter = 0;
@@ -175,6 +171,13 @@ export function apply(ctx: Context, config: Config): void {
       const drainId = read<{ id: string }>(inChannel('drain.json'))?.id;
       if (!drainId || agent.status !== 'idle') drained = undefined;
       else if (drained !== drainId && await ctx.sessions.flush(agent.session) && agent.status === 'idle') drained = drainId;
+      if (agent.status === 'idle' && !drainId) {
+        void captureContext(agent.session.seq, () => disposed).catch(() => {
+          if (contextError) return;
+          contextError = true;
+          console.error('BotMosire could not read DSH context. Retrying when idle.');
+        });
+      }
 
       const cancel = read<{ id: string }>(inChannel('cancel.json'));
       if (cancel && cancel.id !== lastCancel && /^[a-f0-9-]{36}$/.test(cancel.id)) {

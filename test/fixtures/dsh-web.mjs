@@ -15,7 +15,7 @@ let server;
 const disposers = [];
 
 function append(type, data) {
-  log.push({ seq: log.length, type, data });
+  log.push({ seq: log.length, type, data, surface: 'current', time: Date.now() });
   writeFileSync(events, JSON.stringify(log));
 }
 

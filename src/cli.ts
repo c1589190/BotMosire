@@ -7,6 +7,7 @@ import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
 import { runUpgrade } from './upgrade.js';
 import { readDshOperation } from './dsh-operations.js';
+import { importBma3Memory } from './memory-sqlite.js';
 import { version } from './version.js';
 import { roles, runWorker, type Role } from './worker.js';
 
@@ -20,6 +21,8 @@ botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset
 botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
+botmosire [--data-dir DIR] memory write|search|view|rate|context [JSON]
+botmosire [--data-dir DIR] memory import-bma3 MEMORY_DB
 botmosire [--data-dir DIR] inbox panel [LIMIT] [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions] [--cursor CURSOR]
 botmosire [--data-dir DIR] inbox ack REVISION [--sequences LIST] [--indices LIST] [--range-from N] [--range-to N]
 botmosire [--data-dir DIR] inbox ack --sequences LIST
@@ -166,6 +169,15 @@ async function main(args: string[]): Promise<void> {
   }
   if (action === 'upgrade') {
     console.log(JSON.stringify(await runUpgrade(dir, args.slice(1)), null, 2));
+    return;
+  }
+  if (action === 'memory') {
+    if (arg === 'import-bma3' && args.length === 3) {
+      console.log(JSON.stringify(await importBma3Memory(dir, resolve(args[2])), null, 2));
+    } else if (arg && args.length <= 3) {
+      const input = validateCommand(['memory', arg, JSON.parse(args[2] ?? '{}')]);
+      console.log(JSON.stringify(await submit(dir, input), null, 2));
+    } else throw new Error('Expected a memory operation');
     return;
   }
   if (action === 'harness') {

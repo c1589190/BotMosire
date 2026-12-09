@@ -3,6 +3,7 @@ import { directoryReads } from './qq-directory.js';
 import { createInterface } from 'node:readline';
 import { readStatus, submit, validateCommand } from './control.js';
 import { readDshOperation } from './dsh-operations.js';
+import { memoryRatings, memorySourceKinds, memoryTextLimit } from './memory.js';
 import { runUpgrade } from './upgrade.js';
 import { version } from './version.js';
 
@@ -24,6 +25,21 @@ const tools = [
   { name: 'mock_info', description: 'Query the simulated source' },
 ].map(tool => ({ ...tool, inputSchema: { type: 'object', properties: {} as Record<string, unknown>, additionalProperties: false, required: [] as string[] } }));
 tools.push(
+  { name: 'memory_write', description: 'Save a durable note, or import a whole UTF-8 file from downloads or media. Use tags and source references for later retrieval.',
+    inputSchema: { type: 'object', properties: { text: { ...string, maxLength: memoryTextLimit }, file: string, tags: string,
+      source_kind: { ...string, enum: memorySourceKinds }, source_ref: string, context_ref: { ...string, description: 'session=<id>#seq=<n>' } },
+    additionalProperties: false, required: [] } },
+  { name: 'memory_search', description: 'Find note previews by exact tags and text. Use next_cursor to page and memory_view to read the full note.',
+    inputSchema: { type: 'object', properties: { query: string, limit: { ...positive, maximum: 50 }, cursor: string },
+      additionalProperties: false, required: ['query'] } },
+  { name: 'memory_view', description: 'Read the full note and its provenance by notebook ID.',
+    inputSchema: { type: 'object', properties: { id: positive }, additionalProperties: false, required: ['id'] } },
+  { name: 'memory_rate', description: 'Record whether a note was useful, or permanently hide it from search with mute.',
+    inputSchema: { type: 'object', properties: { id: positive, value: { ...string, enum: memoryRatings } },
+      additionalProperties: false, required: ['id', 'value'] } },
+  { name: 'memory_context', description: 'Browse the bound DSH session copy, read one event by sequence, or export it as text.',
+    inputSchema: { type: 'object', properties: { from: positive, to: positive, limit: { ...positive, maximum: 50 }, view: positive,
+      export: { ...string, enum: ['txt'] } }, additionalProperties: false, required: [] } },
   { name: 'harness_lifecycle', description: 'Schedule a restart of the managed DSH process and return an operation ID. The bound session resumes after the current turn finishes.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['restart'] }, requestId: string },
       additionalProperties: false, required: ['action'] } },
@@ -135,6 +151,11 @@ const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
   if (name === 'qq_remote_history' || Object.hasOwn(directoryReads, name)) return ['qq-read', { ...args, tool: name }];
   switch (name) {
+    case 'memory_write':
+    case 'memory_search':
+    case 'memory_view':
+    case 'memory_rate':
+    case 'memory_context': return ['memory', name.slice('memory_'.length), args];
     case 'harness_cancel': return ['dsh-cancel'];
     case 'harness_lifecycle':
       if (args.action === 'restart') return ['dsh-operation', { requestId: args.requestId }];

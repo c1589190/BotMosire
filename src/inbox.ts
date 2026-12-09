@@ -398,6 +398,10 @@ export class Inbox {
     }
   }
   history(query: HistoryQuery) { return readHistory(this.db, query); }
+
+  hasQqMessage(sequence: number): boolean {
+    return !!this.db.prepare('SELECT 1 FROM messages WHERE sequence = ? AND qq IS NOT NULL').get(sequence);
+  }
   quote(sequence: number, context: number) { return readQuote(this.db, sequence, context); }
   qqMessage(sequence: number) { return readQqMessage(this.db, sequence); }
   panel(query: PanelRequest | number) { return readPanel(this.db, typeof query === 'number' ? { limit: query } : query); }

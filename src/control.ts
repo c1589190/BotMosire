@@ -10,6 +10,7 @@ import { operationIdPattern, validPresetId, type DshOperationRequest } from './d
 import { writeJson } from './local.js';
 import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import type { BoardQuery, HistoryQuery } from './message-board.js';
+import { validateMemory, type MemoryRequest } from './memory.js';
 
 export interface ImageQuery { sequence: number; segment: number; node?: number; imageSegment?: number; part?: number }
 export interface ForwardQuery { sequence: number; segment: number; offset: number; limit: number }
@@ -24,6 +25,7 @@ export interface OutboundForward {
 export interface VoiceQuery { sequence: number; segment: number }
 
 export type Command =
+  | ['memory', ...MemoryRequest]
   | ['publish', string, string]
   | ['tool', 'mock.info']
   | ['debug-ask', string, string, number]
@@ -87,6 +89,7 @@ function indexes(value: unknown, max: number, count = 100): value is number[] | 
 export function validateCommand(value: unknown): Command {
   if (!Array.isArray(value)) throw new Error('Invalid command');
   const [action, id, body] = value;
+  if (action === 'memory' && value.length === 3) return [action, ...validateMemory(id, body)];
   if (value.length === 1 && (action === 'qq-capabilities' || action === 'qq-source-status')) return [action];
   if (value.length === 2 && action === 'qq-message' && id && typeof id === 'object' && !Array.isArray(id)) {
     return [action, checkMessage(id)];

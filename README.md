@@ -150,6 +150,25 @@ Agent 对应使用 `qq_media_view` 和 `qq_forward_view`，拿到图片 `path` �
 
 `qq transcribe SEQUENCE SEGMENT` 或 MCP `qq_transcribe` 会把选中的音频发给 DeepSeek ASR，成功结果会缓存。给 BotMosire 进程配置 `BOTMOSIRE_ASR_API_KEY` 或 `DEEPSEEK_API_KEY` 后使用。服务返回文本和时长，另有语言字段时一并返回。[DeepSeek ASR 接口](https://api-docs.deepseek.com/api/asr/)
 
+## Agent 记忆与会话摘录
+
+Agent 用 `memory_write` 主动记下事实或偏好，用 `memory_search` 按标签和关键词找摘要，再用 `memory_view` 按 ID 看正文、来源和引用。`memory_rate` 支持 `useful`、`useless` 和 `mute`。静音条目仍能按 ID 查看。`memory_write` 也支持将数据目录下 `downloads/` 或 `media/` 内的 UTF-8 文本整份导入，最长 1 MiB。记忆正文按需读取。
+
+`memory_context` 从 DSH 桥维护的会话副本读取。每个会话保留最近 200 条用户消息、Agent 消息和工具结果的副本。默认读当前绑定会话，当前会话还没有副本时读最近的归档。目录保留旧版的 `entries`、`last_seq` 和 `gaps`，详情用 `view` 指定事件序号，`export: "txt"` 写到数据目录内的 `exports/`。
+
+```bash
+botmosire --data-dir DIR memory write '{"text":"例会固定在周二","tags":"例会 排期","source_kind":"user_said"}'
+botmosire --data-dir DIR memory search '{"query":"例会","limit":10}'
+botmosire --data-dir DIR memory view '{"id":1}'
+botmosire --data-dir DIR memory context '{"export":"txt"}'
+```
+
+已有 bma3 数据时，在升级后的 BM 第一次创建 `memory.db` 前，停止目标 BM，再显式导入。命令从 bma3 的 SQLite 库做快照，含已提交的 WAL 数据，保留原来的记忆编号、权重、访问计数及 DSH 摘录。来源为旧消息板的记录保留 `source_ref`，并标记 `source_namespace: "bma3"`。目标目录已有 `memory.db` 时，命令会拒绝覆盖。新实例无需导入，首次使用时建库。
+
+```bash
+botmosire --data-dir DIR memory import-bma3 /path/to/bma3/memory.db
+```
+
 ## Agent 重启 DSH 与应用预设
 
 `harness_lifecycle` 的 `restart` 操作让 Agent 一次提交重启请求。BotMosire 返回操作 ID，等绑定会话当前轮结束并确认已落盘后，只重启 DSH。这个 DSH 进程的 Web 客户端会重连。Inbox 和来源继续收件，新批次等原会话和 MCP 恢复后再投递。通过 `harness_operation_status` 查询结果。自带 UUID 重试同一请求时会返回已有操作。

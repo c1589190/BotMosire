@@ -43,6 +43,8 @@ class Supervisor {
   private sourceStatus: ReturnType<OneBot['status']> | null = null;
   private readonly mediaRequests = new Set<Promise<void>>();
   private maintenance: Maintenance | null = null;
+  private nextContextSync = 0;
+  private contextSyncError: string | null = null;
 
   constructor(private readonly dir: string, private readonly entry: string, private readonly manual: boolean,
     private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string,
@@ -74,6 +76,7 @@ class Supervisor {
           if (!this.stopping && this.onebotConfig) await this.pollOneBot();
           if (!this.stopping && this.workers.get('inbox')?.ready) this.dsh?.tick();
           if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
+          if (!this.stopping && this.dsh) await this.syncMemoryContext();
           const inbox = this.workers.get('inbox');
           this.inboxStatus = inbox?.ready ? await inbox.call<ReturnType<Inbox['status']>>('status') : null;
           const lowDue = this.inboxStatus?.nextLowAt;
@@ -124,6 +127,21 @@ class Supervisor {
     const child = this.workers.get(role);
     if (!child?.ready) throw new Error(`${role} is not ready`);
     return child;
+  }
+
+  private async syncMemoryContext(): Promise<void> {
+    const inbox = this.workers.get('inbox');
+    if (!inbox?.ready || Date.now() < this.nextContextSync) return;
+    this.nextContextSync = Date.now() + 1000;
+    try {
+      const pending = this.dsh?.pendingMemoryContext();
+      if (!pending) return;
+      await inbox.call('memory-context-append', pending.batch);
+      pending.collected();
+      this.contextSyncError = null;
+    } catch (error) {
+      this.contextSyncError = describe(error);
+    }
   }
 
   private async dispatch(): Promise<void> {
@@ -198,6 +216,7 @@ class Supervisor {
 
   private async execute(command: Command): Promise<unknown> {
     switch (command[0]) {
+      case 'memory': return this.worker('inbox').call('memory', command.slice(1));
       case 'upgrade-reload-bridge': {
         const report = this.dsh?.report();
         const inbox = await this.worker('inbox').call<ReturnType<Inbox['status']>>('status');
@@ -507,6 +526,7 @@ class Supervisor {
       onebot: this.sourceStatus,
       onebotConfigured: !!this.onebotConfig,
       lastError: this.lastError,
+      contextSyncError: this.contextSyncError,
       lastExit: this.lastExit,
     };
     const serialized = JSON.stringify(status);

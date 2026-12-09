@@ -1,0 +1,7 @@
+## Design
+
+BM owns the notebook in a separate `memory.db`, preserving bma3's SQLite layout, IDs, source fields, context pointers, feedback and access counters. Node's bundled SQLite handles FTS5 trigram retrieval, with exact tag matching and literal matching for short Chinese terms. The note tools retain the legacy snake_case fields, string paging cursor and concise search results. Notes enter model context when the Agent requests them. File imports are bounded and transactional, and can read from the instance's downloads and media directories.
+
+An offline operator command makes a SQLite snapshot of the source, including committed WAL data, then publishes it into the BM data directory as a new database. The source is opened read-only. An existing destination is protected. Imported message-board references carry explicit bma3 provenance because local sequence numbers belong to their original board. Context pointers continue to resolve by DSH session and event sequence when the copy contains them.
+
+The bridge sends bounded batches of idle-session events to the supervisor through its existing private per-generation channel. The Inbox worker persists them idempotently in the old digest and gaps tables. Keep the newest 200 entries of each captured session. Browse, view or export the bound session, falling back to the latest archived session when the binding has no copy. Trim and redact new event bodies before persistence. Inbox delivery and readiness remain independent of context capture.
