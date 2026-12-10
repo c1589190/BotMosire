@@ -2,15 +2,14 @@ import { closeSync, fsyncSync, openSync, readFileSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { captureDshContext, type SessionQuery } from './dsh-context.js';
 import { leaseMs, type DshReport } from './dsh.js';
+import { readInboxPause, recoverInboxRequest, saveInboxPause, type InboxPause, type RecoverySession } from './dsh-inbox-recovery.js';
 import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
 import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
 import { controlDshModel, currentDshModel, type ModelAgent, type ModelLlm, type ModelRequest } from './dsh-model.js';
 
-type Session = ModelAgent['session'] & {
-  seq: number;
-};
+type Session = ModelAgent['session'] & RecoverySession;
 interface Agent {
   session: Session;
   status: string;
@@ -29,6 +28,8 @@ interface Config {
   preset?: string;
 }
 interface Context {
+  on?(event: 'agent/request-error', listener: (request: Parameters<typeof recoverInboxRequest>[0] & { agent: Agent },
+    next: Parameters<typeof recoverInboxRequest>[3]) => ReturnType<typeof recoverInboxRequest>): () => void;
   effect(setup: () => () => void | Promise<void>): void;
   agents: {
     get(id: string): Agent | undefined;
@@ -129,6 +130,30 @@ export function apply(ctx: Context, config: Config): void {
   let drained: string | undefined;
   let lastModelControl: string | undefined;
   let modelControlBusy = false;
+  let pendingPause: InboxPause | undefined;
+
+  function persistPause(): void {
+    if (!pendingPause) return;
+    try {
+      saveInboxPause(config.dir, pendingPause);
+      pendingPause = undefined;
+    } catch {
+      // Keep delivery paused in this process and retry while the bridge is alive.
+    }
+  }
+
+  const stopRecovery = ctx.on?.('agent/request-error', (request, next) =>
+    recoverInboxRequest(request, () => {
+      const agent = request.agent;
+      if (disposed || agent.session.id !== config.sessionId || ctx.agents.get(config.sessionId) !== agent) return;
+      const offer = read<Batch>(inChannel('offer.json'));
+      if (!offer || offer.sessionId !== config.sessionId || offer.debug) return;
+      return { session: agent.session, batchId: offer.id, flush: () => ctx.sessions.flush(agent.session) };
+    }, pause => {
+      pendingPause = pause;
+      persistPause();
+      console.warn(`BotMosire Inbox delivery paused after repeated Content Exists Risk: ${pause.batchId}`);
+    }, next));
   const mcpState = () => ctx.mcpManager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown';
   const nativePreset = (agent: Agent) => ctx.agentPresets.presetForSession(agent.session) ?? ctx.agentPresets.defaultId;
   const effectivePreset = (agent: Agent) => agent.ctx && ctx.agentPresets.composedPreset ?
@@ -158,6 +183,7 @@ export function apply(ctx: Context, config: Config): void {
     let agent: Agent | undefined;
     let issue: string | undefined;
     try {
+      persistPause();
       const lease = read<{ time: number }>(inChannel('lease.json'));
       if (!lease || Date.now() - lease.time >= leaseMs) {
         process.kill(process.pid, 'SIGTERM');
@@ -242,6 +268,7 @@ export function apply(ctx: Context, config: Config): void {
         return;
       }
       if (offer.debug && mcpState() !== 'connected') return;
+      if (pendingPause || readInboxPause(config.dir)) return;
       if (agent.status === 'idle' && claim(path, config.intents, agent.session.seq)) {
         const text = offer.debug
           ? JSON.stringify({ source: 'debug', requestId: offer.debug.requestId, question: offer.messages[0].text,
@@ -269,6 +296,8 @@ export function apply(ctx: Context, config: Config): void {
           ready: agent?.session.id === config.sessionId && !issue, busy: agent?.status === 'running',
           mcp: mcpState(),
           bridgeVersion: version,
+          inboxRecovery: !!stopRecovery,
+          inboxPausePending: pendingPause,
           nativePreset: agent && nativePreset(agent),
           preset: agent && effectivePreset(agent),
           presets,
@@ -286,6 +315,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.effect(() => async () => {
     disposed = true;
     clearInterval(timer);
+    stopRecovery?.();
     unregister();
     await resume?.dispose();
   });

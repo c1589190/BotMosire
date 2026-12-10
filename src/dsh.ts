@@ -4,6 +4,7 @@ import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
+import { clearInboxPause, readInboxPause, type InboxPause } from './dsh-inbox-recovery.js';
 import type { Batch } from './inbox.js';
 import { readDshPresetSelection } from './dsh-operations.js';
 import { privateDirectory, writeJson } from './local.js';
@@ -27,6 +28,8 @@ export interface DshReport {
   busy: boolean;
   mcp: string;
   bridgeVersion?: string;
+  inboxRecovery?: boolean;
+  inboxPausePending?: InboxPause;
   nativePreset?: string;
   preset?: string;
   presets?: { id: string; name?: string; available: boolean }[];
@@ -164,6 +167,25 @@ export class DshRuntime {
     const report = this.report();
     return { pid: this.child?.pid ?? null, generation: this.generation ?? null, ready: report?.ready === true, report,
       bridge: this.activeBridge ?? null, lastExit: this.exit };
+  }
+
+  deliveryStatus(report = this.report()) {
+    try {
+      const pause = readInboxPause(this.dir);
+      if (pause) return { state: 'paused', pause, persisted: true } as const;
+      if (report?.inboxPausePending) return { state: 'paused', pause: report.inboxPausePending, persisted: false } as const;
+      return { state: 'active', recoveryAvailable: report?.inboxRecovery === true } as const;
+    } catch {
+      return { state: 'error', reason: 'PAUSE_STATE_UNAVAILABLE' } as const;
+    }
+  }
+
+  resumeDelivery() {
+    const status = this.deliveryStatus();
+    if (status.state === 'paused' && !status.persisted) throw new Error('Inbox pause is waiting for storage. Retry after it is saved.');
+    if (status.state === 'error') throw new Error('Could not read the saved Inbox pause.');
+    if (status.state === 'paused') clearInboxPause(this.dir);
+    return { state: 'active', resumedBatch: status.state === 'paused' ? status.pause.batchId : null };
   }
 
   private bridge(): { path: string; version: string } {

@@ -202,10 +202,11 @@ class Supervisor {
     const report = dsh.report();
     if (this.current?.generation !== report?.generation) this.current = null;
     if (!inbox?.ready || !report?.ready) return;
-    if (!this.dshBatch && this.maintenance && this.inboxStatus?.active) {
+    const paused = dsh.deliveryStatus(report).state !== 'active';
+    if (!this.dshBatch && (this.maintenance || paused) && this.inboxStatus?.active) {
       this.dshBatch = await inbox.call<Batch | null>('active');
     }
-    if (!this.dshBatch && !this.maintenance && this.needsOffer) {
+    if (!this.dshBatch && !this.maintenance && !paused && this.needsOffer) {
       this.dshBatch = await inbox.call<Batch | null>('offer', !report.busy);
       this.needsOffer = this.dshBatch !== null;
     }
@@ -289,6 +290,11 @@ class Supervisor {
         return this.worker('inbox').call('history', command[1]);
       case 'qq-quote':
         return this.worker('inbox').call('quote', command.slice(1));
+      case 'inbox-delivery':
+        if (!this.dsh) return { state: 'active', recoveryAvailable: false };
+        if (command[1] === 'status') return this.dsh.deliveryStatus();
+        this.needsOffer = true;
+        return this.dsh.resumeDelivery();
       case 'inbox-panel':
         return this.worker('inbox').call('panel', command[1]);
       case 'inbox-ack':
@@ -633,6 +639,7 @@ class Supervisor {
       agentEnabled: this.agentEnabled,
       agentRun: this.current,
       inbox: this.inboxStatus,
+      inboxDelivery: this.dsh?.deliveryStatus(),
       onebot: this.sourceStatus,
       onebotConfigured: this.sourceEnabled,
       lastError: this.lastError,

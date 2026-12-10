@@ -55,6 +55,7 @@ export type Command =
   | ['qq-image' | 'qq-file', ImageQuery]
   | ['qq-forward', ForwardQuery]
   | ['qq-voice' | 'qq-transcribe' | 'qq-provider-transcribe', VoiceQuery]
+  | ['inbox-delivery', 'status' | 'resume']
   | ['inbox-panel', PanelRequest]
   | ['inbox-ack', InboxSelection]
   | ['inbox-ack-scope', ScopeSelection]
@@ -165,6 +166,7 @@ export function validateCommand(value: unknown): Command {
   }
   if (action === 'qq-recent' && value.length === 2 && Number.isSafeInteger(id) && id >= 1 && id <= 30) return [action, id];
   if (action === 'qq-directories' && value.length === 1) return [action];
+  if (action === 'inbox-delivery' && value.length === 2 && (id === 'status' || id === 'resume')) return [action, id];
   if (action === 'inbox-panel' && value.length === 2 && integer(id, 1, 100)) return [action, { limit: id }];
   if (action === 'inbox-ack' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, { revision: id }];
   if ((action === 'inbox-panel' || action === 'inbox-ack-scope') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {

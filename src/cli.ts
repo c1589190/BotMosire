@@ -27,6 +27,7 @@ botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
 botmosire [--data-dir DIR] memory write|search|view|rate|context [JSON]
 botmosire [--data-dir DIR] memory import-bma3 MEMORY_DB
+botmosire [--data-dir DIR] inbox delivery status|resume
 botmosire [--data-dir DIR] inbox panel [LIMIT] [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions] [--cursor CURSOR]
 botmosire [--data-dir DIR] inbox ack REVISION [--sequences LIST] [--indices LIST] [--range-from N] [--range-to N]
 botmosire [--data-dir DIR] inbox ack --sequences LIST
@@ -87,6 +88,7 @@ function optionalNumber(value: unknown): number | undefined {
 }
 
 function inboxCommand(action: string, args: string[]): unknown[] {
+  if (action === 'delivery' && args.length === 1) return ['inbox-delivery', args[0]];
   if (action === 'ack') {
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
       indices: { type: 'string' }, sequences: { type: 'string' }, 'range-from': { type: 'string' }, 'range-to': { type: 'string' },
@@ -98,7 +100,7 @@ function inboxCommand(action: string, args: string[]): unknown[] {
       sequences: values.sequences?.split(',').map(Number), rangeFrom: optionalNumber(values['range-from']),
       rangeTo: optionalNumber(values['range-to']) }];
   }
-  if (action !== 'panel' && action !== 'ack-scope') throw new Error('Expected inbox panel, ack, or ack-scope');
+  if (action !== 'panel' && action !== 'ack-scope') throw new Error('Expected inbox delivery, panel, ack, or ack-scope');
   const { positionals, values } = parseArgs({ args, allowPositionals: action === 'panel', options: {
     source: { type: 'string' }, kind: { type: 'string' }, peer: { type: 'string' }, batch: { type: 'string' },
     priority: { type: 'string' }, mentions: { type: 'boolean' },

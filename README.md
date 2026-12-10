@@ -188,6 +188,17 @@ botmosire --data-dir DIR harness preset reset
 
 `cordis` 是 DSH 原生 Creator 预设。也可以在 DSH Web 另开 Creator 会话，用原生工作流安装插件或创作自定义预设，再用 `harness_preset use` 把它应用到 Bot 会话。希望保持原人设时，在 DSH 中基于原预设创建副本并添加所需的 Creator 工具，再选择该副本。Agent 使用者与所有者 CLI 共用管理接口。[DSH Creator 与原生预设](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/client/ui-agent-preset/README.md) · [DSH 插件管理](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/boot/plugin-manager/README.md)
 
+## DSH 收件箱错误恢复
+
+绑定会话刚收到一批 Inbox 预览时，如果 DeepSeek 官方模型返回 `Content Exists Risk`，桥接会用批次编号通知替换本次预览，并让 DSH 重试一次。原消息保存在 Inbox 和 DSH 原生事件记录里，再次被拒绝时自动投递会暂停，收件和面板查询继续可用。暂停会跨进程重启保留，手动在 DSH Web 对话仍可操作。处理故障后恢复投递，系统会继续处理后续批次。
+
+```bash
+botmosire --data-dir DIR inbox delivery status
+botmosire --data-dir DIR inbox delivery resume
+```
+
+主 Agent 在 DSH Web 可调用 `inbox_delivery`，参数 `action` 为 `status` 或 `resume`。状态包含暂停的批次 ID。QQ 批次可用 `qq search '{"batchId":"批次 ID"}'` 或 `qq_search` 按该 ID 回查原消息。
+
 ## 在线配置
 
 `bm_config` 和 CLI 均支持 `describe`、`get`、`update`、`reset`。按 `inbox`、`onebot` 或 `dsh` 选择范围。一次提交可修改同组多个字段。读取会返回修订号，更新或重置可带上刚读到的修订号以发现并发修改。重置恢复启动参数或 OneBot 启动配置文件提供的基线。

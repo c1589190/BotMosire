@@ -127,6 +127,9 @@ tools.push(
   { name: 'inbox_panel', description: 'Filter and page pending Inbox work. Use mentionsOnly for a compact direct-mention list. The revision identifies the displayed rows and through is the backlog boundary.',
     inputSchema: { type: 'object', properties: { ...panelFilter, limit: { ...positive, maximum: 100 }, cursor: string },
       additionalProperties: false, required: [] } },
+  { name: 'inbox_delivery', description: 'Check the DSH Inbox delivery pause or resume automatic delivery after a repeated model refusal. The failed batch remains available in Inbox history.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['status', 'resume'] } },
+      additionalProperties: false, required: ['action'] } },
   { name: 'inbox_ack', description: 'Confirm a revision or select displayed entries by indices or range. Pass sequences without a revision to confirm exact Inbox entries across pages.',
     inputSchema: { type: 'object', properties: { revision: string, sequences: { type: 'array', items: positive },
       indices: { type: 'array', items: positive }, rangeFrom: positive, rangeTo: positive }, additionalProperties: false, required: [] } },
@@ -196,6 +199,7 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'qq_operation_status': return ['qq-operation-status', args.operation];
     case 'qq_history': return ['qq-history', args];
     case 'qq_quote': return ['qq-quote', args.sequence, args.context ?? 3];
+    case 'inbox_delivery': return ['inbox-delivery', args.action];
     case 'inbox_panel': return ['inbox-panel', args];
     case 'inbox_ack': return ['inbox-ack', args];
     case 'inbox_ack_scope': return ['inbox-ack-scope', args];
