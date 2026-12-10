@@ -22,7 +22,7 @@ import {
   type ConfigRequest, type ConfigScope, type DshLaunchSettings, type InboxSettings, type SavedConfig,
 } from './runtime-config.js';
 import { readMaintenance, type Maintenance } from './upgrade.js';
-import { retryDelayMs, shouldRetrySend } from './send-retry.js';
+import { jitteredDelayMs, shouldRetrySend } from './send-retry.js';
 import { version } from './version.js';
 import { Plugins } from './plugins.js';
 import { pluginPublication, type PluginSpec } from './plugin-api.js';
@@ -694,8 +694,8 @@ class Supervisor {
         } else {
           for (let attempt = 1; ; attempt += 1) {
             result = await source.call<SendResult>('send', { target, text: body, parts: wire, debug: dispatch?.debug });
-            if (!shouldRetrySend(result, attempt)) break;
-            await delay(retryDelayMs(attempt));
+            if (!shouldRetrySend(result, attempt) || !source.ready) break;
+            await delay(jitteredDelayMs(attempt));
           }
         }
       }

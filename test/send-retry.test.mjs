@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { retryDelayMs, shouldRetrySend, SEND_MAX_ATTEMPTS } from '../dist/send-retry.js';
+import { jitteredDelayMs, retryDelayMs, shouldRetrySend, SEND_MAX_ATTEMPTS } from '../dist/send-retry.js';
 
 const providerRefusal = (retcode) => ({
   status: 'UNKNOWN', retcode,
@@ -15,7 +15,7 @@ test('a provider rate-limit refusal is retried until the attempts run out', () =
 });
 
 test('a delivered message is never retried', () => {
-  assert.equal(shouldRetrySend({ status: 'SENT', messageId: '-17' }, 1), false);
+  assert.equal(shouldRetrySend({ status: 'SENT', messageId: '-17', retcode: 1200, diagnostic: { stage: 'provider' } }, 1), false);
 });
 
 test('an unconfirmed result without a retcode is not retried, so a delivered message cannot duplicate', () => {
@@ -23,12 +23,20 @@ test('an unconfirmed result without a retcode is not retried, so a delivered mes
   assert.equal(shouldRetrySend({ status: 'UNKNOWN', retcode: undefined, diagnostic: { stage: 'provider' } }, 1), false);
 });
 
-test('a non-retryable retcode or a transport-stage failure stays a single attempt', () => {
+test('only an explicit provider-stage refusal is retried', () => {
   assert.equal(shouldRetrySend(providerRefusal(1404), 1), false);
   assert.equal(shouldRetrySend({ status: 'UNKNOWN', retcode: 1200, diagnostic: { stage: 'transport' } }, 1), false);
+  assert.equal(shouldRetrySend({ status: 'UNKNOWN', retcode: 1200 }, 1), false);
 });
 
-test('backoff grows and stays under a second-scale ceiling', () => {
+test('a status other than UNKNOWN stays a single attempt even with a retryable retcode', () => {
+  assert.equal(shouldRetrySend({ status: 'FAILED_BEFORE_SEND', retcode: 1200, diagnostic: { stage: 'provider' } }, 1), false);
+});
+
+test('backoff grows, and jitter keeps every delay inside the intended band', () => {
   assert.equal(retryDelayMs(1), 800);
   assert.equal(retryDelayMs(2), 2400);
+  assert.equal(jitteredDelayMs(1, () => 0), 640);
+  assert.equal(jitteredDelayMs(1, () => 1), 960);
+  assert.equal(jitteredDelayMs(2, () => 0.5), 2400);
 });
