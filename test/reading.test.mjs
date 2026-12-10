@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Inbox } from '../dist/inbox.js';
 import { oneBotEvent } from '../dist/onebot.js';
+import { fetchQqMedia } from '../dist/qq-media-io.js';
 import { fetchQqImage, openQqImage } from '../dist/qq-image.js';
 import { prepareVoice, transcribeWav } from '../dist/qq-voice.js';
 
@@ -189,6 +190,8 @@ test('media materializes a checked image and reusable long-image slices', async 
     const image = await openQqImage(dir, 'first', undefined, packageImage);
     assert.equal(image.height, 3200);
     assert.equal(image.parts, 3);
+    assert.deepEqual(image.partPaths.map(part => part.part), [1, 2, 3]);
+    assert.ok(image.partPaths.every(part => readFileSync(part.path).length > 0));
     const neverDownload = () => assert.fail('Expected cached image');
     const first = await openQqImage(dir, 'first', 1, neverDownload);
     assert.deepEqual(await openQqImage(dir, 'first', 1, neverDownload), first);
@@ -199,10 +202,36 @@ test('media materializes a checked image and reusable long-image slices', async 
         { stdio: ['ignore', fd, 'ignore'] });
     } finally { closeSync(fd); }
     assert.equal(Number(readFileSync(probe, 'utf8')), 1600);
+    const screenshot = join(dir, 'screenshot.png');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=white:s=1288x2800', '-threads', '1', '-frames:v', '1', screenshot],
+      { stdio: 'ignore' });
+    const original = await openQqImage(dir, 'screenshot', undefined, async () => readFileSync(screenshot), undefined, 'never');
+    assert.equal(original.parts, 0);
+    const resized = await openQqImage(dir, 'screenshot', undefined, neverDownload);
+    assert.equal(resized.path, original.path);
+    assert.deepEqual(resized.partPaths.map(part => part.part), [1, 2]);
+    assert.equal(first.path, image.partPaths[0].path);
     await assert.rejects(() => openQqImage(dir, 'first', 4, neverDownload), /unavailable/);
     assert.equal(await fetchQqImage('http://127.0.0.1/local', AbortSignal.timeout(1000)), undefined);
     assert.equal(await fetchQqImage('base64://dGVzdA==', AbortSignal.timeout(1000)), undefined);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('QQ file download domains and redirects require a group file lookup', async t => {
+  const allowed = 'https://njc-download.ftn.qq.com/a';
+  const checked = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    checked.push(url.href);
+    if (url.pathname === '/a') return new Response(null, { status: 302, headers: { location: '/b' } });
+    if (url.pathname === '/blocked') return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1/local' } });
+    return new Response('file bytes');
+  });
+  const deadline = AbortSignal.timeout(1000);
+  assert.equal(await fetchQqMedia(allowed, deadline, 100), undefined);
+  assert.equal(checked.length, 0);
+  assert.equal((await fetchQqMedia(allowed, deadline, 100, true)).toString(), 'file bytes');
+  assert.equal(await fetchQqMedia('https://njc-download.ftn.qq.com/blocked', deadline, 100, true), undefined);
+  assert.deepEqual(checked, [allowed, 'https://njc-download.ftn.qq.com/b', 'https://njc-download.ftn.qq.com/blocked']);
 });
 
 test('voice is converted locally and the explicit ASR call uses multipart and real response fields', async t => {

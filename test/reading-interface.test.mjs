@@ -46,7 +46,9 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
   ] }), { mode: 0o600 });
   const operations = [];
   const sockets = [];
-  const fixtureImage = { type: 'image', data: { file: `base64://${png}` } };
+  const fixtureImage = { type: 'image', data: { url: '', file: `base64://${png}` } };
+  const longInlinePng = Buffer.concat([Buffer.from(png, 'base64'), Buffer.alloc(3000)]).toString('base64');
+  const forwardRef = id => ({ type: 'forward', data: { id } });
   server.on('connection', (socket, request) => {
     const account = request.headers.authorization === 'Bearer fixture-token' ? 111 :
       request.headers.authorization === 'Bearer secondary-token' ? 777 : 0;
@@ -61,6 +63,11 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
       if (action === 'get_status') data = { online: true };
       if (action === 'can_send_image' || action === 'can_send_record') data = { yes: true };
       if (action === 'send_private_msg' && account === 777) { socket.terminate(); return; }
+      if (action === 'send_private_msg' && params.message[0]?.data?.text === 'upstream refusal') {
+        socket.send(JSON.stringify({ echo, status: 'failed', retcode: 1200,
+          message: '发送消息失败 (sequence=0)', wording: 'qq failure; token=private-example' }));
+        return;
+      }
       if (action === 'send_private_msg') data = { message_id: 1000 };
       if (action === 'delete_msg' && params.message_id === 1000) data = {};
       if (action === 'get_friend_msg_history') {
@@ -72,12 +79,23 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
       if (action === 'set_msg_emoji_like') data = {};
       if (action === 'upload_group_file') data = {};
       if (action === 'get_group_root_files') data = { folders: [{ folder_id: 'work' }], files: [{ file_id: 'fixture' }] };
+      if (action === 'get_group_file_url' && params.group_id === 333 && ['fixture', 'shared-direct'].includes(params.file_id)) {
+        data = { url: 'base64://' + Buffer.from('group file bytes').toString('base64') };
+      }
       if (action === 'get_file' && params.file_id === 'fixture-file') {
         data = { file_name: 'fixture.txt', base64: Buffer.from('file attachment').toString('base64') };
       }
       if (action === 'voice_msg_to_text') data = { text: 'provider voice result' };
       if (action === 'get_forward_msg' && params.message_id === 'fixture-forward') {
-        data = { messages: [{ sender: { user_id: 222 }, content: [{ type: 'text', data: { text: 'inside forward' } }, fixtureImage] }] };
+        data = { messages: [
+          { sender: { user_id: 222 }, content: [{ type: 'text', data: { text: 'inside forward' } }, fixtureImage] },
+          { sender: { user_id: 222 }, content: [forwardRef('fixture-child'), forwardRef('fixture-forward')] },
+        ] };
+      }
+      if (action === 'get_forward_msg' && params.id === 'fixture-child') {
+        data = { message: [{ sender: { user_id: 222 }, message: [
+          { type: 'file', data: { file_id: 'fixture-file' } }, { type: 'image', data: { file: 'base64://' + longInlinePng } },
+        ] }] };
       }
       if (action === 'get_record' && params.file === 'fixture.silk' && params.out_format === 'wav') {
         data = { file: '/a/provider/local/file.wav', base64: wav.toString('base64') };
@@ -152,10 +170,21 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     const forward = await mcp('qq_forward_view', { sequence, segment: 1 });
     assert.equal(forward.entries[0].text, 'inside forward[image]');
     assert.deepEqual(forward.entries[0].images, [1]);
+    assert.deepEqual(forward.entries[0].attachments[0].ref, { sequence, segment: 1, node: 0, imageSegment: 1 });
     const image = await mcp('qq_media_view', { sequence, segment: 1, node: 0, imageSegment: 1 });
     assert.equal(readFileSync(image.path).toString('base64'), png);
     assert.deepEqual(operations.filter(entry => entry.action === 'get_forward_msg').map(entry => Object.keys(entry.params)[0]),
       ['id', 'message_id', 'id', 'message_id']);
+    const [child, cycle] = forward.entries[1].attachments;
+    assert.deepEqual(child.ref, { sequence, segment: 1, forwardPath: [{ node: 1, segment: 0 }] });
+    const nested = await call(['qq', 'forward', JSON.stringify(child.ref)]);
+    const nestedImage = nested.entries[0].attachments.find(entry => entry.type === 'image');
+    const nestedFile = nested.entries[0].attachments.find(entry => entry.type === 'file');
+    const nestedDownload = await mcp('qq_media_view', nestedImage.ref);
+    assert.equal(readFileSync(nestedDownload.path).toString('base64'), longInlinePng);
+    assert.notEqual(nestedDownload.path, image.path);
+    assert.equal(readFileSync((await mcp('qq_file_view', nestedFile.ref)).path, 'utf8'), 'file attachment');
+    await assert.rejects(call(['qq', 'forward', JSON.stringify(cycle.ref)]), /references itself/);
     if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0) {
       const voice = await mcp('qq_voice_view', { sequence, segment: 2 });
       assert.equal(voice.durationMs, 100);
@@ -211,6 +240,16 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     assert.equal(operations.some(entry => entry.action === 'send_group_msg'), false);
     assert.equal(sends[0].account, 111);
 
+    const failure = await mcp('qq_send', { operation: 'provider-failure', account: '111', kind: 'private', peer: '222',
+      parts: [{ type: 'text', value: 'upstream refusal' }] });
+    assert.equal(failure.status, 'UNKNOWN');
+    assert.equal(failure.retcode, 1200);
+    const { elapsedMs, ...diagnostic } = failure.diagnostic;
+    assert.ok(elapsedMs >= 0 && failure.finishedAt >= failure.attemptedAt);
+    assert.deepEqual(diagnostic, { action: 'send_private_msg', stage: 'provider', code: 'PROVIDER_REPORTED_FAILURE',
+      providerStatus: 'failed', message: '发送消息失败 (sequence=0)', wording: 'qq failure; token=[redacted]' });
+    assert.deepEqual(await call(['qq', 'operation-status', 'provider-failure']), failure);
+
     const history = await call(['qq', 'history', '111', 'private', '222', '--limit', '1']);
     const sent = history.messages[0];
     assert.equal(sent.direction, 'outbound');
@@ -220,7 +259,11 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     assert.equal((await mcp('qq_operation_status', { operation: 'recall' })).recallOf, sent.sequence);
 
     sockets[0].send(JSON.stringify({ post_type: 'message', message_type: 'group', self_id: 111, user_id: 222,
-      group_id: 333, message_id: 44, message: '[CQ:at,qq=111] test mention' }));
+      group_id: 333, message_id: 44, message: [
+        { type: 'at', data: { qq: '111' } },
+        { type: 'text', data: { text: ' test mention' } },
+        { type: 'file', data: { file_id: 'shared-direct', file: '', file_name: 'group.txt', url: '' } },
+      ] }));
     await status(s => s.inbox?.active?.acceptedAt);
     await call(['mock', 'finish']);
     await status(s => s.inbox?.messages === 6 && s.inbox?.active?.acceptedAt);
@@ -279,9 +322,22 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     assert.equal((await mcp('qq_message_action', { operation: 'react', sequence, action: 'react', emoji: 14 })).status, 'APPLIED');
     assert.deepEqual(operations.find(entry => entry.action === 'set_msg_emoji_like').params, { message_id: 40, emoji_id: 14 });
 
+    const groupMessage = (await mcp('qq_search', { account: '111', kind: 'group', peer: '333', messageId: '44' })).messages[0];
+    const shared = await mcp('qq_file_view', { sequence: groupMessage.sequence, segment: 2 });
+    assert.equal(shared.name, 'group.txt');
+    assert.equal(readFileSync(shared.path, 'utf8'), 'group file bytes');
+    assert.equal(operations.some(entry => entry.action === 'get_group_root_files'), false);
+    const byId = await call(['qq', 'file', JSON.stringify({ account: '111', group: '333', fileId: 'shared-direct' })]);
+    assert.equal(byId.path, shared.path);
     const files = await mcp('qq_group_root_files', { account: '111', group: '333', limit: 1 });
     assert.equal(files.entries[0].kind, 'folder');
     assert.equal(files.nextOffset, 1);
+    const directory = await mcp('qq_group_root_files', { account: '111', group: '333', offset: files.nextOffset });
+    assert.deepEqual(directory.entries[0].ref, { account: '111', group: '333', fileId: 'fixture' });
+    assert.equal((await mcp('qq_file_view', directory.entries[0].ref)).path, shared.path);
+    await assert.rejects(call(['qq', 'file', JSON.stringify({ account: '111', group: '333', fileId: 'fixture-file' })]), /provider rejected get_group_file_url \(retcode 1\)/);
+    assert.deepEqual(operations.filter(entry => entry.action === 'get_group_file_url').map(entry => entry.params),
+      ['shared-direct', 'shared-direct', 'fixture', 'fixture-file'].map(file_id => ({ group_id: 333, file_id })));
     const upload = { operation: 'upload', account: '111', kind: 'group', peer: '333', path: file.path, name: 'fixture.txt' };
     assert.equal((await mcp('qq_upload_file', upload)).status, 'APPLIED');
     assert.equal((await mcp('qq_upload_file', upload)).status, 'APPLIED');
@@ -292,6 +348,8 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
       parts: [{ type: 'text', value: 'dispatch without a receipt' }] };
     const uncertain = await mcp('qq_send', interrupted);
     assert.equal(uncertain.status, 'UNKNOWN');
+    assert.equal(uncertain.diagnostic.code, 'ONEBOT_DISCONNECTED');
+    assert.equal(uncertain.diagnostic.stage, 'transport');
     assert.deepEqual(await mcp('qq_send', interrupted), uncertain);
     assert.equal(operations.filter(entry => entry.action === 'send_private_msg' && entry.account === 777).length, 1);
   } finally {

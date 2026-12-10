@@ -49,7 +49,7 @@ export class WorkerProcess {
     if (!this.ready || !this.child.connected) return Promise.reject(new Error(`${this.role} is not ready`));
     const id = ++this.sequence;
     return new Promise((resolve, reject) => {
-      const timeout = action === 'prepare-onebot-settings' ? 7500 : action === 'manage' ? 34000 : action === 'query' || action === 'send-forward' ? 14000 : action === 'transcribe' ? 64000 : action === 'image' || action === 'file' || action === 'provider-transcribe' || action === 'voice' ? 30000 : action === 'forward' ? 11000 :
+      const timeout = action === 'prepare-onebot-settings' ? 7500 : action === 'manage' ? 34000 : action === 'query' || action === 'send-forward' ? 14000 : action === 'transcribe' ? 64000 : action === 'image' || action === 'file' || action === 'group-file' || action === 'provider-transcribe' || action === 'voice' ? 30000 : action === 'forward' ? 22000 :
         action === 'send' || action === 'recall' || action === 'directories' || action === 'capabilities' ? 5500 : 3000;
       const timer = setTimeout(() => settle(new Error(`${this.role} RPC timed out: ${action}`)), timeout);
       const settle: Pending['settle'] = (error, value) => {

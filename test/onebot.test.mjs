@@ -55,13 +55,20 @@ test('Inbox persists OneBot routing and handles replies and uncertain outbound o
     inbox.ingest({ ...group(3, '[CQ:at,qq=111] delayed'), readyAt: Date.now() + 60000 });
     assert.equal(inbox.offer(), null);
 
+    const diagnostic = { action: 'send_group_msg', stage: 'provider', code: 'PROVIDER_REPORTED_FAILURE',
+      providerStatus: 'failed', message: '发送消息失败 (sequence=0)' };
+    inbox.beginSend('send-failure', target, 'failed');
+    const failure = inbox.finishSend('send-failure', { status: 'UNKNOWN', retcode: 1200, diagnostic });
     inbox.beginSend('send-2', target, 'unknown');
     inbox.close();
     inbox = new Inbox(path);
+    assert.deepEqual(inbox.lookupSend('send-failure'), failure);
     assert.equal(inbox.recent(10).length, 3);
     const retry = inbox.beginSend('send-2', target, 'unknown');
     assert.equal(retry.fresh, false);
     assert.equal(retry.record.status, 'UNKNOWN');
+    assert.deepEqual(retry.record.diagnostic, { stage: 'runtime', code: 'QQ_RECEIPT_INTERRUPTED' });
+    assert.ok(retry.record.finishedAt >= retry.record.attemptedAt);
   } finally {
     inbox.close();
     rmSync(root, { recursive: true, force: true });

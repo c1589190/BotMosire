@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { apply } from '../dist/dsh-plugin.js';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const runner = fileURLToPath(new URL('./fixtures/dsh-web.mjs', import.meta.url));
@@ -143,5 +144,48 @@ test('DSH bridge defers busy sessions, reconciles intents, and registers stdio M
       if (owner.exitCode === null && owner.signalCode === null) owner.kill('SIGKILL');
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('DSH registers and disposes one native BotMosire catalog with the shared dispatcher', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmosire-native-tools-'));
+  const tools = new Map();
+  const session = { id: 'native-session' };
+  let dispose;
+  try {
+    writeFileSync(join(dir, 'lease.json'), JSON.stringify({ time: Date.now() }));
+    writeFileSync(join(dir, 'status.json'), JSON.stringify({ onebotConfigured: true }));
+    apply({
+      tools: {
+        register(tool, options) {
+          assert.ok(!tools.has(tool.name), tool.name);
+          tools.set(tool.name, { tool, options });
+          return () => tools.delete(tool.name);
+        },
+      },
+      mcpManager: { register() { assert.fail('Native tools already registered'); } },
+      agents: { get: () => ({ session, status: 'running' }) },
+      agentPresets: { presetForSession: () => 'standard' },
+      effect(setup) { dispose = setup(); },
+    }, { dir, channel: dir, intents: dir, sessionId: session.id, generation: 'fixture' });
+
+    assert.ok([...tools.keys()].every(name => name.startsWith('bm_')));
+    assert.ok(tools.has('bm_config') && !tools.has('bm_bm_config'));
+    assert.match(tools.get('bm_qq_forward_view').tool.description, /bm_qq_file_view/);
+    assert.equal(tools.get('bm_mock_info').options.when(), false);
+    const status = tools.get('bm_harness_status').tool;
+    const result = await status.execute({});
+    assert.deepEqual(status.output.render({}, result), [{ type: 'text', text: '{"onebotConfigured":true}' }]);
+    await assert.rejects(status.execute({ unknown: true }), /unexpected arguments/);
+    const report = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
+    assert.equal(report.toolsTransport, 'native');
+    assert.equal(report.toolsReady, true);
+    assert.equal(report.mcp, 'connected');
+    await dispose();
+    dispose = undefined;
+    assert.equal(tools.size, 0);
+  } finally {
+    await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

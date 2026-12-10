@@ -63,7 +63,7 @@ const tools: Record<string, string> = {
   ...Object.fromEntries(Object.keys(managementActions).map(action => [action, 'qq_manage'])),
   ...Object.fromEntries(Object.entries(directoryReads).map(([name, { action }]) => [action, name])),
   get_group_msg_history: 'qq_remote_history', get_friend_msg_history: 'qq_remote_history', get_forward_msg: 'qq_forward_view',
-  get_file: 'qq_file_view', voice_msg_to_text: 'qq_provider_transcribe',
+  get_file: 'qq_file_view', get_group_file_url: 'qq_file_view', voice_msg_to_text: 'qq_provider_transcribe',
   get_image: 'qq_media_view', get_record: 'qq_voice_view',
 };
 

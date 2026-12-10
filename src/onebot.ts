@@ -8,7 +8,7 @@ import { directoryReads, type QqRead } from './qq-directory.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import WebSocket from 'ws';
-import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
+import { maxForwardDepth, type ForwardLocation, type ForwardQuery, type GroupFileQuery, type ImageQuery, type VoiceQuery } from './control.js';
 import type { SourceEvent } from './inbox.js';
 import type { BoardMessage } from './message-board.js';
 import type { WireSegment } from './qq-outbound.js';
@@ -35,10 +35,52 @@ export interface OneBotConfig {
   readOnly?: boolean;
   settleMs: number;
 }
-export type SendResult = { status: 'SENT' | 'APPLIED' | 'RECALLED' | 'UNKNOWN' | 'FAILED_BEFORE_SEND' | 'REJECTED'; messageId?: string; forwardId?: string; retcode?: number };
+export interface OutboundDiagnostic {
+  action?: string;
+  stage: 'before-send' | 'transport' | 'provider' | 'runtime';
+  code: string;
+  providerStatus?: string;
+  message?: string;
+  wording?: string;
+  elapsedMs?: number;
+}
+
+export type SendResult = {
+  status: 'SENT' | 'APPLIED' | 'RECALLED' | 'UNKNOWN' | 'FAILED_BEFORE_SEND' | 'REJECTED';
+  messageId?: string;
+  forwardId?: string;
+  retcode?: number;
+  diagnostic?: OutboundDiagnostic;
+};
+
+class OneBotTransportError extends Error {
+  constructor(readonly code: 'ONEBOT_NOT_CONNECTED' | 'ONEBOT_DISCONNECTED' | 'ONEBOT_TIMEOUT' | 'ONEBOT_WRITE_ERROR', message: string) {
+    super(message);
+  }
+}
+
+function providerText(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return;
+  return value.slice(0, 8192).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, url => url.replace(/\?.*$/, '?[redacted]').replace(/(https?:\/\/)[^/\s]+@/i, '$1[redacted]@'))
+    .replace(/\b(Bearer\s+)[^\s,;]+|\b((?:access_token|api[_-]?key|token|password)\s*[:=]\s*)[^\s,;]+/gi, '$1$2[redacted]')
+    .slice(0, 2048);
+}
+
+function providerOk(reply: Data): boolean {
+  return reply.status === 'ok' && reply.retcode === 0;
+}
 
 function object(value: unknown): Data {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Data : {};
+}
+
+function mediaBase64(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.startsWith('base64://') ? value : 'base64://' + value;
+}
+
+function mediaName(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim()) return value.slice(0, 512);
 }
 
 export function qqId(value: unknown, signed = false): string | undefined {
@@ -60,12 +102,18 @@ function decode(value: string): string {
   return value.replaceAll('&#91;', '[').replaceAll('&#93;', ']').replaceAll('&#44;', ',').replaceAll('&amp;', '&');
 }
 
-function segmentsOf(input: unknown): QqMessage['segments'] {
+const segmentDataLimit = 3000;
+
+function segmentValue(value: string, resolveMedia: boolean): string {
+  return resolveMedia && value.startsWith('base64://') ? value : value.slice(0, segmentDataLimit);
+}
+
+function segmentsOf(input: unknown, resolveMedia = false): QqMessage['segments'] {
   if (Array.isArray(input)) return input.slice(0, 80).flatMap(item => {
     const s = object(item);
     if (typeof s.type !== 'string') return [];
     const data = Object.fromEntries(Object.entries(object(s.data)).slice(0, 16).flatMap<[string, unknown]>(([key, value]) =>
-      typeof value === 'string' ? [[key, value.slice(0, 3000)]] :
+      typeof value === 'string' ? [[key, segmentValue(value, resolveMedia)]] :
         typeof value === 'number' || typeof value === 'boolean' ? [[key, value]] : []));
     return [{ type: s.type.slice(0, 40), data }];
   });
@@ -77,7 +125,7 @@ function segmentsOf(input: unknown): QqMessage['segments'] {
     if (match.index > start) out.push({ type: 'text', data: { text: decode(input.slice(start, match.index)) } });
     const data = Object.fromEntries(match[2].slice(1).split(',').flatMap(field => {
       const at = field.indexOf('=');
-      return at >= 1 ? [[field.slice(0, at), decode(field.slice(at + 1)).slice(0, 3000)]] : [];
+      return at >= 1 ? [[field.slice(0, at), segmentValue(decode(field.slice(at + 1)), resolveMedia)]] : [];
     }));
     out.push({ type: match[1], data });
     start = match.index + match[0].length;
@@ -241,7 +289,7 @@ export class OneBot {
       this.discovery = undefined;
       this.provider = null;
       this.lastMetaAt = undefined;
-      for (const entry of this.pending.values()) entry.settle(new Error('OneBot disconnected'));
+      for (const entry of this.pending.values()) entry.settle(new OneBotTransportError('ONEBOT_DISCONNECTED', 'OneBot disconnected'));
       if (!this.stopping) {
         this.fault ??= 'ONEBOT_DISCONNECTED';
         this.retry = setTimeout(() => this.connect(), Math.min(10000, 500 * 2 ** Math.min(++this.failures, 5)));
@@ -270,21 +318,30 @@ export class OneBot {
     return this.config.peers?.includes(target.kind + ':' + target.peer) ?? true;
   }
 
-  private action(action: string, params: Data = {}, timeout = 4500): Promise<Data> {
+  private action(action: string, params: Data = {}, timeout = 4500, signal?: AbortSignal): Promise<Data> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const ws = this.ws;
-    if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new Error('OneBot not connected'));
+    if (ws?.readyState !== WebSocket.OPEN) return Promise.reject(new OneBotTransportError('ONEBOT_NOT_CONNECTED', 'OneBot not connected'));
     const echo = randomUUID();
     const frame = JSON.stringify({ action, params, echo });
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => settle(new Error('OneBot action timed out')), timeout);
+      const timer = setTimeout(() => settle(new OneBotTransportError('ONEBOT_TIMEOUT', 'OneBot action timed out')), timeout);
       const settle: Pending['settle'] = (error, reply) => {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
         this.pending.delete(echo);
         if (error) reject(error);
         else resolve(reply ?? {});
       };
+      const abort = () => settle(new OneBotTransportError('ONEBOT_TIMEOUT', 'OneBot query deadline expired'));
+      signal?.addEventListener('abort', abort, { once: true });
       this.pending.set(echo, { settle });
-      ws.send(frame, error => { if (error) settle(new Error('OneBot write failed')); });
+      const writeFailed = () => settle(new OneBotTransportError('ONEBOT_WRITE_ERROR', 'OneBot write failed'));
+      try {
+        ws.send(frame, error => { if (error) writeFailed(); });
+      } catch {
+        writeFailed();
+      }
     });
   }
 
@@ -384,7 +441,13 @@ export class OneBot {
       if (query.tool === 'qq_group_root_files' || query.tool === 'qq_group_folder_files') {
         const rows = [
           ...(Array.isArray(value.folders) ? value.folders.map(folder => ({ kind: 'folder', item: folder })) : []),
-          ...(Array.isArray(value.files) ? value.files.map(file => ({ kind: 'file', item: file })) : []),
+          ...(Array.isArray(value.files) ? value.files.map(file => {
+            const item = object(file);
+            const fileId = item.file_id;
+            return { kind: 'file', item: file,
+              ref: query.group && typeof fileId === 'string' && fileId.trim() && fileId.length <= 2048 ?
+                { account, group: query.group, fileId, name: mediaName(item.file_name) } : undefined };
+          }) : []),
         ];
         const end = query.offset + query.limit;
         return { account, source: 'provider', entries: rows.slice(query.offset, end), nextOffset: end < rows.length ? end : null };
@@ -400,12 +463,14 @@ export class OneBot {
     return { account, source: 'provider', entries: rows.slice(query.offset, end), nextOffset: end < rows.length ? end : null };
   }
 
-  private async queryAction(action: string, params: Data, account: string): Promise<unknown> {
-    const reply = await this.action(action, params, 12000);
+  private async queryAction(action: string, params: Data, account: string, signal?: AbortSignal, timeout = 12000): Promise<unknown> {
+    const reply = await this.action(action, params, timeout, signal);
     if (this.account !== account) throw new Error('QQ account changed during query');
     if (reply.status !== 'ok' || reply.retcode !== 0) {
-      throw new Error(reply.retcode === 1404 ? `QQ provider does not support ${action}` :
-        `QQ provider rejected ${action} (retcode ${typeof reply.retcode === 'number' ? reply.retcode : 'unknown'})`);
+      const summary = reply.retcode === 1404 ? `QQ provider does not support ${action}` :
+        `QQ provider rejected ${action} (retcode ${typeof reply.retcode === 'number' ? reply.retcode : 'unknown'})`;
+      const detail = [...new Set([providerText(reply.message), providerText(reply.wording)].filter(Boolean))].join(' / ');
+      throw new Error(detail ? summary + ' · ' + detail : summary);
     }
     return reply.data;
   }
@@ -421,80 +486,148 @@ export class OneBot {
     }));
   }
 
+  private mediaDeadline(ms: number): AbortSignal {
+    return AbortSignal.any([this.stoppingSignal.signal, AbortSignal.timeout(ms)]);
+  }
+
   async forward(message: BoardMessage, query: ForwardQuery) {
     this.assertReadable(message.qq);
-    const nodes = await this.forwardNodes(message.qq.segments[query.segment]);
-    const entries = nodes.slice(query.offset, query.offset + query.limit).map((node, index) => {
-      const segments = segmentsOf(node.content ?? node.message);
-      const sender = object(node.sender);
-      return { node: query.offset + index, sender: qqId(sender.user_id ?? node.user_id),
+    const nodes = await this.forwardAt(message, query, this.mediaDeadline(19000));
+    const forwardPath = query.forwardPath?.length ? query.forwardPath : undefined;
+    const location = { sequence: message.sequence, segment: query.segment, forwardPath };
+    const entries = nodes.slice(query.offset, query.offset + query.limit).map((entry, index) => {
+      const node = query.offset + index;
+      const segments = segmentsOf(entry.content ?? entry.message);
+      const sender = object(entry.sender);
+      const attachments = segments.flatMap<{ type: string; ref?: ForwardLocation & {
+        node?: number; imageSegment?: number; entrySegment?: number;
+      }; unavailable?: string }>((segment, i) => {
+        switch (segment.type) {
+          case 'image': return [{ type: 'image', ref: { ...location, node, imageSegment: i } }];
+          case 'file':
+          case 'video': return [{ type: segment.type, ref: { ...location, node, entrySegment: i } }];
+          case 'forward':
+            if ((forwardPath?.length ?? 0) >= maxForwardDepth) {
+              return [{ type: 'forward', unavailable: 'Maximum nested forward depth reached' }];
+            }
+            return [{ type: 'forward', ref: { ...location, forwardPath: [...(forwardPath ?? []), { node, segment: i }] } }];
+          default: return [];
+        }
+      });
+      return { node, sender: qqId(sender.user_id ?? entry.user_id),
         nickname: typeof sender.nickname === 'string' ? sender.nickname.slice(0, 100) : undefined,
-        time: typeof node.time === 'number' ? node.time : undefined, text: segmentText(segments, 3200),
-        images: segments.flatMap((segment, imageSegment) => segment.type === 'image' ? [imageSegment] : []) };
+        time: typeof entry.time === 'number' ? entry.time : undefined, text: segmentText(segments, 3200),
+        images: segments.flatMap((segment, i) => segment.type === 'image' ? [i] : []), attachments };
     });
     const nextOffset = query.offset + entries.length;
-    return { sequence: message.sequence, segment: query.segment, total: nodes.length, entries,
-      nextOffset: nextOffset < nodes.length ? nextOffset : null };
+    return { ...location, total: nodes.length, entries, nextOffset: nextOffset < nodes.length ? nextOffset : null };
+  }
+
+  private async mediaSegment(message: BoardMessage, query: ImageQuery, types: string[], deadline: AbortSignal) {
+    if (query.node === undefined) {
+      const segment = message.qq.segments[query.segment];
+      const data = { ...segment?.data };
+      let truncated = false;
+      for (const name of ['url', 'file']) {
+        const value = data[name];
+        if (typeof value === 'string' && value.startsWith('base64://') && value.length === segmentDataLimit) {
+          delete data[name];
+          truncated = true;
+        }
+      }
+      if (segment && truncated) {
+        const refreshed = await this.refreshSegment(message.qq, query.segment, deadline);
+        return refreshed ?? { type: segment.type, data };
+      }
+      return segment;
+    }
+    const node = (await this.forwardAt(message, query, deadline))[query.node];
+    if (!node) throw new Error('Forward node does not exist');
+    const segments = segmentsOf(node.content ?? node.message, true);
+    return query.imageSegment === undefined ? segments.find(item => types.includes(item.type)) : segments[query.imageSegment];
   }
 
   async image(dir: string, message: BoardMessage, query: ImageQuery) {
     const qq = message.qq;
     this.assertReadable(qq);
-    const locator = JSON.stringify([message.sequence, query.segment, query.node, query.imageSegment]);
+    const locator = JSON.stringify([message.sequence, query.segment, query.node, query.imageSegment,
+      ...(query.forwardPath?.length ? [query.forwardPath] : [])]);
     return openQqImage(dir, locator, query.part, async () => {
-      const deadline = AbortSignal.any([this.stoppingSignal.signal, AbortSignal.timeout(16500)]);
-      let segment: QqMessage['segments'][number] | undefined = qq.segments[query.segment];
-      if (query.node !== undefined) {
-        const node = (await this.forwardNodes(segment))[query.node];
-        if (!node) throw new Error('Forward node does not exist');
-        const segments = segmentsOf(node.content ?? node.message);
-        segment = query.imageSegment === undefined ? segments.find(item => item.type === 'image') : segments[query.imageSegment];
-      }
+      const deadline = this.mediaDeadline(16500);
+      const segment = await this.mediaSegment(message, query, ['image'], deadline);
       if (segment?.type !== 'image') throw new Error('Selected QQ segment is not an image');
-      const stored = await fetchQqImage(segment.data.url ?? segment.data.file, deadline);
-      if (stored) return stored;
-      if (query.node === undefined && !deadline.aborted) {
-        const candidate = await this.refreshSegment(qq, query.segment);
-        if (candidate?.type === 'image') {
-          const image = await fetchQqImage(candidate.data.url ?? candidate.data.file, deadline);
-          if (image) return image;
+      const load = async (...values: unknown[]) => {
+        for (const value of new Set(values)) {
+          const bytes = await fetchQqImage(value, deadline);
+          if (bytes || deadline.aborted) return bytes;
         }
+      };
+      const stored = await load(segment.data.url, segment.data.file);
+      if (stored || deadline.aborted) return stored;
+      const candidate = query.node === undefined ? await this.refreshSegment(qq, query.segment, deadline) : undefined;
+      if (candidate?.type === 'image') {
+        const image = await load(candidate.data.url, candidate.data.file);
+        if (image || deadline.aborted) return image;
       }
-      if (typeof segment.data.file === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.+~-]{0,511}$/.test(segment.data.file) && !deadline.aborted) {
-        const file = await this.readAction('get_image', { file: segment.data.file });
-        const content = typeof file.base64 === 'string' ? `base64://${file.base64}` : undefined;
-        return fetchQqImage(file.url ?? content ?? file.file, deadline);
+      const file = candidate?.data.file ?? segment.data.file;
+      if (typeof file === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.+~-]{0,511}$/.test(file) && !deadline.aborted) {
+        const resolved = await this.readAction('get_image', { file }, deadline);
+        return load(resolved.url, mediaBase64(resolved.base64), resolved.file);
       }
-    }, this.stoppingSignal.signal);
+    }, this.stoppingSignal.signal, query.split);
   }
 
   async file(dir: string, message: BoardMessage, query: ImageQuery) {
     const qq = message.qq;
     this.assertReadable(qq);
-    let segment: QqMessage['segments'][number] | undefined = qq.segments[query.segment];
-    if (query.node !== undefined) {
-      const node = (await this.forwardNodes(segment))[query.node];
-      if (!node) throw new Error('Forwarded message not found');
-      const attached = segmentsOf(node.content ?? node.message);
-      segment = query.imageSegment === undefined ? attached.find(item => item.type === 'file' || item.type === 'video') :
-        attached[query.imageSegment];
+    const deadline = this.mediaDeadline(19000);
+    const segment = await this.mediaSegment(message, query, ['file', 'video'], deadline);
+    if (!segment || (segment.type !== 'file' && segment.type !== 'video')) throw new Error('Selected QQ segment is not a file or video');
+    return this.downloadFile(dir, qq, segment.type, segment.data, deadline);
+  }
+
+  async groupFile(dir: string, query: GroupFileQuery) {
+    const account = query.account ?? this.account;
+    if (!account) throw new Error('Requested QQ account is unavailable');
+    const target = { account, kind: 'group' as const, peer: query.group };
+    this.assertReadable(target);
+    return this.downloadFile(dir, target, 'file', { file_id: query.fileId, file_name: query.name }, this.mediaDeadline(19000), false);
+  }
+
+  private async downloadFile(dir: string, qq: QqTarget, type: 'file' | 'video', attachment: Data, deadline: AbortSignal, allowUnscoped = true) {
+    const id = attachment.file_id ?? attachment.fileId ?? attachment.file;
+    const groupFile = qq.kind === 'group' && type === 'file';
+    const load = async (...values: unknown[]) => {
+      for (const value of new Set(values)) {
+        const bytes = await fetchQqMedia(value, deadline, 8 * 1024 * 1024, groupFile);
+        if (bytes?.length) return bytes;
+        if (deadline.aborted) return;
+      }
+    };
+    let bytes = await load(attachment.url, attachment.file);
+    let name = mediaName(attachment.file_name ?? attachment.name);
+    let failure: unknown;
+    if (!bytes && typeof id === 'string' && id.trim() && id.length <= 2048) {
+      if (groupFile && !deadline.aborted) {
+        try {
+          const result = object(await this.queryAction('get_group_file_url', { group_id: numericId(qq.peer), file_id: id }, qq.account, deadline));
+          bytes = await load(result.url);
+          name ??= mediaName(result.file_name);
+        } catch (error) { failure = error; }
+      }
+      if (!bytes && !deadline.aborted && allowUnscoped) {
+        try {
+          const result = object(await this.queryAction('get_file', { file_id: id, download: true }, qq.account, deadline));
+          bytes = await load(mediaBase64(result.base64), result.url, result.file);
+          name ??= mediaName(result.file_name);
+        } catch (error) { failure ??= error; }
+      }
     }
-    if (!segment || !['file', 'video'].includes(segment.type)) throw new Error('Selected QQ segment is not a file or video');
-    const id = segment.data.file_id ?? segment.data.file ?? segment.data.fileId;
-    const deadline = AbortSignal.any([this.stoppingSignal.signal, AbortSignal.timeout(19000)]);
-    const limit = 8 * 1024 * 1024;
-    let bytes = await fetchQqMedia(segment.data.url, deadline, limit);
-    let data: Data = {};
-    if (!bytes && typeof id === 'string' && id.length > 0 && id.length <= 2048 && !deadline.aborted) {
-      data = object(await this.queryAction('get_file', { file_id: id, download: true }, qq.account));
-      const encoded = typeof data.base64 === 'string' && 'base64://' + data.base64;
-      bytes = await fetchQqMedia(encoded || data.url || data.file, deadline, limit);
-    }
-    if (!bytes?.length) throw new Error('The QQ provider did not provide downloadable file bytes or a usable QQ URL');
+    if (!bytes?.length) throw failure ?? new Error('The QQ provider did not provide downloadable file bytes or a usable QQ URL');
     const digest = createHash('sha256').update(bytes).digest('hex');
     const media = join(dir, 'media');
     privateDirectory(media);
-    const path = join(media, digest + (segment.type === 'video' ? '.video' : '.bin'));
+    const path = join(media, digest + (type === 'video' ? '.video' : '.bin'));
     const staging = await mkdtemp(join(media, '.file-'));
     try {
       const temporary = join(staging, 'data');
@@ -503,8 +636,7 @@ export class OneBot {
     } finally {
       await rm(staging, { recursive: true, force: true });
     }
-    return { path, size: bytes.length, type: segment.type, sha256: digest,
-      name: typeof data.file_name === 'string' ? data.file_name : undefined };
+    return { path, size: bytes.length, type, sha256: digest, name };
   }
 
   async providerTranscript(message: BoardMessage, segment: number) {
@@ -551,13 +683,13 @@ export class OneBot {
     finally { this.transcriptions.delete(locator); }
   }
 
-  private async refreshSegment(qq: QqMessage, segment: number) {
-    const message = await this.readAction('get_msg', { message_id: numericId(qq.messageId) });
+  private async refreshSegment(qq: QqMessage, segment: number, signal?: AbortSignal) {
+    const message = await this.readAction('get_msg', { message_id: numericId(qq.messageId) }, signal);
     const peer = qq.kind === 'group' ? message.group_id : message.user_id ?? object(message.sender).user_id;
     if ((message.message_id !== undefined && qqId(message.message_id, true) !== qq.messageId) ||
         (message.message_type !== undefined && message.message_type !== qq.kind) ||
         (peer !== undefined && qqId(peer) !== qq.peer)) return;
-    return segmentsOf(message.message ?? message.raw_message)[segment];
+    return segmentsOf(message.message ?? message.raw_message, true)[segment];
   }
 
   private assertReadable(target: QqTarget): void {
@@ -566,98 +698,133 @@ export class OneBot {
     }
   }
 
-  private async readAction(action: string, params: Data): Promise<Data> {
+  private async readAction(action: string, params: Data, signal?: AbortSignal): Promise<Data> {
     if (!this.account) return {};
     const account = this.account;
     try {
-      const reply = await this.action(action, params);
+      const reply = await this.action(action, params, 4500, signal);
       return account === this.account && reply.status === 'ok' && reply.retcode === 0 ? object(reply.data) : {};
     } catch {
       return {};
     }
   }
 
-  private async forwardNodes(segment: QqMessage['segments'][number] | undefined): Promise<Data[]> {
+  private async forwardAt(message: BoardMessage, query: ForwardLocation, signal: AbortSignal): Promise<Data[]> {
+    const account = message.qq.account;
+    const path = query.forwardPath ?? [];
+    if (path.length > maxForwardDepth) throw new Error('Maximum nested forward depth reached');
+    const visited = new Set<string>();
+    let segment = message.qq.segments[query.segment];
+    for (const hop of path) {
+      const nodes = await this.forwardNodes(segment, account, visited, signal);
+      const node = nodes[hop.node];
+      if (!node) throw new Error('Forward node does not exist');
+      segment = segmentsOf(node.content ?? node.message)[hop.segment];
+    }
+    return this.forwardNodes(segment, account, visited, signal);
+  }
+
+  private async forwardNodes(segment: QqMessage['segments'][number] | undefined, account: string, visited: Set<string>, signal: AbortSignal) {
     const value = segment?.data.id ?? segment?.data.resid;
     const id = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
     if (segment?.type !== 'forward' || typeof id !== 'string' || !id || id.length > 3000) {
       throw new Error('Selected segment does not provide a QQ forward ID');
     }
-    const result = await this.readAction('get_forward_msg', { id });
-    const nodes = result.messages ?? result.message;
-    if (Array.isArray(nodes)) return nodes.map(object);
-    const fallback = await this.readAction('get_forward_msg', { message_id: id });
-    const alternate = fallback.messages ?? fallback.message;
-    if (Array.isArray(alternate)) return alternate.map(object);
-    throw new Error('OneBot did not return the forwarded messages');
+    if (visited.has(id)) throw new Error('QQ forward references itself');
+    visited.add(id);
+    let failure: unknown;
+    for (const params of [{ id }, { message_id: id }]) {
+      if (signal.aborted) break;
+      try {
+        const result = object(await this.queryAction('get_forward_msg', params, account, signal, 4500));
+        const nodes = result.messages ?? result.message;
+        if (Array.isArray(nodes)) return nodes.map(object);
+      } catch (error) { failure = error; }
+    }
+    throw failure ?? new Error('OneBot did not return the forwarded messages');
+  }
+
+  private checkWrite(action: string, target: QqTarget, accountAction = false): SendResult | undefined {
+    const code = this.config.readOnly ? 'QQ_READ_ONLY' :
+      this.account !== target.account ? 'QQ_ACCOUNT_UNAVAILABLE' :
+      !accountAction && !this.allows(target) ? 'QQ_TARGET_NOT_ALLOWED' :
+      !qqId(target.peer) ? 'QQ_INVALID_TARGET' :
+      this.ws?.readyState !== WebSocket.OPEN ? 'ONEBOT_NOT_CONNECTED' : undefined;
+    if (code) return { status: 'FAILED_BEFORE_SEND', diagnostic: { action, stage: 'before-send', code } };
+  }
+
+  private async writeAction(action: string, params: Data, success: (data: Data) => SendResult | undefined,
+    timeout?: number, rejectOnFailure = false): Promise<SendResult> {
+    const started = Date.now();
+    try {
+      const reply = await this.action(action, params, timeout);
+      const result = providerOk(reply) ? success(object(reply.data)) : undefined;
+      if (result) return result;
+      const retcode = typeof reply.retcode === 'number' ? reply.retcode : undefined;
+      return {
+        status: rejectOnFailure && reply.status === 'failed' && retcode !== undefined ? 'REJECTED' : 'UNKNOWN',
+        retcode,
+        diagnostic: {
+          action, stage: 'provider', elapsedMs: Date.now() - started,
+          code: reply.status === 'failed' ? 'PROVIDER_REPORTED_FAILURE' : 'UNCONFIRMED_PROVIDER_REPLY',
+          providerStatus: providerText(reply.status),
+          message: providerText(reply.message),
+          wording: providerText(reply.wording),
+        },
+      };
+    } catch (error) {
+      const failure = error instanceof OneBotTransportError ? error : undefined;
+      const beforeSend = failure?.code === 'ONEBOT_NOT_CONNECTED';
+      return {
+        status: beforeSend ? 'FAILED_BEFORE_SEND' : 'UNKNOWN',
+        diagnostic: {
+          action, stage: beforeSend ? 'before-send' : 'transport', elapsedMs: Date.now() - started,
+          code: failure?.code ?? 'ONEBOT_ACTION_ERROR', message: failure?.message,
+        },
+      };
+    }
   }
 
   async send(target: QqTarget, content: string | WireSegment[]): Promise<SendResult> {
-    if (this.config.readOnly || !this.account || target.account !== this.account ||
-        !this.allows(target) || this.ws?.readyState !== WebSocket.OPEN || !qqId(target.peer)) {
-      return { status: 'FAILED_BEFORE_SEND' };
-    }
-    const peer = numericId(target.peer);
-    try {
-      const reply = await this.action(target.kind === 'group' ? 'send_group_msg' : 'send_private_msg', {
-        [target.kind === 'group' ? 'group_id' : 'user_id']: peer, message: typeof content === 'string' ? [{ type: 'text', data: { text: content } }] : content,
-      });
-      const messageId = qqId(object(reply.data).message_id, true);
-      return reply.status === 'ok' && reply.retcode === 0 && messageId ?
-        { status: 'SENT', messageId } : { status: 'UNKNOWN', retcode: typeof reply.retcode === 'number' ? reply.retcode : undefined };
-    } catch {
-      return { status: 'UNKNOWN' };
-    }
+    const action = target.kind === 'group' ? 'send_group_msg' : 'send_private_msg';
+    const rejected = this.checkWrite(action, target);
+    if (rejected) return rejected;
+    return this.writeAction(action, {
+      [target.kind === 'group' ? 'group_id' : 'user_id']: numericId(target.peer),
+      message: typeof content === 'string' ? [{ type: 'text', data: { text: content } }] : content,
+    }, data => {
+      const messageId = qqId(data.message_id, true);
+      if (messageId) return { status: 'SENT', messageId };
+    });
   }
 
   async manage(target: QqTarget, request: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect): Promise<SendResult> {
     const { action, params } = request;
-    const accountAction = action === 'set_qq_profile' || action === 'set_online_status';
-    if (this.config.readOnly || this.account !== target.account || (!accountAction && !this.allows(target)) ||
-        this.ws?.readyState !== WebSocket.OPEN) return { status: 'FAILED_BEFORE_SEND' };
+    const rejected = this.checkWrite(action, target, action === 'set_qq_profile' || action === 'set_online_status');
+    if (rejected) return rejected;
     const fields = Object.fromEntries(Object.entries(params).map(([field, value]) =>
       [field, (field === 'group_id' || field === 'user_id' || field === 'message_id') && typeof value === 'string' ? numericId(value) : value]));
-    try {
-      const reply = await this.action(action, fields, action.startsWith('upload_') ? 30000 : 12000);
-      if (reply.status === 'ok' && reply.retcode === 0) return { status: 'APPLIED' };
-      if (reply.status === 'failed' && typeof reply.retcode === 'number') return { status: 'REJECTED', retcode: reply.retcode };
-      return { status: 'UNKNOWN' };
-    } catch {
-      return { status: 'UNKNOWN' };
-    }
+    return this.writeAction(action, fields, () => ({ status: 'APPLIED' }), action.startsWith('upload_') ? 30000 : 12000, true);
   }
 
   async sendForward(target: QqTarget, ids: string[], merged: boolean): Promise<SendResult> {
-    if (this.config.readOnly || !this.account || target.account !== this.account ||
-        !this.allows(target) || this.ws?.readyState !== WebSocket.OPEN) return { status: 'FAILED_BEFORE_SEND' };
-    const address = { [target.kind === 'group' ? 'group_id' : 'user_id']: numericId(target.peer) };
     const action = merged ? 'send_forward_msg' : target.kind === 'group' ? 'forward_group_single_msg' : 'forward_friend_single_msg';
-    try {
-      const reply = await this.action(action, merged ?
-        { ...address, message_type: target.kind, messages: ids.map(id => ({ type: 'node', data: { id: numericId(id) } })) } :
-        { ...address, message_id: numericId(ids[0]) }, 12000);
-      const data = object(reply.data);
+    const rejected = this.checkWrite(action, target);
+    if (rejected) return rejected;
+    const address = { [target.kind === 'group' ? 'group_id' : 'user_id']: numericId(target.peer) };
+    return this.writeAction(action, merged ?
+      { ...address, message_type: target.kind, messages: ids.map(id => ({ type: 'node', data: { id: numericId(id) } })) } :
+      { ...address, message_id: numericId(ids[0]) }, data => {
       const messageId = qqId(data.message_id, true);
-      if (reply.status === 'ok' && reply.retcode === 0 && messageId) {
-        return { status: 'SENT', messageId, forwardId: typeof data.forward_id === 'string' ? data.forward_id : undefined };
-      }
-      return { status: 'UNKNOWN', retcode: typeof reply.retcode === 'number' ? reply.retcode : undefined };
-    } catch {
-      return { status: 'UNKNOWN' };
-    }
+      if (messageId) return { status: 'SENT', messageId, forwardId: typeof data.forward_id === 'string' ? data.forward_id : undefined };
+    }, 12000);
   }
 
   async recall(target: QqTarget, id: string): Promise<SendResult> {
-    if (this.config.readOnly || target.account !== this.account || !this.allows(target) ||
-        this.ws?.readyState !== WebSocket.OPEN) return { status: 'FAILED_BEFORE_SEND' };
-    try {
-      const reply = await this.action('delete_msg', { message_id: numericId(id) });
-      if (reply.status === 'ok' && reply.retcode === 0) return { status: 'RECALLED', messageId: id };
-      if (reply.status === 'failed' && typeof reply.retcode === 'number') return { status: 'REJECTED', retcode: reply.retcode };
-      return { status: 'UNKNOWN' };
-    } catch {
-      return { status: 'UNKNOWN' };
-    }
+    const action = 'delete_msg';
+    const rejected = this.checkWrite(action, target);
+    if (rejected) return rejected;
+    return this.writeAction(action, { message_id: numericId(id) }, () => ({ status: 'RECALLED', messageId: id }), undefined, true);
   }
 
   stop(): void {

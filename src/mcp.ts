@@ -1,7 +1,7 @@
 import { managementActions, messageEffects } from './qq-management.js';
 import { directoryReads } from './qq-directory.js';
 import { createInterface } from 'node:readline';
-import { readStatus, submit, validateCommand } from './control.js';
+import { maxForwardDepth, readStatus, submit, validateCommand } from './control.js';
 import { readDshOperation } from './dsh-operations.js';
 import { memoryRatings, memorySourceKinds, memoryTextLimit } from './memory.js';
 import { runUpgrade } from './upgrade.js';
@@ -13,6 +13,8 @@ const string = { type: 'string' };
 const limit = { ...positive, maximum: 30 };
 const panelFilter = { source: string, kind: { ...string, enum: ['private', 'group'] }, peer: string, batchId: string,
   priority: { ...string, enum: ['immediate', 'low'] }, mentionsOnly: { type: 'boolean' } };
+const forwardPath = { type: 'array', maxItems: maxForwardDepth, items: { type: 'object',
+  properties: { node: index, segment: index }, required: ['node', 'segment'], additionalProperties: false } };
 const boardFilters = { account: string, kind: { ...string, enum: ['private', 'group'] }, peer: string,
   before: positive, since: { ...index, description: 'Earliest message time in Unix milliseconds.' }, limit, batchId: string };
 const messageParts = { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object',
@@ -105,7 +107,7 @@ tools.push(
       additionalProperties: false, required: ['operation', 'kind', 'peer', 'sequences'] } },
   { name: 'qq_recall', description: 'Recall a confirmed outgoing QQ message by its local sequence.',
     inputSchema: { type: 'object', properties: { operation: string, sequence: positive }, additionalProperties: false, required: ['operation', 'sequence'] } },
-  { name: 'qq_operation_status', description: 'Read a persisted QQ send or recall result by operation ID.',
+  { name: 'qq_operation_status', description: 'Read a persisted QQ write result by operation ID. A failed delivery can include provider message, wording and stage. Keep the same ID when checking an uncertain delivery.',
     inputSchema: { type: 'object', properties: { operation: string }, additionalProperties: false, required: ['operation'] } },
 
   { name: 'debug_reply', description: 'Answer a local operator debug question using its request ID. The result is stored for the operator.',
@@ -135,15 +137,16 @@ tools.push(
       indices: { type: 'array', items: positive }, rangeFrom: positive, rangeTo: positive }, additionalProperties: false, required: [] } },
   { name: 'inbox_ack_scope', description: 'Explicit bulk confirmation of matching pending work through a panel boundary, including entries outside the displayed page.',
     inputSchema: { type: 'object', properties: { ...panelFilter, through: index }, additionalProperties: false, required: ['through'] } },
-  { name: 'qq_media_view', description: 'Download a QQ image by message sequence and zero-based segment. Open path with read_image. If parts are available, request a one-based part. For images inside a forward, provide node and imageSegment.',
-    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, node: index, imageSegment: index, part: positive },
+  { name: 'qq_media_view', description: 'Open a QQ image by sequence and segment or from a forwarded attachment ref. Use read_image on path or on ordered partPaths for long images. A one-based part selects just that slice; split=never returns the original.',
+    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, node: index,
+      imageSegment: index, part: positive, split: { ...string, enum: ['auto', 'never'] } },
       additionalProperties: false, required: ['sequence', 'segment'] } },
-  { name: 'qq_forward_view', description: 'Expand one merged forward by message sequence and zero-based segment. Returned image indices can be passed to qq_media_view.',
-    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, offset: index, limit },
+  { name: 'qq_forward_view', description: 'Read a merged forward. Pass nested-forward refs back here, image refs to qq_media_view and file refs to qq_file_view.',
+    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, offset: index, limit },
       additionalProperties: false, required: ['sequence', 'segment'] } },
-  { name: 'qq_file_view', description: 'Open a file or video from a QQ message or forwarded node.',
-    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, node: index, entrySegment: index },
-      additionalProperties: false, required: ['sequence', 'segment'] } },
+  { name: 'qq_file_view', description: 'Download a file or video by message sequence and segment, by a forwarded attachment ref, or by group and fileId from a group message or directory ref.',
+    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, node: index, entrySegment: index,
+      account: string, group: string, fileId: string, name: string }, additionalProperties: false, required: [] } },
   { name: 'qq_provider_transcribe', description: 'Transcribe one QQ voice message using the provider implementation.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
       additionalProperties: false, required: ['sequence', 'segment'] } },
@@ -205,7 +208,7 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'inbox_ack_scope': return ['inbox-ack-scope', args];
     case 'qq_media_view': return ['qq-image', args];
     case 'qq_forward_view': return ['qq-forward', args];
-    case 'qq_file_view': return ['qq-file', { sequence: args.sequence, segment: args.segment, node: args.node, imageSegment: args.entrySegment }];
+    case 'qq_file_view': return ['qq-file', args];
     case 'qq_provider_transcribe': return ['qq-provider-transcribe', args];
     case 'qq_voice_view': return ['qq-voice', args];
     case 'qq_transcribe': return ['qq-transcribe', args];
@@ -222,17 +225,63 @@ function upgradeCommand(args: Record<string, unknown>): string[] {
   throw new Error('Invalid upgrade arguments');
 }
 
+export function availableTools(dir: string) {
+  return tools.filter(tool => tool.name !== 'mock_info' || mockToolAvailable(dir));
+}
+
+function mockToolAvailable(dir: string): boolean {
+  try {
+    const status = readStatus(dir) as { onebotConfigured?: boolean; onebot?: unknown };
+    return !status.onebotConfigured && !status.onebot;
+  } catch { return true; }
+}
+
+export function nativeToolName(raw: string): string {
+  return raw.startsWith('bm_') ? raw : 'bm_' + raw;
+}
+
+const toolNames = new Map(tools.map(tool => [tool.name, nativeToolName(tool.name)]));
+const toolReferences = new RegExp('\\b(?:' + [...toolNames.keys()].join('|') + ')\\b', 'g');
+
+export function nativeTools(dir: string) {
+  return tools.map(tool => ({
+    ...tool, name: nativeToolName(tool.name), rawName: tool.name,
+    description: tool.description.replace(toolReferences, name => toolNames.get(name) ?? name),
+    when: tool.name === 'mock_info' ? () => mockToolAvailable(dir) : undefined,
+  }));
+}
+
+export async function executeTool(dir: string, name: unknown, input: unknown, native = false): Promise<unknown> {
+  const tool = availableTools(dir).find(tool => tool.name === name);
+  const args = (input ?? {}) as Record<string, unknown>;
+  if (!tool || typeof args !== 'object' || Array.isArray(args) ||
+      Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
+    throw new Error('Unknown tool or unexpected arguments');
+  }
+  if (name === 'harness_status') return readStatus(dir);
+  if (name === 'harness_operation_status') {
+    if (typeof args.operation !== 'string') throw new Error('Invalid DSH operation ID');
+    return readDshOperation(dir, args.operation);
+  }
+  if (name === 'harness_upgrade') return runUpgrade(dir, upgradeCommand(args));
+  const value = await submit(dir, validateCommand(toolCommand(tool.name, args)));
+  if (native && name === 'qq_capabilities') {
+    type Capabilities = { actions: { tool: string | null }[] };
+    const qualify = (capabilities: Capabilities) => ({
+      ...capabilities, actions: capabilities.actions.map(action => ({
+        ...action, tool: action.tool && nativeToolName(action.tool),
+      })),
+    });
+    const capabilities = value as Capabilities | { accounts: Capabilities[] };
+    return 'accounts' in capabilities ? { ...capabilities, accounts: capabilities.accounts.map(qualify) } : qualify(capabilities);
+  }
+  return value;
+}
+
 export async function serveMcp(dir: string): Promise<void> {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   function send(message: unknown) {
     process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message as object }) + '\n');
-  }
-  function availableTools() {
-    try {
-      const status = readStatus(dir) as { onebotConfigured?: boolean; onebot?: unknown };
-      if (status.onebotConfigured || status.onebot) return tools.filter(tool => tool.name !== 'mock_info');
-    } catch { /* Runtime may still be starting. */ }
-    return tools;
   }
   for await (const line of input) {
     let request;
@@ -255,19 +304,10 @@ export async function serveMcp(dir: string): Promise<void> {
         capabilities: { tools: {} }, serverInfo: { name: 'botmosire', version },
       };
     } else if (method === 'ping') result = {};
-    else if (method === 'tools/list') result = { tools: availableTools() };
+    else if (method === 'tools/list') result = { tools: availableTools(dir) };
     else if (method === 'tools/call') {
       try {
-        const tool = availableTools().find(tool => tool.name === params?.name);
-        const args = params?.arguments ?? {};
-        if (!tool || typeof args !== 'object' || Array.isArray(args) ||
-            Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
-          throw new Error('Unknown tool or unexpected arguments');
-        }
-        const value = params.name === 'harness_status' ? readStatus(dir) :
-          params.name === 'harness_operation_status' ? readDshOperation(dir, args.operation) :
-            params.name === 'harness_upgrade' ? await runUpgrade(dir, upgradeCommand(args)) :
-              await submit(dir, validateCommand(toolCommand(params.name, args)));
+        const value = await executeTool(dir, params?.name, params?.arguments);
         result = { content: [{ type: 'text', text: JSON.stringify(value) }] };
       } catch (error) {
         result = { isError: true, content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }] };

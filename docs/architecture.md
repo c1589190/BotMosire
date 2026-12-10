@@ -118,7 +118,7 @@ BotMosire supervisor ------> Inbox / control / MCP
 ```
 
 - **会话和注入。** 网页端和 BotMosire 操作同一个 DSH Web 进程里的绑定会话。优先复用 bma3 的 `agents.get()`、`agents.resume()`、预设挂载和 `agent.followup()`。宿主插件通过本地连接接收 Inbox 批次，附上稳定消息 ID 与来源标记，经 DSH 原生队列注入。网页端人工输入占用会话时，宿主插件等下一次可注入再提交。宿主插件上报就绪、注入证据和终态，Inbox 持有绑定和投递状态，托管进程据此在重启后接续。首版验证采用 bma3 已有的 SSE 下发与回执思路。
-- **管理和工具。** BotMosire 负责启动、监控、升级和重启 DSH。宿主插件实时上报 DSH 内部状态，执行原生动作和宿主内恢复，需要进程级处置时提交托管操作请求。Agent 发起的 `harness_*` 和业务工具仍通过 BotMosire MCP 调用。进程启动、桥接插件在线、会话恢复分别检查。bma3 的 `source: external` 可做回归基线，提取注入及预设适配时由 BotMosire 接手运行时生命周期和投递持久化。[DSH Web 客户端接入](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/client/connection)
+- **管理和工具。** BotMosire 负责启动、监控、升级和重启 DSH。宿主插件实时上报 DSH 内部状态，执行原生动作和宿主内恢复，需要进程级处置时提交托管操作请求。DSH 插件从 BotMosire 工具目录注册原生 `bm_*`，与独立 stdio MCP 共用参数校验和命令入口。当前工具传输和就绪情况由桥接报告提供给托管进程。进程启动、桥接插件在线、会话恢复分别检查。bma3 的 `source: external` 可做回归基线，提取注入及预设适配时由 BotMosire 接手运行时生命周期和投递持久化。[DSH Web 客户端接入](https://github.com/deepseek-ai/deepseek-harness/tree/master/packages/client/connection)
 - **压缩和升级。** 保留 bma3 的 `systemprompt.md` 和原生工作区 `AGENTS.md` 加载方式，由 `billion-context` 负责该会话的压缩，按预设验证有效的压缩配置。验收至少跑一次折叠，分别核对 DSH 会话中的来源标记及 Mock 上游实际收到的内容。插件换版先解析拟配置，核对包版本，再通过托管进程有序重启，检查插件、预设及会话绑定的恢复。旧版曾出现热重载停在旧运行时卸载后的故障，升级回执以会话与投递重新就绪为准。[billion-context 的 DSH 接入](https://github.com/ranxianglei/billion-context/blob/master/docs/clients.md#dsh-deepseek-harness)
 
 ### 已验证的边界

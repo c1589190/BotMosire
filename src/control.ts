@@ -14,8 +14,12 @@ import { validateMemory, type MemoryRequest } from './memory.js';
 import { configRequest, type ConfigRequest } from './runtime-config.js';
 import { modelRequest, type ModelRequest } from './dsh-model.js';
 
-export interface ImageQuery { sequence: number; segment: number; node?: number; imageSegment?: number; part?: number }
-export interface ForwardQuery { sequence: number; segment: number; offset: number; limit: number }
+export const maxForwardDepth = 4;
+export interface ForwardHop { node: number; segment: number }
+export interface ForwardLocation { sequence: number; segment: number; forwardPath?: ForwardHop[] }
+export interface ImageQuery extends ForwardLocation { node?: number; imageSegment?: number; part?: number; split?: 'auto' | 'never' }
+export interface ForwardQuery extends ForwardLocation { offset: number; limit: number }
+export interface GroupFileQuery { group: string; fileId: string; account?: string; name?: string }
 export interface OutboundForward {
   operation: string;
   account?: string;
@@ -52,7 +56,8 @@ export type Command =
   | ['qq-send', string, 'private' | 'group', string, string]
   | ['qq-history', HistoryQuery]
   | ['qq-quote', number, number]
-  | ['qq-image' | 'qq-file', ImageQuery]
+  | ['qq-image', ImageQuery]
+  | ['qq-file', ImageQuery | GroupFileQuery]
   | ['qq-forward', ForwardQuery]
   | ['qq-voice' | 'qq-transcribe' | 'qq-provider-transcribe', VoiceQuery]
   | ['inbox-delivery', 'status' | 'resume']
@@ -195,12 +200,28 @@ export function validateCommand(value: unknown): Command {
         (before === undefined || after === undefined)) return [action, { account, kind, peer, limit, before, after }];
   }
   if ((action === 'qq-image' || action === 'qq-file' || action === 'qq-forward') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
-    const { sequence, segment, node, imageSegment, part, offset = 0, limit = 15 } = id;
-    if (integer(sequence, 1) && integer(segment, 0, 79)) {
+    const { sequence, segment, node, forwardPath, part, split, offset = 0, limit = 15 } = id;
+    if (action === 'qq-file' && id.group !== undefined) {
+      const { group, fileId, account, name } = id;
+      if (sequence === undefined && segment === undefined && node === undefined && forwardPath === undefined &&
+          id.entrySegment === undefined && id.imageSegment === undefined && part === undefined && split === undefined &&
+          qqPeer(group) && (account === undefined || qqPeer(account)) &&
+          typeof fileId === 'string' && fileId.trim() && fileId.length <= 2048 &&
+          (name === undefined || (typeof name === 'string' && name.length <= 512))) return [action, { group, fileId, account, name }];
+    } else if (integer(sequence, 1) && integer(segment, 0, 79) && (forwardPath === undefined ||
+        (Array.isArray(forwardPath) && forwardPath.length <= maxForwardDepth && forwardPath.every(hop =>
+          hop && typeof hop === 'object' && !Array.isArray(hop) && integer(hop.node, 0) && integer(hop.segment, 0, 79))))) {
+      const location = { sequence, segment, forwardPath: (forwardPath as ForwardHop[] | undefined)?.map(({ node, segment }) => ({ node, segment })) };
+      if (action === 'qq-forward' && integer(offset, 0) && integer(limit, 1, 30)) return [action, { ...location, offset, limit }];
+      const imageSegment = id.imageSegment ?? id.entrySegment;
       if ((action === 'qq-image' || action === 'qq-file') && (node === undefined || integer(node, 0)) &&
+          (!location.forwardPath?.length || node !== undefined) &&
+          (id.imageSegment === undefined || id.entrySegment === undefined || id.imageSegment === id.entrySegment) &&
           (imageSegment === undefined || (node !== undefined && integer(imageSegment, 0, 79))) &&
-          (part === undefined || integer(part, 1, 24))) return [action, { sequence, segment, node, imageSegment, part }];
-      if (action === 'qq-forward' && integer(offset, 0) && integer(limit, 1, 30)) return [action, { sequence, segment, offset, limit }];
+          (part === undefined || (action === 'qq-image' && integer(part, 1, 24))) &&
+          (split === undefined || (action === 'qq-image' && (split === 'auto' || split === 'never')))) {
+        return [action, { ...location, node, imageSegment, part, split }];
+      }
     }
   }
   if ((action === 'qq-voice' || action === 'qq-transcribe' || action === 'qq-provider-transcribe') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
@@ -243,7 +264,7 @@ export async function submit(dir: string, command: Command): Promise<unknown> {
   writeJson(request, command);
   try {
     const timeout = command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
-      command[0] === 'qq-forward' || command[0] === 'qq-read' || command[0] === 'qq-send-forward' || command[0] === 'qq-manage' || command[0] === 'qq-request-decide' || command[0] === 'qq-message-action' ? 18000 : 10000;
+      command[0] === 'qq-forward' ? 25000 : command[0] === 'qq-read' || command[0] === 'qq-send-forward' || command[0] === 'qq-manage' || command[0] === 'qq-request-decide' || command[0] === 'qq-message-action' ? 18000 : 10000;
     const expires = Date.now() + timeout;
     while (Date.now() < expires) {
       let reply: Reply;

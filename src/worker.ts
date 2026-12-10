@@ -3,7 +3,7 @@ import type { QqRead } from './qq-directory.js';
 import type { WireSegment } from './qq-outbound.js';
 import { join } from 'node:path';
 import { Inbox, type Batch, type SourceEvent } from './inbox.js';
-import type { ForwardQuery, ImageQuery, VoiceQuery } from './control.js';
+import type { ForwardQuery, GroupFileQuery, ImageQuery, VoiceQuery } from './control.js';
 import type { PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import { lock } from './local.js';
 import { ContextCopy } from './memory-context.js';
@@ -124,6 +124,10 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         if (action === 'file') {
           const { message, query } = payload as { message: BoardMessage; query: ImageQuery };
           return selectSource(message.qq.account).file(dir, message, query);
+        }
+        if (action === 'group-file') {
+          const query = payload as GroupFileQuery;
+          return selectSource(query.account).groupFile(dir, query);
         }
         if (action === 'provider-transcribe') {
           const { message, query } = payload as { message: BoardMessage; query: VoiceQuery };

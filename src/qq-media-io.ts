@@ -1,21 +1,22 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 
-function mediaUrl(value: unknown): URL | undefined {
+function mediaUrl(value: unknown, groupFile: boolean): URL | undefined {
   if (typeof value !== 'string' || !URL.canParse(value)) return;
   const url = new URL(value);
   const hostAllowed = /(^|\.)qpic\.cn$/.test(url.hostname) || /^(?:grouptalk|c2ctalk)\.c2c\.qq\.com$/.test(url.hostname) || /^multimedia\.nt\.qq\.com(\.cn)?$/.test(url.hostname);
-  if (hostAllowed && (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password && !url.port) return url;
+  const groupFileHost = groupFile && /(^|\.)ftn\.qq\.com$/.test(url.hostname);
+  if ((hostAllowed || groupFileHost) && (url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password && !url.port) return url;
 }
 
-export async function fetchQqMedia(value: unknown, deadline: AbortSignal, byteLimit: number): Promise<Buffer | undefined> {
+export async function fetchQqMedia(value: unknown, deadline: AbortSignal, byteLimit: number, groupFile = false): Promise<Buffer | undefined> {
   if (typeof value === 'string' && value.startsWith('base64://')) {
     const encoded = value.slice(9);
     if (encoded.length > Math.ceil(byteLimit / 3) * 4 || !/^[a-zA-Z0-9+/]+={0,2}$/.test(encoded)) return;
     const bytes = Buffer.from(encoded, 'base64');
     return bytes.length <= byteLimit ? bytes : undefined;
   }
-  let url = mediaUrl(value);
+  let url = mediaUrl(value, groupFile);
   const signal = AbortSignal.any([deadline, AbortSignal.timeout(4500)]);
   try {
     for (let redirects = 0; url && redirects < 3; redirects++) {
@@ -23,7 +24,7 @@ export async function fetchQqMedia(value: unknown, deadline: AbortSignal, byteLi
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
         await response.body?.cancel();
-        url = location ? mediaUrl(new URL(location, url).href) : undefined;
+        url = location ? mediaUrl(new URL(location, url).href, groupFile) : undefined;
         continue;
       }
       if (!response.ok || !response.body || Number(response.headers.get('content-length')) > byteLimit) {

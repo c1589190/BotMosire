@@ -27,6 +27,8 @@ export interface DshReport {
   ready: boolean;
   busy: boolean;
   mcp: string;
+  toolsTransport?: 'native' | 'mcp';
+  toolsReady?: boolean;
   bridgeVersion?: string;
   inboxRecovery?: boolean;
   inboxPausePending?: InboxPause;

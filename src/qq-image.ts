@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { privateDirectory, writeJson } from './local.js';
 import { fetchQqMedia, runMediaTool } from './qq-media-io.js';
@@ -25,7 +25,6 @@ interface ImageRecord {
   path: string;
   width?: number;
   height?: number;
-  sliced?: number;
   splitUnavailable?: string;
 }
 
@@ -58,13 +57,7 @@ async function stageImage(dir: string, load: () => Promise<Buffer | undefined>, 
   } finally { rmSync(temp, { force: true }); }
   const record: ImageRecord = { path };
   try {
-    const { width = 0, height = 0 } = await dimensions(path, signal);
-    Object.assign(record, { width, height });
-    if (height > sliceHeight && height > width * 2.5) {
-      const parts = Math.ceil((height - overlap) / (sliceHeight - overlap));
-      if (width * height <= 32_000_000 && parts <= 24) record.sliced = parts;
-      else record.splitUnavailable = 'Image exceeds the slicing size limit';
-    }
+    Object.assign(record, await dimensions(path, signal));
   } catch {
     record.splitUnavailable = 'Image probing requires ffprobe and a readable raster image';
   }
@@ -72,7 +65,30 @@ async function stageImage(dir: string, load: () => Promise<Buffer | undefined>, 
   return record;
 }
 
-export async function openQqImage(root: string, locator: string, part: number | undefined, load: () => Promise<Buffer | undefined>, signal?: AbortSignal) {
+async function createSlices(dir: string, record: ImageRecord, height: number, pages: number[], signal?: AbortSignal) {
+  const partPath = (part: number) => join(dir, `part-${part}.png`);
+  const missing = pages.filter(part => !existsSync(partPath(part)));
+  if (missing.length) {
+    const temporary = mkdtempSync(join(dir, '.slice-'));
+    try {
+      const inputs = missing.length === 1 ? ['[0:v]'] : missing.map(part => `[input${part}]`);
+      const crops = missing.map((part, i) => {
+        const y = (part - 1) * (sliceHeight - overlap);
+        return `${inputs[i]}crop=iw:${Math.min(sliceHeight, height - y)}:0:${y}:exact=1[page${part}]`;
+      });
+      if (missing.length > 1) crops.unshift(`[0:v]split=${missing.length}${inputs.join('')}`);
+      const outputs = missing.flatMap(part => ['-map', `[page${part}]`, '-frames:v', '1', '-threads', '1',
+        join(temporary, `part-${part}.png`)]);
+      await runMediaTool('ffmpeg', ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-threads', '1',
+        '-i', record.path, '-filter_complex_threads', '1', '-filter_complex', crops.join(';'), ...outputs], 8000, signal);
+      for (const part of missing) renameSync(join(temporary, `part-${part}.png`), partPath(part));
+    } finally { rmSync(temporary, { recursive: true, force: true }); }
+  }
+  return pages.map(part => ({ part, path: partPath(part) }));
+}
+
+export async function openQqImage(root: string, locator: string, part: number | undefined, load: () => Promise<Buffer | undefined>,
+    signal?: AbortSignal, split: 'auto' | 'never' = 'auto') {
   const media = join(root, 'media');
   privateDirectory(media);
   const dir = join(media, createHash('sha256').update(locator).digest('hex'));
@@ -80,21 +96,26 @@ export async function openQqImage(root: string, locator: string, part: number | 
   const recordPath = join(dir, 'image.json');
   const saved = existsSync(recordPath) ? JSON.parse(readFileSync(recordPath, 'utf8')) as ImageRecord : undefined;
   const record = saved && existsSync(saved.path) ? saved : await stageImage(dir, load, signal);
-  if (part === undefined) return { ...record, parts: record.sliced ?? 0 };
-  if (!record.sliced || part > record.sliced || !record.height) throw new Error(record.splitUnavailable ?? 'Image slice is unavailable');
-  const path = join(dir, `part-${part}.png`);
-  if (!existsSync(path)) {
-    const y = (part - 1) * (sliceHeight - overlap);
-    const h = Math.min(sliceHeight, record.height - y);
-    const temp = join(dir, randomUUID() + '.png');
-    try {
-      await runMediaTool('ffmpeg', ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-threads', '1',
-        '-i', record.path, '-filter_threads', '1', '-vf', `crop=iw:${h}:0:${y}:exact=1`, '-threads', '1', '-frames:v', '1', temp],
-      6000, signal);
-      renameSync(temp, path);
-    } catch {
-      throw new Error('Image slice could not be produced with ffmpeg');
-    } finally { rmSync(temp, { force: true }); }
+  const { path, width, height } = record;
+  if (split === 'never' && part === undefined) return { path, width, height, parts: 0, partPaths: [] };
+  let splitUnavailable = record.splitUnavailable;
+  let parts = 0;
+  if (width && height && height > sliceHeight && height > width) {
+    const count = Math.ceil((height - overlap) / (sliceHeight - overlap));
+    if (width * height <= 32_000_000 && count <= 24) parts = count;
+    else splitUnavailable = 'Image exceeds the slicing size limit';
   }
-  return { path, part, parts: record.sliced };
+  if (part !== undefined && (part < 1 || part > parts)) throw new Error(splitUnavailable ?? 'Image slice is unavailable');
+  if (height && parts) {
+    const pages = part === undefined ? Array.from({ length: parts }, (_, index) => index + 1) : [part];
+    try {
+      const partPaths = await createSlices(dir, record, height, pages, signal);
+      if (part !== undefined) return { path: partPaths[0].path, part, parts };
+      return { path, width, height, sliced: parts, parts, partPaths };
+    } catch {
+      splitUnavailable = 'Image slices could not be produced with ffmpeg';
+      if (part !== undefined) throw new Error(splitUnavailable);
+    }
+  }
+  return { path, width, height, parts: 0, partPaths: [], splitUnavailable };
 }

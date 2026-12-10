@@ -39,7 +39,8 @@ botmosire [--data-dir DIR] qq message JSON | send-forward JSON | upload-file JSO
 botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE | mentions [JSON] | search [JSON] | signals [JSON]
 botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N]
 botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT]
-botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N]
+botmosire [--data-dir DIR] qq image|file|forward JSON
+botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N] [--split auto|never]
 botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N]
 botmosire [--data-dir DIR] qq voice SEQUENCE SEGMENT | transcribe SEQUENCE SEGMENT
 botmosire [--data-dir DIR] qq file SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] | provider-transcribe SEQUENCE SEGMENT
@@ -66,13 +67,15 @@ function qqCommand(action: string, args: string[]): unknown[] {
       limit: optionalNumber(values.limit) }];
   }
   if (action === 'image' || action === 'file' || action === 'forward') {
+    if (args.length === 1 && args[0].trimStart().startsWith('{')) return [`qq-${action}`, JSON.parse(args[0])];
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: action !== 'forward' ? {
-      node: { type: 'string' }, 'image-segment': { type: 'string' }, part: { type: 'string' },
+      node: { type: 'string' }, 'image-segment': { type: 'string' }, part: { type: 'string' }, split: { type: 'string' },
     } : { offset: { type: 'string' }, limit: { type: 'string' } } });
     if (positionals.length !== 2) throw new Error(`Expected qq ${action} SEQUENCE SEGMENT`);
     const [sequence, segment] = positionals.map(Number);
     return [`qq-${action}`, { sequence, segment, node: optionalNumber(values.node), part: optionalNumber(values.part),
-      imageSegment: optionalNumber(values['image-segment']), offset: optionalNumber(values.offset), limit: optionalNumber(values.limit) }];
+      imageSegment: optionalNumber(values['image-segment']), split: values.split,
+      offset: optionalNumber(values.offset), limit: optionalNumber(values.limit) }];
   }
   if (action === 'recent' && args.length <= 1) return ['qq-recent', Number(args[0] ?? 10)];
   if ((action === 'voice' || action === 'transcribe' || action === 'provider-transcribe') && args.length === 2) {

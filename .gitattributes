@@ -1,0 +1,3 @@
+/scripts/upgrade.py text eol=lf
+/src/cli.ts text eol=lf
+/test/fixtures/dsh-web.mjs text eol=lf

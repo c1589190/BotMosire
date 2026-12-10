@@ -309,6 +309,7 @@ class Supervisor {
       case 'qq-transcribe': {
         if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         const query = command[1];
+        if ('group' in query) return this.worker('source').call('group-file', query);
         const message = await this.worker('inbox').call<BoardMessage>('qq-message', query.sequence);
         return this.worker('source').call(command[0].slice(3), { message, query });
       }
@@ -564,7 +565,9 @@ class Supervisor {
     }
     const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body, parts, recallOf: recall?.sequence });
     if (!intent.fresh) return intent.record;
-    let result: SendResult = { status: 'FAILED_BEFORE_SEND' };
+    let result: SendResult = {
+      status: 'FAILED_BEFORE_SEND', diagnostic: { stage: 'before-send', code: 'ONEBOT_SOURCE_NOT_READY' },
+    };
     if (source?.ready) {
       try {
         result = recall ? await source.call<SendResult>('recall', { target, id: recall.messageId }) :
@@ -572,7 +575,7 @@ class Supervisor {
           forward ? await source.call<SendResult>('send-forward', { target, ...forward }) :
             await source.call<SendResult>('send', { target, text: body, parts: wire });
       }
-      catch { result = { status: 'UNKNOWN' }; }
+      catch { result = { status: 'UNKNOWN', diagnostic: { stage: 'runtime', code: 'ONEBOT_SOURCE_RESULT_UNAVAILABLE' } }; }
     }
     return inbox.call('finish-send', { operation, result });
   }

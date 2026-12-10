@@ -7,6 +7,7 @@ import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
 import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
+import { executeTool, nativeToolName, nativeTools } from './mcp.js';
 import { controlDshModel, currentDshModel, type ModelAgent, type ModelLlm, type ModelRequest } from './dsh-model.js';
 
 type Session = ModelAgent['session'] & RecoverySession;
@@ -46,14 +47,27 @@ interface Context {
   sessions: { flush(session: Session): Promise<boolean> };
   sessionQuery: SessionQuery;
   llm: ModelLlm;
-  mcpManager: {
+  tools?: {
+    register(definition: {
+      name: string;
+      description: string;
+      parameters: unknown;
+      output: { schema: { type: 'string' }; render(args: unknown, text: string): { type: 'text'; text: string }[] };
+      execute(args: unknown): Promise<string>;
+    }, options?: { when: () => boolean }): () => void;
+  };
+  mcpManager?: {
     register(name: string, options: { transport: 'stdio'; command: string; args: string[] }): () => void;
     list(): { name: string; status?: { state?: string } }[];
   };
 }
 
 export const name = 'botmosire-bridge';
-export const inject = ['agents', 'agentPresets', 'sessions', 'sessionQuery', 'mcpManager', 'llm'];
+export const inject = {
+  agents: { required: true }, agentPresets: { required: true }, sessions: { required: true },
+  sessionQuery: { required: true }, llm: { required: true },
+  tools: { required: false }, mcpManager: { required: false },
+};
 
 function read<T>(path: string): T | undefined {
   try {
@@ -107,13 +121,41 @@ async function findEvidence(ctx: Context, sessionId: string, batchId: string, fl
   }
 }
 
-export function apply(ctx: Context, config: Config): void {
-  const inChannel = (file: string) => join(config.channel, file);
-  const captureContext = captureDshContext(ctx.sessionQuery, config.sessionId, inChannel(contextBatchFile));
-  const unregister = ctx.mcpManager.register('botmosire', {
+function registerBridgeTools(ctx: Context, config: Config) {
+  if (ctx.tools) {
+    const registry = ctx.tools;
+    const disposers: (() => void)[] = [];
+    const dispose = () => { for (const unregister of disposers.reverse()) unregister(); };
+    try {
+      for (const tool of nativeTools(config.dir)) {
+        disposers.push(registry.register({
+          name: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+          async execute(args) { return JSON.stringify(await executeTool(config.dir, tool.rawName, args, true)); },
+        }, tool.when && { when: tool.when }));
+      }
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+    return { transport: 'native' as const, state: () => 'connected', name: nativeToolName, dispose };
+  }
+  const manager = ctx.mcpManager;
+  if (!manager) throw new Error('BotMosire requires the DSH tool registry or MCP manager');
+  const dispose = manager.register('botmosire', {
     transport: 'stdio', command: process.execPath,
     args: [config.entry, '--data-dir', config.dir, '--mcp-stdio'],
   });
+  return { transport: 'mcp' as const, name: (raw: string) => 'mcp__botmosire__' + raw, dispose,
+    state: () => manager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown' };
+}
+
+export function apply(ctx: Context, config: Config): void {
+  const inChannel = (file: string) => join(config.channel, file);
+  const captureContext = captureDshContext(ctx.sessionQuery, config.sessionId, inChannel(contextBatchFile));
+  const tools = registerBridgeTools(ctx, config);
   let disposed = false;
   let contextError = false;
   let working = false;
@@ -154,7 +196,6 @@ export function apply(ctx: Context, config: Config): void {
       persistPause();
       console.warn(`BotMosire Inbox delivery paused after repeated Content Exists Risk: ${pause.batchId}`);
     }, next));
-  const mcpState = () => ctx.mcpManager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown';
   const nativePreset = (agent: Agent) => ctx.agentPresets.presetForSession(agent.session) ?? ctx.agentPresets.defaultId;
   const effectivePreset = (agent: Agent) => agent.ctx && ctx.agentPresets.composedPreset ?
     ctx.agentPresets.composedPreset(agent.ctx) : mountedPreset;
@@ -267,19 +308,19 @@ export function apply(ctx: Context, config: Config): void {
         progress = { id: offer.id, phase: 'expired' };
         return;
       }
-      if (offer.debug && mcpState() !== 'connected') return;
+      if (offer.debug && tools.state() !== 'connected') return;
       if (pendingPause || readInboxPause(config.dir)) return;
       if (agent.status === 'idle' && claim(path, config.intents, agent.session.seq)) {
         const text = offer.debug
           ? JSON.stringify({ source: 'debug', requestId: offer.debug.requestId, question: offer.messages[0].text,
-            instructions: 'Answer this operator question by calling the BotMosire MCP tool debug_reply with this requestId and your answer as text.' })
+            instructions: `Answer this operator question by calling ${tools.name('debug_reply')} with this requestId and your answer as text.` })
           : offer.low ? JSON.stringify({ source: 'inbox', priority: 'low', batchId: offer.id, ...offer.low,
-            instructions: 'Low-priority digest. Use inbox_panel with this batchId if you need to review individual entries.' })
+            instructions: `Low-priority digest. Use ${tools.name('inbox_panel')} with this batchId if you need to review individual entries.` })
           : offer.messages.map(event => JSON.stringify({ source: event.source, id: event.id, sequence: event.sequence, text: event.text,
             qq: event.qq && { account: event.qq.account, kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender,
               mentioned: event.qq.mentioned, replyId: event.qq.replyId,
               attachments: event.qq.segments.flatMap((entry, segment) =>
-                entry.type === 'image' || entry.type === 'forward' || entry.type === 'record' ? [{ segment, type: entry.type }] : []) } })).join('\n');
+                ['image', 'forward', 'record', 'file', 'video'].includes(entry.type) ? [{ segment, type: entry.type }] : []) } })).join('\n');
         agent.followup({
           id: `botmosire-${offer.id}`, role: 'user',
           content: [{ type: 'text', text }],
@@ -291,10 +332,14 @@ export function apply(ctx: Context, config: Config): void {
     } finally {
       working = false;
       if (!disposed) {
+        const toolsState = tools.state();
         writeJson(inChannel('report.json'), {
           generation: config.generation, sessionId: config.sessionId, time: Date.now(),
           ready: agent?.session.id === config.sessionId && !issue, busy: agent?.status === 'running',
-          mcp: mcpState(),
+          // Older runtime and upgrade readers use mcp as the tool-readiness field.
+          mcp: toolsState,
+          toolsTransport: tools.transport,
+          toolsReady: toolsState === 'connected',
           bridgeVersion: version,
           inboxRecovery: !!stopRecovery,
           inboxPausePending: pendingPause,
@@ -316,7 +361,7 @@ export function apply(ctx: Context, config: Config): void {
     disposed = true;
     clearInterval(timer);
     stopRecovery?.();
-    unregister();
+    tools.dispose();
     await resume?.dispose();
   });
   run();

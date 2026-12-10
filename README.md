@@ -50,7 +50,9 @@ npm run botmosire -- --data-dir .botmosire/web-runtime run \
   --dsh-home "$DSH_HOME" --dsh-session YOUR_SESSION_ID --dsh-port 3080
 ```
 
-托管进程会加载桥接插件，并用原生 MCP 管理器注册状态、取消和模拟来源工具。用同一个 `--data-dir` 执行 `mock publish EVENT_ID MESSAGE` 即可向绑定会话投递。需要查看是否仍在等待宿主证据时，运行 `status` 并查看 `processes.agent.report`。启动输出中的 Web 地址按 DSH 原生方式访问。
+托管进程加载桥接插件，通过 DSH 工具注册表提供 `bm_*`。恢复的会话和新会话使用相同名称，例如 `bm_harness_status`、`bm_qq_send` 和 `bm_debug_reply`。下文的独立 stdio MCP 名称可按同一规则使用，`bm_config` 已经带有前缀。较旧的宿主可经 MCP 管理器接入。
+
+用同一个 `--data-dir` 执行 `mock publish EVENT_ID MESSAGE` 可以向绑定会话投递。运行 `status` 查看 `processes.agent.report.toolsTransport` 和 `toolsReady`。启动输出中的 Web 地址按 DSH 原生方式访问。
 
 ## 向 Bot 提问调试
 
@@ -64,7 +66,7 @@ npm run botmosire -- --data-dir .botmosire/web-runtime debug get --wait check-in
 npm run botmosire -- --data-dir .botmosire/web-runtime debug list --limit 10
 ```
 
-调试问题经 Inbox 送入原会话。正在执行的回合结束后，队列优先处理调试提问。Agent 调用 `debug_reply(requestId, text)` 将答复写回本地。`debug get` 可查看 `PENDING`、`ANSWERED` 或 `EXPIRED`，即使托管进程已退出也能查询。提交结果不确定时，用同一个请求 ID、问题和时限重试。调试问题与答复保存在该实例的私有数据库中。
+调试问题经 Inbox 送入原会话。正在执行的回合结束后，队列优先处理调试提问。DSH Agent 调用 `bm_debug_reply`，传入 `requestId` 和 `text`，将答复写回本地。`debug get` 可查看 `PENDING`、`ANSWERED` 或 `EXPIRED`，即使托管进程已退出也能查询。提交结果不确定时，用同一个请求 ID、问题和时限重试。调试问题与答复保存在该实例的私有数据库中。
 
 ## 接入 QQ OneBot 11
 
@@ -93,14 +95,14 @@ npm run botmosire -- --data-dir .botmosire/web-runtime qq reply req-1 42 '收到
 
 私聊、群里点名以及群内引用该实例已确认发出的消息照常调度。新收到的普通群消息默认进入低优先级队列，一次等待两小时，并在一个简要批次里投递当时积压。新消息到达和托管进程重启都保留原截止时间。两轮低优先级注入之间至少间隔两小时。可用 `run --low-priority-interval SECONDS` 调整，或用 `off` 只留待手动查阅。改版前静默保存的消息仍可从历史查阅。
 
-Agent 用 MCP `qq_reply` 携带消息序号回复原会话。通过 `qq_send` 指定账号和目的会话，可以主动发送。两个工具均支持纯文本或有序消息段。引用使用被引用消息的本地序号，`at` 使用 QQ 号，图片使用运行 BotMosire 的机器上的绝对路径。
+DSH Agent 用 `bm_qq_reply` 携带消息序号回复原会话。通过 `bm_qq_send` 指定账号和目的会话，可以主动发送。两个工具均支持纯文本或有序消息段。引用使用被引用消息的本地序号，`at` 使用 QQ 号，图片使用运行 BotMosire 的机器上的绝对路径。
 
 ```bash
 botmosire --data-dir DIR qq message '{"operation":"picture-01","sequence":42,"parts":[{"type":"reply","value":"42"},{"type":"text","value":"这是配图"},{"type":"image","value":"/absolute/path/example.png"}]}'
 botmosire --data-dir DIR qq operation-status picture-01
 ```
 
-用 `qq_operation_status` 查询发送、撤回、上传或管理结果。重试同一个操作 ID 会返回原回执。`UNKNOWN` 表示服务回执缺失，需查证实际消息。撤回使用 `qq_recall` 与已确认出站消息的本地序号。转发使用 `qq_forward`，传入目标和消息序号列表。
+用 `bm_qq_operation_status` 按操作 ID 查询发送、撤回、上传或管理结果。回执保留上游 `retcode`、`diagnostic.message`、`diagnostic.wording` 及可用的动作、阶段和时间。会对易暴露凭据的内容做脱敏。上游仅返回 `1200` 时，具体原因仍需结合上游日志核对。`UNKNOWN` 表示无法确认是否已发送。用原操作 ID 查证，重复提交只返回已存回执。撤回使用 `bm_qq_recall` 与已确认出站消息的本地序号。转发使用 `bm_qq_forward`，传入目标和消息序号列表。
 
 `qq_source_status` 查询连接与账号，`qq_capabilities` 展示提供者版本、能力探针和已知动作的工具映射。`qq_contacts`、`qq_groups` 和 `qq_group_members` 返回可用于后续操作的目录；兼容入口 `qq_directories` 仍返回好友和群的数量。
 
@@ -129,7 +131,7 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
 
 `qq_events` 按本地序号列出 OneBot 通知和请求。对收到的好友或群请求，Agent 可用 `qq_request_decide` 按序号审批或拒绝。`qq_manage` 列出支持的账号、好友、群公告和群管理动作。
 
-### 打开 QQ 图片与合并转发
+### 打开 QQ 图片、合并转发和群文件
 
 用 Inbox 或历史里的消息序号和附件下标打开图片。附件、转发节点和节点中的图片段从 `0` 开始编号，长图分片从 `1` 开始。
 
@@ -137,12 +139,15 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
 node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT
 node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT --part 2
 node dist/cli.js --data-dir .botmosire/web-runtime qq forward SEQUENCE SEGMENT --limit 10
-node dist/cli.js --data-dir .botmosire/web-runtime qq image SEQUENCE SEGMENT --node INDEX --image-segment INDEX
+node dist/cli.js --data-dir .botmosire/web-runtime qq forward '{"sequence":42,"segment":0,"forwardPath":[{"node":2,"segment":1}]}'
+node dist/cli.js --data-dir .botmosire/web-runtime qq file '{"group":"10003","fileId":"FILE_ID"}'
 ```
 
-Agent 对应使用 `qq_media_view` 和 `qq_forward_view`，拿到图片 `path` 后用 DSH 的 `read_image` 打开。图片存入私有运行目录的 `media/`，分片需要 `ffmpeg` 和 `ffprobe`。支持 OneBot 返回图片数据或 QQ CDN 下载地址。跨机器部署时，provider 返回的本地文件路径无法直接打开。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)
+在 DSH 中用 `bm_qq_forward_view` 查看转发，条目中的 `attachments[].ref` 可以原样传给工具。子转发传回 `bm_qq_forward_view`，图片传给 `bm_qq_media_view`，文件和视频传给 `bm_qq_file_view`。子转发支持最多四层路径。直接用消息序号打开群文件时，BotMosire 会按消息中的群号和文件 ID 向 OneBot 取下载地址。也可以传入目录项的 `ref` 或直接传 `group` 和 `fileId`，有多个 QQ 账号时再传 `account`。每个文件或视频最多 8 MiB。
 
-用 `qq_file_view` 取回 OneBot 提供下载内容的文件或视频，支持合并转发中的附件位置。`qq_upload_file` 把本地文件上传到私聊或群文件目录。群文件和相册可通过目录工具查看，部分改动通过 `qq_manage` 执行。`qq_provider_transcribe` 调用提供者的单语音消息转写。
+图片保存在私有运行目录的 `media/`。安装 `ffmpeg` 和 `ffprobe` 后，高度超过 1600 像素且高于宽度的图片默认附带已生成的 `partPaths`，可以按顺序交给 DSH 的 `read_image`。用原图的 `path` 可直接阅读，传 `split: "never"` 或 CLI 的 `--split never` 可跳过分片。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)
+
+`qq_upload_file` 把本地文件上传到私聊或群文件目录。群文件和相册可通过目录工具查看，部分改动通过 `qq_manage` 执行。`qq_provider_transcribe` 调用提供者的单语音消息转写。
 
 ### 读取和转写 QQ 语音
 

@@ -32,6 +32,9 @@ export interface Outbound {
   recallOf?: number;
   retcode?: number;
   forwardId?: string;
+  diagnostic?: SendResult['diagnostic'];
+  attemptedAt?: number;
+  finishedAt?: number;
 }
 
 export interface Batch {
@@ -133,7 +136,8 @@ export class Inbox {
       this.db.exec('ALTER TABLE qq_outbound ADD COLUMN message_sequence INTEGER REFERENCES messages(sequence)');
     }
     const outboundColumns = this.db.prepare('PRAGMA table_info(qq_outbound)').all();
-    for (const [column, type] of [['parts', 'TEXT'], ['recall_of', 'INTEGER'], ['retcode', 'INTEGER'], ['forward_id', 'TEXT']]) {
+    for (const [column, type] of [['parts', 'TEXT'], ['recall_of', 'INTEGER'], ['retcode', 'INTEGER'], ['forward_id', 'TEXT'],
+      ['diagnostic', 'TEXT'], ['attempted_at', 'INTEGER'], ['finished_at', 'INTEGER']]) {
       if (!outboundColumns.some(row => row.name === column)) this.db.exec(`ALTER TABLE qq_outbound ADD COLUMN ${column} ${type}`);
     }
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_by_qq_conversation ON messages (
@@ -142,7 +146,10 @@ export class Inbox {
     this.db.exec(`CREATE INDEX IF NOT EXISTS queued_messages_by_priority ON messages (priority, ready_at, sequence)
       WHERE batch_id IS NULL AND handled_at IS NULL AND notify = 1`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS queued_low_by_receipt ON messages (received_at) WHERE ${queuedLow}`);
-    this.db.exec("UPDATE qq_outbound SET status = 'UNKNOWN' WHERE status = 'PENDING'");
+    this.db.prepare(`UPDATE qq_outbound SET status = 'UNKNOWN',
+      diagnostic = CASE WHEN attempted_at IS NULL THEN NULL ELSE ? END,
+      finished_at = CASE WHEN attempted_at IS NULL THEN NULL ELSE ? END WHERE status = 'PENDING'`)
+      .run(JSON.stringify({ stage: 'runtime', code: 'QQ_RECEIPT_INTERRUPTED' } satisfies SendResult['diagnostic']), Date.now());
     const unindexed = this.db.prepare("SELECT operation FROM qq_outbound WHERE status = 'SENT' AND message_id IS NOT NULL AND message_sequence IS NULL ORDER BY rowid");
     for (const row of unindexed.all()) this.indexSent(this.outbound(String(row.operation)));
   }
@@ -423,9 +430,9 @@ export class Inbox {
     // A single text part has the same intent as the original text-only command.
     if (parts?.length === 1 && parts[0].type === 'text' && parts[0].data.text === text) parts = undefined;
     const packed = parts ? JSON.stringify(parts) : null;
-    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of)
-      VALUES (?, ?, ?, 'PENDING', ?, ?) ON CONFLICT (operation) DO NOTHING`)
-      .run(operation, key, text, packed, recallOf ?? null).changes;
+    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of, attempted_at)
+      VALUES (?, ?, ?, 'PENDING', ?, ?, ?) ON CONFLICT (operation) DO NOTHING`)
+      .run(operation, key, text, packed, recallOf ?? null, Date.now()).changes;
     const record = this.outbound(operation);
     if (JSON.stringify(record.target) !== key || record.text !== text || record.recallOf !== recallOf ||
         (record.parts ? JSON.stringify(record.parts) : null) !== packed) throw new Error('Operation ID already used for another send');
@@ -435,8 +442,10 @@ export class Inbox {
   finishSend(operation: string, result: SendResult): Outbound {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const updated = this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ?, retcode = ?, forward_id = ? WHERE operation = ? AND status = 'PENDING'`)
-        .run(result.status, result.messageId ?? null, result.retcode ?? null, result.forwardId ?? null, operation);
+      const updated = this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ?, retcode = ?, forward_id = ?,
+        diagnostic = ?, finished_at = ? WHERE operation = ? AND status = 'PENDING'`)
+        .run(result.status, result.messageId ?? null, result.retcode ?? null, result.forwardId ?? null,
+          result.diagnostic ? JSON.stringify(result.diagnostic) : null, Date.now(), operation);
       const record = this.outbound(operation);
       if (updated.changes && record.recallOf && record.status === 'RECALLED') {
         const message = readQqMessage(this.db, record.recallOf);
@@ -464,13 +473,16 @@ export class Inbox {
   }
 
   lookupSend(operation: string): Outbound | null {
-    const row = this.db.prepare('SELECT target, body, status, message_id, parts, recall_of, retcode, forward_id FROM qq_outbound WHERE operation = ?').get(operation);
+    const row = this.db.prepare('SELECT target, body, status, message_id, parts, recall_of, retcode, forward_id, diagnostic, attempted_at, finished_at FROM qq_outbound WHERE operation = ?').get(operation);
     if (!row) return null;
     return { operation, target: JSON.parse(String(row.target)) as QqTarget, text: String(row.body),
       status: row.status as Outbound['status'], messageId: row.message_id === null ? null : String(row.message_id),
       ...(typeof row.parts === 'string' ? { parts: JSON.parse(row.parts) as WireSegment[] } : {}),
       ...(typeof row.forward_id === 'string' ? { forwardId: row.forward_id } : {}),
       ...(typeof row.retcode === 'number' ? { retcode: row.retcode } : {}),
+      ...(typeof row.diagnostic === 'string' ? { diagnostic: JSON.parse(row.diagnostic) as SendResult['diagnostic'] } : {}),
+      ...(typeof row.attempted_at === 'number' ? { attemptedAt: row.attempted_at } : {}),
+      ...(typeof row.finished_at === 'number' ? { finishedAt: row.finished_at } : {}),
       ...(typeof row.recall_of === 'number' ? { recallOf: row.recall_of } : {}) };
   }
 

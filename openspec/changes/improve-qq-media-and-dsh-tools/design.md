@@ -1,0 +1,8 @@
+## Decisions
+
+- Keep the delivery status and the diagnostic evidence independent. Store action, stage, explicit provider status and retcode, bounded original message and wording, and elapsed time with an operation ID. Save attempt and settlement timestamps. An unknown delivery still returns its existing receipt on repeat calls.
+- Use the original message sequence and segment plus a bounded sequence of child-forward node and segment pairs. Return complete, copyable references from the listing. Keep the existing flat image indices as a compatibility field. Each component of a reference is resolved again through the authenticated source.
+- Read group files directly by group and provider file ID from the message or directory. Accept only validated QQ download origins, with a separate allowlist for QQ file transfers. Preserve provider diagnostics when resolution fails. Limit files to 8 MiB. For a caller-supplied group file ID, use the group-scoped path through download.
+- Keep the prior image result keys and add ordered part paths. Materialize the applicable parts in one bounded image operation by default. Compute the slicing plan from saved dimensions to support media cached by earlier releases.
+- Keep the standalone MCP catalog and call dispatcher as the source for native DSH definitions. Register short names only through the native registry where it is available. The bridge exposes transport and tool readiness to the supervisor so debug delivery, maintenance and staged upgrade keep working with older bridge reports.
+- Validate using controlled OneBot reply fixtures and DSH Web with a synthetic model. Use the observed LLOneBot reply fields and download hosts as fixture inputs.
