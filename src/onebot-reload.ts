@@ -32,8 +32,8 @@ export class OneBotReload {
   private offered: { source: OneBot; events: SourceEvent[] }[] = [];
   private pending?: { plan: { source: OneBot; config: OneBotConfig }[]; created: OneBot[] };
 
-  constructor(configs: OneBotConfig[]) {
-    this.active = configs.map(config => new OneBot(config));
+  constructor(configs: OneBotConfig[], private readonly debugAllowed?: (account: string, user: string) => boolean) {
+    this.active = configs.map(config => new OneBot(config, this.debugAllowed));
   }
 
   async prepare(configs: OneBotConfig[]): Promise<void> {
@@ -44,7 +44,7 @@ export class OneBotReload {
     try {
       for (const config of configs) {
         const retained = this.active.find(source => source.matchesConnection(config));
-        const source = retained ?? new OneBot(config);
+        const source = retained ?? new OneBot(config, this.debugAllowed);
         if (!retained) created.push(source);
         plan.push({ source, config });
       }
@@ -91,8 +91,14 @@ export class OneBotReload {
   }
 
   confirm(count: unknown): void {
-    if (count !== this.offered.reduce((sum, item) => sum + item.events.length, 0)) throw new Error('OneBot event batch mismatch');
-    for (const item of this.offered) item.source.confirm(item.events.length);
+    const total = this.offered.reduce((sum, item) => sum + item.events.length, 0);
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > total) throw new Error('OneBot event batch mismatch');
+    let remaining = count;
+    for (const item of this.offered) {
+      const accepted = Math.min(item.events.length, remaining);
+      item.source.confirm(accepted);
+      remaining -= accepted;
+    }
     this.offered = [];
     this.retired = this.retired.filter(source => source.status().buffered > 0);
   }

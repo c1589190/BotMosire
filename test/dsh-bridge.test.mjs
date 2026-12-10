@@ -181,6 +181,15 @@ test('DSH registers and disposes one native BotMosire catalog with the shared di
     assert.equal(report.toolsTransport, 'native');
     assert.equal(report.toolsReady, true);
     assert.equal(report.mcp, 'connected');
+    const catalog = join(dir, 'plugin-tools.json');
+    writeFileSync(catalog, JSON.stringify({ revision: 'test-1', tools: [{
+      name: 'plugin_fixture_check', description: 'Check fixture', inputSchema: status.parameters,
+    }] }));
+    await delay(260);
+    assert.ok(tools.has('bm_plugin_fixture_check'));
+    writeFileSync(catalog, JSON.stringify({ revision: 'test-2', tools: [] }));
+    await delay(260);
+    assert.ok(!tools.has('bm_plugin_fixture_check'));
     await dispose();
     dispose = undefined;
     assert.equal(tools.size, 0);

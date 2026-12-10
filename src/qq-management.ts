@@ -4,7 +4,7 @@ import { checkId, checkOperation } from './qq-outbound.js';
 const fieldTypes = {
   group_id: 'id', user_id: 'id', duration: 'seconds', category_id: 'number', mask: 'number', status: 'number', ext_status: 'number', battery_status: 'number', enable: 'boolean', reject_add_request: 'boolean',
   is_dismiss: 'boolean', card: 'text', group_name: 'text', special_title: 'text', remark: 'text', times: 'likes',
-  nickname: 'text', personal_note: 'text', name: 'text', file_id: 'text', folder_id: 'text', new_name: 'text',
+  file: 'text', nickname: 'text', personal_note: 'text', name: 'text', file_id: 'text', folder_id: 'text', new_name: 'text',
   parent_directory: 'text', target_directory: 'text', current_parent_directory: 'text', new_folder_name: 'text',
   album_id: 'text', desc: 'text', content: 'text', notice_id: 'text',
 } as const;
@@ -38,6 +38,7 @@ export const managementActions = {
   set_friend_category: { required: ['user_id', 'category_id'] },
   set_group_msg_mask: { required: ['group_id', 'mask'] },
   set_online_status: { required: ['status', 'ext_status', 'battery_status'] },
+  set_qq_avatar: { required: ['file'] },
   set_qq_profile: { required: [], optional: ['nickname', 'personal_note'] },
 } as const satisfies Record<string, { required: readonly (keyof typeof fieldTypes)[]; optional?: readonly (keyof typeof fieldTypes)[] }>;
 

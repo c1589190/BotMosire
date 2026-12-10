@@ -13,6 +13,7 @@ import { Notebook, type MemoryRequest } from './memory.js';
 import type { BoardMessage, BoardQuery, HistoryQuery } from './message-board.js';
 import { readOneBotAccounts, type OneBot, type OneBotConfig, type QqTarget, type SendResult } from './onebot.js';
 import { OneBotReload } from './onebot-reload.js';
+import { sourceDebugAllowed } from './qq-debug.js';
 import { readConfig } from './runtime-config.js';
 
 export const roles = ['inbox', 'source', 'agent'] as const;
@@ -24,7 +25,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   let memory: ReturnType<typeof openMemory> | undefined;
   let agentBatch: Batch | null = null;
   const onebot = role === 'source' ? new OneBotReload(readConfig<OneBotConfig[] | null>(dir, 'onebot')?.settings ??
-    (sessionId ? readOneBotAccounts(sessionId) : [])) : undefined;
+    (sessionId ? readOneBotAccounts(sessionId) : []), (account, user) => sourceDebugAllowed(dir, account, user)) : undefined;
 
   function selectSource(account?: string): OneBot {
     const sources = onebot!.active;
@@ -164,8 +165,8 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
           return selectSource(target.account).recall(target, id);
         }
         if (action === 'send') {
-          const request = payload as { target: QqTarget; text: string; parts?: WireSegment[] };
-          return selectSource(request.target.account).send(request.target, request.parts ?? request.text);
+          const request = payload as { target: QqTarget; text: string; parts?: WireSegment[]; debug?: boolean };
+          return selectSource(request.target.account).send(request.target, request.parts ?? request.text, request.debug);
         }
       }
       if (action === 'event') return { ...(payload as Pick<SourceEvent, 'id' | 'text'>), source: 'mock' };

@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { readStatus, submit, validateCommand } from './control.js';
+import { readMetrics } from './runtime-metrics.js';
 import { runDebug } from './debug-cli.js';
 import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
@@ -16,7 +17,8 @@ const help = `
 botmosire --version
 botmosire [--data-dir DIR] run [--manual-agent]
 botmosire [--data-dir DIR] run --dsh-session ID [--dsh-home DIR] [--dsh-profile NAME] [--dsh-port PORT]
-botmosire [--data-dir DIR] status
+botmosire [--data-dir DIR] status | metrics [SAMPLES]
+botmosire [--data-dir DIR] plugins list | load JSON|@FILE | reload ID|JSON|@FILE | unload ID
 botmosire [--data-dir DIR] config get|describe|reset SCOPE [REVISION]
 botmosire [--data-dir DIR] config update SCOPE JSON|@FILE [REVISION]
 botmosire [--data-dir DIR] harness restart [REQUEST_ID] | operation OPERATION_ID
@@ -168,8 +170,27 @@ async function main(args: string[]): Promise<void> {
     await serveMcp(dir);
     return;
   }
+  if (action === 'metrics' && args.length <= 2) {
+    const limit = Number(arg ?? 12);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 120) throw new Error('Expected 1 to 120 metrics samples');
+    console.log(JSON.stringify(readMetrics(dir, limit), null, 2));
+    return;
+  }
   if (action === 'status' && args.length === 1) {
     console.log(JSON.stringify(readStatus(dir), null, 2));
+    return;
+  }
+  if (action === 'plugins') {
+    const [, operation, body] = args;
+    let request: unknown;
+    if (operation === 'list' && args.length === 2) request = { action: operation };
+    else if ((operation === 'reload' || operation === 'unload') && body && args.length === 3 && /^[a-z][a-z0-9-]*$/.test(body)) {
+      request = { action: operation, id: body };
+    } else if ((operation === 'load' || operation === 'reload') && body && args.length === 3) {
+      const json = JSON.parse(body.startsWith('@') ? readFileSync(body.slice(1), 'utf8') : body);
+      request = { ...json, action: operation };
+    } else throw new Error('Expected plugins list, load, reload or unload');
+    console.log(JSON.stringify(await submit(dir, validateCommand(['plugins', request])), null, 2));
     return;
   }
   if (action === 'config') {

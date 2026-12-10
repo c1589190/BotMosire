@@ -43,6 +43,7 @@ export interface DshReport {
 }
 
 export const leaseMs = 30000;
+const bridgeRecoveryMs = 60000;
 
 export class DshRuntime {
   private child?: ChildProcess;
@@ -56,6 +57,14 @@ export class DshRuntime {
   private exit: { code: number | null; signal: string | null } | null = null;
   private activeBridge?: { path: string; version: string };
   private modelPending = false;
+  private lastBridgeAt = 0;
+  private recovering?: Promise<void>;
+  private recoveryCount = 0;
+  private recoveryRetryAt = 0;
+  private recoveryError?: string;
+  starts = 0;
+
+  get pid(): number | null { return this.child?.pid ?? null; }
 
   constructor(private readonly dir: string, private options: DshOptions, private readonly entry: string) {}
 
@@ -105,12 +114,25 @@ export class DshRuntime {
     }
   }
 
-  tick(): void {
-    if (!this.child && !this.stopping && Date.now() >= this.retryAt) this.start();
-    if (this.channel && Date.now() >= this.nextLease) {
-      writeJson(join(this.channel, 'lease.json'), { time: Date.now() });
-      this.nextLease = Date.now() + 1000;
+  tick(allowRecovery = true, now = Date.now()): void {
+    if (!this.child && !this.stopping && !this.recovering && now >= this.retryAt) this.start();
+    if (this.channel && now >= this.nextLease) {
+      writeJson(join(this.channel, 'lease.json'), { time: now });
+      this.nextLease = now + 1000;
     }
+    const child = this.child;
+    if (!child || this.stopping) return;
+    if (this.report(now)) {
+      this.lastBridgeAt = now;
+      this.recoveryError = undefined;
+      return;
+    }
+    if (!allowRecovery || this.recovering || now < this.recoveryRetryAt || now - this.lastBridgeAt < bridgeRecoveryMs) return;
+    this.recoveryCount++;
+    this.recoveryRetryAt = now + Math.min(300000, bridgeRecoveryMs * this.recoveryCount);
+    this.recovering = this.stopProcessGroup(child)
+      .catch(error => { this.recoveryError = error instanceof Error ? error.message : String(error); })
+      .finally(() => { this.recovering = undefined; });
   }
 
   private start(): void {
@@ -137,6 +159,8 @@ export class DshRuntime {
       detached: true,
     });
     this.child = child;
+    this.starts++;
+    this.lastBridgeAt = Date.now();
     this.activeBridge = bridge;
     this.channel = channel;
     this.generation = generation;
@@ -153,12 +177,12 @@ export class DshRuntime {
     child.once('error', error => console.error(`DSH launch failed: ${error.message}`));
   }
 
-  report(): DshReport | null {
+  report(now = Date.now()): DshReport | null {
     if (!this.channel) return null;
     try {
       const status = JSON.parse(readFileSync(join(this.channel, 'report.json'), 'utf8')) as DshReport;
       return status.generation === this.generation && status.sessionId === this.options.sessionId &&
-        Date.now() - status.time < 5000 ? status : null;
+        now - status.time < 5000 ? status : null;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
@@ -168,7 +192,8 @@ export class DshRuntime {
   status() {
     const report = this.report();
     return { pid: this.child?.pid ?? null, generation: this.generation ?? null, ready: report?.ready === true, report,
-      bridge: this.activeBridge ?? null, lastExit: this.exit };
+      bridge: this.activeBridge ?? null, lastExit: this.exit,
+      recovery: { count: this.recoveryCount, active: !!this.recovering, error: this.recoveryError } };
   }
 
   deliveryStatus(report = this.report()) {
@@ -252,8 +277,12 @@ export class DshRuntime {
 
   async stop(): Promise<void> {
     this.stopping = true;
-    const child = this.child;
-    if (!child?.pid) return;
+    await this.recovering;
+    if (this.child) await this.stopProcessGroup(this.child);
+  }
+
+  private async stopProcessGroup(child: ChildProcess): Promise<void> {
+    if (!child.pid) return;
     const group = child.pid;
     for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
       try {

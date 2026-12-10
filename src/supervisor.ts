@@ -2,7 +2,8 @@ import { messageEffects } from './qq-management.js';
 import type { QqSignal } from './qq-events.js';
 import type { ManagementCommand, ProviderMessageEffect, ProviderUpload, RequestDecision } from './qq-management.js';
 import { encodeLocalFile, prepareParts, type WireSegment } from './qq-outbound.js';
-import { randomUUID } from 'node:crypto';
+import { debugSettings, isQqDebug, renderQqDebug, trustedDebug, type DebugSettings } from './qq-debug.js';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,6 +23,10 @@ import {
 } from './runtime-config.js';
 import { readMaintenance, type Maintenance } from './upgrade.js';
 import { version } from './version.js';
+import { Plugins } from './plugins.js';
+import { pluginPublication, type PluginSpec } from './plugin-api.js';
+import { qqToolCommand } from './mcp.js';
+import { RuntimeMetrics } from './runtime-metrics.js';
 import { roles, type Role } from './worker.js';
 
 function describe(error: unknown): string {
@@ -31,6 +36,9 @@ function describe(error: unknown): string {
 class Supervisor {
   private readonly instance = randomUUID();
   private readonly channel: string;
+  private readonly metrics: RuntimeMetrics;
+  private readonly plugins: Plugins;
+  private readonly starts = new Map<Role, number>();
   private readonly workers = new Map<Role, WorkerProcess>();
   private readonly retryAt = new Map<Role, number>();
   private readonly failures = new Map<Role, number>();
@@ -55,11 +63,15 @@ class Supervisor {
   private inboxConfig?: SavedConfig<InboxSettings | null>;
   private sourceConfig?: SavedConfig<OneBotConfig[] | null>;
   private sourceStartup: OneBotConfig[] = [];
+  private debugConfig?: SavedConfig<DebugSettings | null>;
+  private readonly debugReplies = new Map<string, Promise<void>>();
 
   constructor(private readonly dir: string, private readonly entry: string, private readonly manual: boolean,
     private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string,
     private readonly lowIntervalMs: number | null = defaultLowPriorityMs) {
     this.channel = join(dir, `control-${this.instance}`);
+    this.metrics = new RuntimeMetrics(dir, this.instance);
+    this.plugins = new Plugins(dir, this.instance, (plugin, method, value) => this.pluginCall(plugin, method, value));
     if (dshOptions) {
       this.dsh = new DshRuntime(dir, dshOptions, entry);
       this.dshOperations = new DshOperations(dir, this.dsh, id =>
@@ -75,6 +87,7 @@ class Supervisor {
     try {
       privateDirectory(this.channel);
       this.inboxConfig = readConfig(this.dir, 'inbox');
+      this.debugConfig = readConfig(this.dir, 'debug');
       this.sourceConfig = readConfig(this.dir, 'onebot');
       this.sourceStartup = this.onebotConfig ? readOneBotAccounts(this.onebotConfig) : [];
       this.dshOperations?.recoverInterrupted();
@@ -82,14 +95,22 @@ class Supervisor {
       if (launch) this.dsh?.setLaunchSettings(launch);
       process.once('SIGTERM', stop);
       process.once('SIGINT', stop);
+      this.metrics.initialize();
+      try { this.plugins.initialize(); }
+      catch (error) { this.lastError = describe(error); }
+      let pluginsStarted = false;
       this.saveStatus();
       while (!this.stopping) {
         try {
           this.maintenance = readMaintenance(this.dir);
           this.startWorkers();
+          if (!pluginsStarted && this.workers.get('inbox')?.ready) {
+            pluginsStarted = true;
+            void this.plugins.restore().catch(error => { this.lastError = describe(error); });
+          }
           await this.receiveCommands();
           if (!this.stopping) await this.pollOneBot();
-          if (!this.stopping && this.workers.get('inbox')?.ready) this.dsh?.tick();
+          if (!this.stopping && this.workers.get('inbox')?.ready) this.dsh?.tick(!this.maintenance);
           if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
           if (!this.stopping && this.dsh) await this.syncMemoryContext();
           const inbox = this.workers.get('inbox');
@@ -100,6 +121,7 @@ class Supervisor {
         } catch (error) {
           this.lastError = describe(error);
         }
+        this.sampleMetrics();
         this.saveStatus();
         await delay(this.lastError ? 150 : 60);
       }
@@ -107,6 +129,9 @@ class Supervisor {
       this.stopping = true;
       try {
         await this.dshOperations?.shutdown();
+        await this.metrics.drain();
+        await this.plugins.shutdown();
+        await Promise.allSettled(this.debugReplies.values());
         const stops = await Promise.allSettled([this.dsh?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
         await Promise.allSettled(this.configurationWork);
         if (stops.some(stop => stop.status === 'rejected')) throw new Error('Could not stop all workers');
@@ -136,6 +161,7 @@ class Supervisor {
       }, role === 'inbox' ? this.dshOptions?.sessionId : role === 'source' ? this.onebotConfig : undefined,
       role === 'inbox' ? this.effectiveLowInterval : undefined);
       this.workers.set(role, worker);
+      this.starts.set(role, (this.starts.get(role) ?? 0) + 1);
     }
   }
 
@@ -178,7 +204,7 @@ class Supervisor {
     const accepted = await agent.call<{ batchId: string }>('offer', batch);
     if (accepted.batchId !== batch.id) throw new Error('Agent accepted a different batch');
     if (this.workers.get('agent') !== agent) return;
-    await inbox.call('accept', batch.id);
+    await this.acceptBatch(inbox, batch);
     if (this.workers.get('agent') !== agent) return;
     this.current = { id: batch.id, generation: agent.generation };
     if (!this.manual) await this.finishBatch();
@@ -193,7 +219,7 @@ class Supervisor {
     if (finished.batchId !== batch.id) throw new Error('Agent finished a different batch');
     this.current = null;
     this.needsOffer = true;
-    await inbox.call('finish', { id: batch.id, outcome: 'completed' });
+    await this.finishRecordedBatch(inbox, batch.id, 'completed');
     return batch.id;
   }
 
@@ -217,11 +243,11 @@ class Supervisor {
     if (!evidence || evidence.id !== batch.id || evidence.phase === 'uncertain') return;
     if (evidence.phase !== 'expired') {
       if (!this.current || this.current.generation !== report.generation) {
-        await inbox.call('accept', batch.id);
+        await this.acceptBatch(inbox, batch);
         this.current = { id: batch.id, generation: report.generation };
       }
       if (evidence.phase === 'accepted') return;
-      await inbox.call('finish', { id: batch.id, outcome: evidence.outcome ?? 'unknown' });
+      await this.finishRecordedBatch(inbox, batch.id, evidence.outcome ?? 'unknown');
     } else {
       await inbox.call('skip-expired-debug', batch.id);
     }
@@ -231,8 +257,28 @@ class Supervisor {
     this.needsOffer = true;
   }
 
+  private async acceptBatch(inbox: WorkerProcess, batch: Batch) {
+    const queued = await inbox.call<number | null>('accept', batch.id);
+    this.metrics.record(batch.low ? 'lowQueue' : 'queue', queued);
+  }
+
+  private async finishRecordedBatch(inbox: WorkerProcess, id: string, outcome: string) {
+    const elapsed = await inbox.call<number | null>('finish', { id, outcome });
+    this.metrics.record('turn', elapsed);
+  }
+
+  private async ingest(event: SourceEvent, inbox = this.worker('inbox')) {
+    const started = performance.now();
+    const receipt = await inbox.call<{ sequence: number; duplicate: boolean }>('ingest', event);
+    if (!receipt.duplicate) this.metrics.record('ingest', performance.now() - started);
+    this.needsOffer = true;
+    return receipt;
+  }
+
   private async execute(command: Command): Promise<unknown> {
     switch (command[0]) {
+      case 'plugins': return this.plugins.control(command[1]);
+      case 'plugin-call': return this.plugins.call(command[1], command[2]);
       case 'runtime-config': return this.configure(command[1]);
       case 'dsh-model':
         if (!this.dsh) throw new Error('DSH Web is not configured');
@@ -264,9 +310,7 @@ class Supervisor {
       case 'publish': {
         const [, id, text] = command;
         const event = await this.worker('source').call<SourceEvent>('event', { id, text });
-        const receipt = await this.worker('inbox').call('ingest', event);
-        this.needsOffer = true;
-        return receipt;
+        return this.ingest(event);
       }
       case 'tool':
         return this.worker('source').call('tool', command[1]);
@@ -373,6 +417,12 @@ class Supervisor {
         const peer = String(params.group_id ?? params.user_id ?? account ?? '');
         const target = await this.selectTarget(operation, kind, peer, account);
         if (!target.peer) target.peer = target.account;
+        if (action === 'set_qq_avatar') {
+          const file = await encodeLocalFile(String(params.file));
+          return this.sendQq(operation, target, '[set_qq_avatar]', [
+            { type: 'operation', data: { action, sha256: file.sha256, size: file.size } },
+          ], { management: { ...request, params: { file: file.payload } } });
+        }
         return this.sendQq(operation, target, '[' + action + ']', [{ type: 'operation', data: { action, params } }],
           { management: request });
       }
@@ -451,6 +501,17 @@ class Supervisor {
   private async configure(request: ConfigRequest): Promise<unknown> {
     const { action, scope, patch, expectedRevision } = request;
     if (action === 'describe') return { scope, fields: configFields[scope] };
+    if (scope === 'debug') {
+      const revision = this.debugConfig?.revision ?? 'startup';
+      if (action !== 'get') {
+        if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error('Configuration revision changed; read the scope again');
+        const next = { revision: randomUUID(), settings: patch ? debugSettings(patch) : null };
+        saveConfig(this.dir, scope, next);
+        this.debugConfig = next;
+      }
+      return { scope, revision: this.debugConfig?.revision ?? revision,
+        settings: this.debugConfig?.settings ?? { trustedUsers: [] }, applying: false };
+    }
     if (scope === 'dsh') return this.configureDsh(request);
     const inbox = scope === 'inbox';
     const current = inbox ? this.inboxConfig : this.sourceConfig;
@@ -530,10 +591,63 @@ class Supervisor {
     this.sourceStatus = source?.ready ? await source.call<ReturnType<OneBot['status']>>('status') : null;
     if (!source?.ready || !inbox?.ready || !this.sourceStatus?.buffered) return;
     const events = await source.call<SourceEvent[]>('events');
-    for (const event of events) await inbox.call('ingest', event);
-    if (events.length) {
-      this.needsOffer = true;
-      await source.call('confirm-events', events.length);
+    let accepted = 0;
+    for (const event of events) {
+      if (event.qq && isQqDebug(event.qq)) {
+        if (!this.scheduleDebug(event.qq)) break;
+        accepted++;
+        continue;
+      }
+      const receipt = await this.ingest(event, inbox);
+      accepted++;
+      if (!receipt.duplicate) {
+        const signal = event.signal && { ...event.signal, flag: undefined };
+        this.plugins.emit({ ...event, signal, sequence: receipt.sequence });
+      }
+    }
+    if (accepted) await source.call('confirm-events', accepted);
+  }
+
+  private scheduleDebug(message: NonNullable<SourceEvent['qq']>): boolean {
+    const { account, peer, sender, messageId } = message;
+    if (!trustedDebug(this.debugConfig?.settings, account, sender)) return true;
+    const operation = 'debug:' + createHash('sha256').update(JSON.stringify([account, peer, messageId])).digest('hex');
+    if (this.debugReplies.has(operation)) return true;
+    if (this.debugReplies.size >= 8) return false;
+    const reply = this.replyDebug(operation, { account, kind: 'private', peer })
+      .catch(error => { this.lastError = describe(error); })
+      .finally(() => { this.debugReplies.delete(operation); });
+    this.debugReplies.set(operation, reply);
+    return true;
+  }
+
+  private async replyDebug(operation: string, target: QqTarget) {
+    if (await this.worker('inbox').call('lookup-send', operation)) return;
+    if (!trustedDebug(this.debugConfig?.settings, target.account, target.peer)) return;
+    const source = this.sourceStatus as (ReturnType<OneBot['status']> & { accounts?: ReturnType<OneBot['status']>[] }) | null;
+    const selected = source?.accounts?.find(account => account.account === target.account) ?? source;
+    const text = renderQqDebug({ version, uptimeSeconds: process.uptime(), dsh: this.dsh?.status(),
+      sourceReady: selected?.ready === true, queued: this.inboxStatus?.queued,
+      paused: this.dsh?.deliveryStatus().state === 'paused', metrics: this.metrics.current() });
+    await this.sendQq(operation, target, text, undefined, { debug: true });
+  }
+
+  private async pluginCall(plugin: PluginSpec, method: string, value: unknown): Promise<unknown> {
+    switch (method) {
+      case 'inbox.publish': {
+        const { id, text, channel, delivery } = pluginPublication(value);
+        const source = 'plugin:' + plugin.id + (channel ? ':' + channel : '');
+        return this.ingest({ source, id, text, wake: delivery === 'wake', priority: delivery === 'digest' ? 'low' : undefined });
+      }
+      case 'inbox.status': return this.worker('inbox').call('status');
+      case 'inbox.panel': return this.execute(validateCommand(['inbox-panel', value]));
+      case 'inbox.ack': return this.execute(validateCommand(['inbox-ack', value]));
+      case 'onebot.call': {
+        const { name, args } = value as { name: string; args: unknown };
+        if (typeof name !== 'string') throw new Error('Expected QQ tool name');
+        return this.execute(qqToolCommand(name, args));
+      }
+      default: throw new Error('Unknown plugin API method');
     }
   }
 
@@ -547,6 +661,7 @@ class Supervisor {
 
   private async sendQq(operation: string, target: QqTarget, body: string, parts?: WireSegment[], dispatch?: {
     wire?: WireSegment[];
+    debug?: boolean;
     recall?: { sequence: number; messageId: string };
     forward?: { ids: string[]; merged: boolean };
     management?: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect;
@@ -569,13 +684,15 @@ class Supervisor {
       status: 'FAILED_BEFORE_SEND', diagnostic: { stage: 'before-send', code: 'ONEBOT_SOURCE_NOT_READY' },
     };
     if (source?.ready) {
+      const started = performance.now();
       try {
         result = recall ? await source.call<SendResult>('recall', { target, id: recall.messageId }) :
           management ? await source.call<SendResult>('manage', { target, request: management }) :
           forward ? await source.call<SendResult>('send-forward', { target, ...forward }) :
-            await source.call<SendResult>('send', { target, text: body, parts: wire });
+            await source.call<SendResult>('send', { target, text: body, parts: wire, debug: dispatch?.debug });
       }
       catch { result = { status: 'UNKNOWN', diagnostic: { stage: 'runtime', code: 'ONEBOT_SOURCE_RESULT_UNAVAILABLE' } }; }
+      this.metrics.record('onebotWrite', performance.now() - started);
     }
     return inbox.call('finish-send', { operation, result });
   }
@@ -595,7 +712,7 @@ class Supervisor {
       rmSync(path, { force: true });
       try {
         const command = validateCommand(JSON.parse(raw));
-        if (command[0] === 'runtime-config' || command[0] === 'dsh-model') {
+        if (command[0] === 'runtime-config' || command[0] === 'dsh-model' || command[0] === 'plugins' || command[0] === 'plugin-call') {
           if (this.configurationWork.size >= 8) throw new Error('Configuration control is busy');
           const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
           this.configurationWork.add(operation);
@@ -625,6 +742,20 @@ class Supervisor {
     if (!this.stopping) writeJson(join(this.channel, name.replace(/\.request$/, '.response')), reply);
   }
 
+  private sampleMetrics(): void {
+    const roots: Record<string, number | null> = { supervisor: process.pid };
+    const restarts: Record<string, number> = {};
+    for (const role of roles) {
+      roots[role] = this.workers.get(role)?.child.pid ?? null;
+      restarts[role] = Math.max(0, (this.starts.get(role) ?? 0) - 1);
+    }
+    if (this.dsh) {
+      roots.agent = this.dsh.pid;
+      restarts.agent = Math.max(0, this.dsh.starts - 1);
+    }
+    this.metrics.tick(roots, restarts, this.inboxStatus?.queued);
+  }
+
   private saveStatus(): void {
     const processes = Object.fromEntries(roles.map(role => {
       const worker = this.workers.get(role);
@@ -639,6 +770,8 @@ class Supervisor {
       state: this.stopping ? 'stopped' : 'running',
       pid: process.pid,
       processes,
+      metrics: this.metrics.current(),
+      plugins: this.plugins.status(),
       agentEnabled: this.agentEnabled,
       agentRun: this.current,
       inbox: this.inboxStatus,

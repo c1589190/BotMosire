@@ -273,29 +273,36 @@ export class Inbox {
     }
   }
 
-  accept(id: string): void {
+  accept(id: string): number | null {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const row = this.db.prepare('SELECT accepted_at, priority FROM batches WHERE id = ?').get(id);
       if (!row) throw new Error('Unknown batch');
+      let queued: number | null = null;
       if (row.accepted_at === null) {
         const now = Date.now();
         this.db.prepare('UPDATE batches SET accepted_at = ? WHERE id = ?').run(new Date(now).toISOString(), id);
         if (row.priority === 'low') recordLowTurn(this.db, now);
+        const first = this.db.prepare('SELECT MIN(received_at) AS first FROM messages WHERE batch_id = ?').get(id)?.first;
+        if (typeof first === 'number' && first > 0) queued = now - first;
       }
       this.db.exec('COMMIT');
+      return queued;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
   }
 
-  finish(id: string, outcome = 'completed'): void {
+  finish(id: string, outcome = 'completed'): number | null {
+    const previous = this.db.prepare('SELECT accepted_at, finished_at FROM batches WHERE id = ?').get(id);
+    const now = Date.now();
     const row = this.db.prepare(`
       UPDATE batches SET outcome = CASE WHEN finished_at IS NULL THEN ? ELSE outcome END,
         finished_at = COALESCE(finished_at, ?) WHERE id = ? AND accepted_at IS NOT NULL
-    `).run(outcome, new Date().toISOString(), id);
+    `).run(outcome, new Date(now).toISOString(), id);
     if (!row.changes) throw new Error('Batch has not been accepted');
+    return previous?.finished_at === null && typeof previous.accepted_at === 'string' ? now - Date.parse(previous.accepted_at) : null;
   }
 
   skipExpiredDebug(id: string): void {

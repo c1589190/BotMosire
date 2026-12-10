@@ -66,7 +66,11 @@
 
 - [x] **移植 bma3 的记忆工具。** Agent 按需写入和检索独立记事本。DSH 桥维护有界的会话副本。通过同结构的 SQLite 快照承接旧笔记、权重、来源和会话摘录。[实现与验收](../openspec/changes/port-bma3-memory/tasks.md)
 
+## v0.1.8 运行监控与插件接口
+
+- 运维与可信 QQ 状态命令、Node 插件接口、Inbox HTTP 插件、账号头像和故障恢复的实现及本机验收见 [OpenSpec 任务](../openspec/changes/runtime-observability-and-plugins/tasks.md)。
+- 生产实机与长跑持续记录连通性、资源和延时。QQ 空间发布暂缓。
+
 ## 待验证的功能企划
 
-- **BM 扩展接口。** 评估受管进程注册工具、订阅事件和复用 OneBot 连接的最小接口，比较自有接口与直接使用 DSH 插件或 MCP 的维护成本。
 - **Xvfb 与 OneBot 扩展原型。** 用 Xvfb 验证桌面工作区在会话和插件重启后能否接续，用一个 Agent 自写的 OneBot 扩展验证事件订阅、动作调用和工具热更新。根据原型结果决定是否做通用插件管理、状态迁移和回滚。

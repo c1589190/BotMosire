@@ -68,6 +68,72 @@ npm run botmosire -- --data-dir .botmosire/web-runtime debug list --limit 10
 
 调试问题经 Inbox 送入原会话。正在执行的回合结束后，队列优先处理调试提问。DSH Agent 调用 `bm_debug_reply`，传入 `requestId` 和 `text`，将答复写回本地。`debug get` 可查看 `PENDING`、`ANSWERED` 或 `EXPIRED`，即使托管进程已退出也能查询。提交结果不确定时，用同一个请求 ID、问题和时限重试。调试问题与答复保存在该实例的私有数据库中。
 
+## 性能监控与 QQ 状态命令
+
+`botmosire status` 和 DSH 工具 `bm_harness_status` 带有最新监控快照。`botmosire metrics [SAMPLES]` 和 `bm_metrics` 可读取短期趋势。Linux 上每约五秒采一轮，保留最近 120 个样本。进程分为 BM、Inbox、来源和 Agent，采样覆盖各组的子进程。RSS 按进程相加，可能包含共享页。CPU 百分比以单核 100% 为单位。用 `timings` 查看落盘、排队、Agent 回合和 OneBot 出站耗时。低优先级排队单独统计。异机 LLBot 的连接状态从 OneBot 读取。
+
+给自己的 QQ 账号授予私聊 `/debug` 查询权限后，向 Bot 发送这条命令即可读取简报。DSH 停机也能查询。Agent 可通过 `bm_config` 的 `debug` 范围管理名单，CLI 使用同一配置。多个登录账号可分别使用 `{ "account": "10001", "user": "10002" }`。恢复默认设置会清空可信名单。
+
+```bash
+botmosire --data-dir DIR config update debug '{"trustedUsers":["10002"]}'
+botmosire --data-dir DIR config get debug
+botmosire --data-dir DIR metrics 12
+```
+
+整体服务故障由部署的 systemd 单元处理。Linux 可用 `Restart=on-failure` 和 `KillMode=mixed` 清理旧进程组并重启 BM。托管进程也会尝试恢复持续失联的 DSH 桥接。状态报告保持新鲜的长回合可以继续运行。[systemd 服务配置](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Restart=)
+
+## Node 插件与 Inbox HTTP
+
+本地插件是由实例所有者控制的 JavaScript 文件，在 BM 进程的 Worker 线程中以该用户身份运行。导出 `activate(ctx)`，可返回用于卸载的同步或异步释放函数。启用列表保存在当前实例内，CLI 可用 `plugins list` 检查。Agent 用 `bm_plugins` 查询和管理。动态工具在 DSH 中显示为 `bm_plugin_<插件名>_<工具名>`，插件名里的连接符会转换为下划线。
+
+```js
+export function activate(ctx) {
+  return ctx.tools.register({
+    name: 'notify',
+    description: 'Publish a notification to the Inbox.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' }, text: { type: 'string' } },
+      required: ['id', 'text'],
+    },
+  }, ({ id, text }) => ctx.inbox.publish({ id, text }));
+}
+```
+
+`ctx.inbox.publish()` 返回 `sequence` 和 `duplicate`。插件 ID 和可选 `channel` 共同确定事件来源，使用相同 `id` 重试会返回原回执。可用 `delivery` 选择 `wake`、`digest` 或 `record`。`ctx.inbox.status()`、`panel(query)` 和 `ack(selection)` 复用现有 Inbox 命令。`ctx.onebot.subscribe(handler)` 订阅已落盘的实时 QQ 事件，`ctx.onebot.call(name, args)` 调用已有的 `qq_*` 工具，包括查询和使用操作 ID 的出站动作。注册和订阅都会返回撤销函数。
+
+```bash
+botmosire --data-dir DIR plugins load '{"id":"sample","entry":"/absolute/path/notify.mjs"}'
+botmosire --data-dir DIR plugins reload sample
+botmosire --data-dir DIR plugins unload sample
+```
+
+HTTP 适配器是随包提供的插件入口 `inbox-http`。把以下配置保存为仅所有者可读的 `inbox-http.json`，为每个发布者设置单独的凭据。默认绑定回环，异机网页后端可经现有 HTTPS 反代访问。端口设为 `0` 时，可用 `plugins list` 读取实际地址。
+
+```json
+{
+  "id": "web",
+  "entry": "inbox-http",
+  "config": {
+    "host": "127.0.0.1",
+    "port": 3090,
+    "publishers": [
+      { "id": "feedback", "token": "REPLACE_WITH_A_RANDOM_PUBLISHER_TOKEN", "delivery": "wake" }
+    ]
+  }
+}
+```
+
+```bash
+botmosire --data-dir DIR plugins load @inbox-http.json
+curl --fail-with-body http://127.0.0.1:3090/v1/inbox/events \
+  -H "Authorization: Bearer ${BM_INBOX_TOKEN}" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"feedback-42","text":"网页收到一条新反馈"}'
+```
+
+HTTP 202 表示已落盘，HTTP 200 表示重复提交并返回原序号。HTTP 503 可用同一个事件 ID 重试。发布优先级由该凭据绑定的配置控制。卸载 HTTP 插件会关闭监听，已接受事件按 Inbox 策略投递。
+
 ## 接入 QQ OneBot 11
 
 在 OneBot 服务启用正向 WebSocket，选择同时提供事件和 action 的地址。创建仅所有者可读写的配置文件，例如 `chmod 600 .botmosire/onebot.json`。将下面的地址、账号和测试会话改成实际值，按服务配置填写 `token`。
@@ -105,6 +171,8 @@ botmosire --data-dir DIR qq operation-status picture-01
 用 `bm_qq_operation_status` 按操作 ID 查询发送、撤回、上传或管理结果。回执保留上游 `retcode`、`diagnostic.message`、`diagnostic.wording` 及可用的动作、阶段和时间。会对易暴露凭据的内容做脱敏。上游仅返回 `1200` 时，具体原因仍需结合上游日志核对。`UNKNOWN` 表示无法确认是否已发送。用原操作 ID 查证，重复提交只返回已存回执。撤回使用 `bm_qq_recall` 与已确认出站消息的本地序号。转发使用 `bm_qq_forward`，传入目标和消息序号列表。
 
 `qq_source_status` 查询连接与账号，`qq_capabilities` 展示提供者版本、能力探针和已知动作的工具映射。`qq_contacts`、`qq_groups` 和 `qq_group_members` 返回可用于后续操作的目录；兼容入口 `qq_directories` 仍返回好友和群的数量。
+
+更换 Bot 自己的 QQ 头像可用 `bm_qq_manage`，动作传 `set_qq_avatar`，`params.file` 传 BotMosire 所在机器上的图片绝对路径。BM 将图片内容交给 LLBot 并保存操作回执。
 
 真实私聊、群聊、DSH Web 和故障恢复的结果见 [OneBot 真机验收](docs/onebot-live-acceptance.md)。
 

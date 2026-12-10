@@ -1,3 +1,4 @@
+import { pluginRequest, pluginToolName, type PluginRequest } from './plugin-api.js';
 import { approvalFields, messageEffects, type MessageEffect, validateFileUpload, validateManagement, type FileUpload, type ManagementCommand } from './qq-management.js';
 import { validateQqRead, type QqRead } from './qq-directory.js';
 import { checkId, checkMessage, checkOperation, checkSequence, type MessageIntent } from './qq-outbound.js';
@@ -31,6 +32,8 @@ export interface OutboundForward {
 export interface VoiceQuery { sequence: number; segment: number }
 
 export type Command =
+  | ['plugins', PluginRequest]
+  | ['plugin-call', string, Record<string, unknown>]
   | ['memory', ...MemoryRequest]
   | ['runtime-config', ConfigRequest]
   | ['dsh-model', ModelRequest]
@@ -99,6 +102,9 @@ function indexes(value: unknown, max: number, count = 100): value is number[] | 
 export function validateCommand(value: unknown): Command {
   if (!Array.isArray(value)) throw new Error('Invalid command');
   const [action, id, body] = value;
+  if (action === 'plugins' && value.length === 2) return [action, pluginRequest(id)];
+  if (action === 'plugin-call' && value.length === 3 && typeof id === 'string' && pluginToolName.test(id) &&
+      body && typeof body === 'object' && !Array.isArray(body) && Buffer.byteLength(JSON.stringify(body)) <= 65536) return [action, id, body];
   if (action === 'runtime-config' && value.length === 2) return [action, configRequest(id)];
   if (action === 'dsh-model' && value.length === 2) return [action, modelRequest(id)];
   if (action === 'memory' && value.length === 3) return [action, ...validateMemory(id, body)];
@@ -263,7 +269,7 @@ export async function submit(dir: string, command: Command): Promise<unknown> {
   const response = join(channel, `${id}.response`);
   writeJson(request, command);
   try {
-    const timeout = command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
+    const timeout = command[0] === 'plugin-call' ? 95000 : command[0] === 'plugins' ? 35000 : command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
       command[0] === 'qq-forward' ? 25000 : command[0] === 'qq-read' || command[0] === 'qq-send-forward' || command[0] === 'qq-manage' || command[0] === 'qq-request-decide' || command[0] === 'qq-message-action' ? 18000 : 10000;
     const expires = Date.now() + timeout;
     while (Date.now() < expires) {

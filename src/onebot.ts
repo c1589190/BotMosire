@@ -1,3 +1,4 @@
+import { isQqDebug } from './qq-debug.js';
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { privateDirectory } from './local.js';
@@ -227,7 +228,7 @@ export class OneBot {
   private discovery?: ReturnType<OneBot['discover']>;
   private provider: { name: string; version: string; protocol?: string } | null = null;
 
-  constructor(config: OneBotConfig) {
+  constructor(config: OneBotConfig, private readonly debugAllowed = (_account: string, _user: string) => false) {
     this.config = config;
     this.connect();
   }
@@ -274,7 +275,9 @@ export class OneBot {
       const event = oneBotEvent(frame, this.account, this.config.settleMs) ?? qqSignal(frame, this.account);
       if (!event) return;
       this.observed++;
-      if (event.qq && !this.allows(event.qq)) return;
+      if (event.qq && isQqDebug(event.qq)) {
+        if (this.config.readOnly || !this.debugAllowed(event.qq.account, event.qq.sender)) return;
+      } else if (event.qq && !this.allows(event.qq)) return;
       if (event.signal) {
         const { group, user } = event.signal;
         const peer = group ?? user;
@@ -785,9 +788,12 @@ export class OneBot {
     }
   }
 
-  async send(target: QqTarget, content: string | WireSegment[]): Promise<SendResult> {
+  async send(target: QqTarget, content: string | WireSegment[], debug = false): Promise<SendResult> {
     const action = target.kind === 'group' ? 'send_group_msg' : 'send_private_msg';
-    const rejected = this.checkWrite(action, target);
+    if (debug && (target.kind !== 'private' || typeof content !== 'string' || !this.debugAllowed(target.account, target.peer))) {
+      return { status: 'FAILED_BEFORE_SEND', diagnostic: { action, stage: 'before-send', code: 'QQ_DEBUG_NOT_ALLOWED' } };
+    }
+    const rejected = this.checkWrite(action, target, debug);
     if (rejected) return rejected;
     return this.writeAction(action, {
       [target.kind === 'group' ? 'group_id' : 'user_id']: numericId(target.peer),
@@ -800,7 +806,7 @@ export class OneBot {
 
   async manage(target: QqTarget, request: ManagementCommand | RequestDecision | ProviderUpload | ProviderMessageEffect): Promise<SendResult> {
     const { action, params } = request;
-    const rejected = this.checkWrite(action, target, action === 'set_qq_profile' || action === 'set_online_status');
+    const rejected = this.checkWrite(action, target, action === 'set_qq_profile' || action === 'set_online_status' || action === 'set_qq_avatar');
     if (rejected) return rejected;
     const fields = Object.fromEntries(Object.entries(params).map(([field, value]) =>
       [field, (field === 'group_id' || field === 'user_id' || field === 'message_id') && typeof value === 'string' ? numericId(value) : value]));

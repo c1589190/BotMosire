@@ -2,7 +2,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { writeJson } from './local.js';
 
-export const configScopes = ['inbox', 'onebot', 'dsh'] as const;
+export const configScopes = ['inbox', 'onebot', 'dsh', 'debug'] as const;
 const maxConfigBytes = 512 * 1024;
 export type ConfigScope = typeof configScopes[number];
 export type ConfigObject = Record<string, unknown>;
@@ -26,6 +26,7 @@ export function configKeys(value: ConfigObject, allowed: readonly string[]): voi
 }
 
 export const configFields = {
+  debug: { trustedUsers: 'Live list of QQ user IDs or {account,user} pairs allowed to request private /debug status' },
   inbox: { lowPriorityIntervalSeconds: 'live; null disables automatic low-priority delivery' },
   onebot: { accounts: 'replace the account list; an empty list disables OneBot',
     peers: 'live; null allows all peers', readOnly: 'live', settleMs: 'live for subsequently received messages',

@@ -4,7 +4,10 @@ import { createInterface } from 'node:readline';
 import { maxForwardDepth, readStatus, submit, validateCommand } from './control.js';
 import { readDshOperation } from './dsh-operations.js';
 import { memoryRatings, memorySourceKinds, memoryTextLimit } from './memory.js';
+import { readPluginCatalog } from './plugins.js';
+import { pluginToolName } from './plugin-api.js';
 import { runUpgrade } from './upgrade.js';
+import { readMetrics } from './runtime-metrics.js';
 import { version } from './version.js';
 
 const positive = { type: 'integer', minimum: 1 };
@@ -27,9 +30,14 @@ const tools = [
   { name: 'mock_info', description: 'Query the simulated source' },
 ].map(tool => ({ ...tool, inputSchema: { type: 'object', properties: {} as Record<string, unknown>, additionalProperties: false, required: [] as string[] } }));
 tools.push(
+  { name: 'plugins', description: 'List, load, reload or unload a local BotMosire Node plugin. Built-in Inbox HTTP uses entry inbox-http.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['list', 'load', 'reload', 'unload'] },
+      id: string, entry: string, config: { type: 'object' } }, additionalProperties: false, required: ['action'] } },
+  { name: 'metrics', description: 'Read recent CPU, memory and pipeline timing samples for this BotMosire instance.',
+    inputSchema: { type: 'object', properties: { limit: { ...positive, maximum: 120 } }, additionalProperties: false, required: [] } },
   { name: 'bm_config', description: 'Describe, read, update, or reset BotMosire runtime settings. Get the scope before updating. DSH launch changes return an operation ID.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['describe', 'get', 'update', 'reset'] },
-      scope: { ...string, enum: ['inbox', 'onebot', 'dsh'] }, patch: { type: 'object' }, expectedRevision: string },
+      scope: { ...string, enum: ['inbox', 'onebot', 'dsh', 'debug'] }, patch: { type: 'object' }, expectedRevision: string },
       additionalProperties: false, required: ['action', 'scope'] } },
   { name: 'harness_model', description: 'Get, list, set, or restore the bound DSH session model. Set supplies a model with an optional provider or adjusts reasoningEffort alone. Use null for the model default. The next unprepared request uses the new selection.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore'] },
@@ -226,7 +234,7 @@ function upgradeCommand(args: Record<string, unknown>): string[] {
 }
 
 export function availableTools(dir: string) {
-  return tools.filter(tool => tool.name !== 'mock_info' || mockToolAvailable(dir));
+  return [...tools.filter(tool => tool.name !== 'mock_info' || mockToolAvailable(dir)), ...readPluginCatalog(dir).tools];
 }
 
 function mockToolAvailable(dir: string): boolean {
@@ -251,6 +259,16 @@ export function nativeTools(dir: string) {
   }));
 }
 
+export function qqToolCommand(name: string, input: unknown) {
+  const raw = name.startsWith('bm_') ? name.slice(3) : name;
+  const tool = raw.startsWith('qq_') && tools.find(tool => tool.name === raw);
+  if (!tool || !input || typeof input !== 'object' || Array.isArray(input) ||
+      Object.keys(input).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
+    throw new Error('Expected a known QQ tool and its arguments');
+  }
+  return validateCommand(toolCommand(raw, input as Record<string, unknown>));
+}
+
 export async function executeTool(dir: string, name: unknown, input: unknown, native = false): Promise<unknown> {
   const tool = availableTools(dir).find(tool => tool.name === name);
   const args = (input ?? {}) as Record<string, unknown>;
@@ -258,7 +276,14 @@ export async function executeTool(dir: string, name: unknown, input: unknown, na
       Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
     throw new Error('Unknown tool or unexpected arguments');
   }
+  if (typeof name === 'string' && pluginToolName.test(name)) return submit(dir, validateCommand(['plugin-call', name, args]));
+  if (name === 'plugins') return submit(dir, validateCommand(['plugins', args]));
   if (name === 'harness_status') return readStatus(dir);
+  if (name === 'metrics') {
+    const limit = args.limit ?? 12;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 120) throw new Error('Expected 1 to 120 metrics samples');
+    return readMetrics(dir, limit);
+  }
   if (name === 'harness_operation_status') {
     if (typeof args.operation !== 'string') throw new Error('Invalid DSH operation ID');
     return readDshOperation(dir, args.operation);

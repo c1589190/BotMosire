@@ -7,6 +7,8 @@ import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
 import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
+import { statSync } from 'node:fs';
+import { readPluginCatalog } from './plugins.js';
 import { executeTool, nativeToolName, nativeTools } from './mcp.js';
 import { controlDshModel, currentDshModel, type ModelAgent, type ModelLlm, type ModelRequest } from './dsh-model.js';
 
@@ -125,22 +127,48 @@ function registerBridgeTools(ctx: Context, config: Config) {
   if (ctx.tools) {
     const registry = ctx.tools;
     const disposers: (() => void)[] = [];
-    const dispose = () => { for (const unregister of disposers.reverse()) unregister(); };
+    const extensions = new Map<string, { serialized: string; unregister: () => void }>();
+    let lastCatalog = '';
+    const dispose = () => {
+      for (const item of extensions.values()) item.unregister();
+      extensions.clear();
+      for (const unregister of disposers.reverse()) unregister();
+    };
+    const register = (rawName: string, description: string, parameters: unknown, when?: () => boolean) =>
+      registry.register({
+        name: nativeToolName(rawName), description, parameters,
+        output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
+        async execute(args) { return JSON.stringify(await executeTool(config.dir, rawName, args, true)); },
+      }, when && { when });
+    const refresh = () => {
+      const file = statSync(join(config.dir, 'plugin-tools.json'), { throwIfNoEntry: false });
+      const key = file ? file.ino + ':' + file.mtimeMs : '';
+      if (key === lastCatalog) return;
+      const { tools } = readPluginCatalog(config.dir);
+      const names = new Set(tools.map(tool => tool.name));
+      for (const [name, item] of extensions) {
+        if (!names.has(name)) { item.unregister(); extensions.delete(name); }
+      }
+      for (const tool of tools) {
+        const serialized = JSON.stringify(tool);
+        const previous = extensions.get(tool.name);
+        if (previous?.serialized === serialized) continue;
+        previous?.unregister();
+        extensions.delete(tool.name);
+        extensions.set(tool.name, { serialized, unregister: register(tool.name, tool.description, tool.inputSchema) });
+      }
+      lastCatalog = key;
+    };
     try {
       for (const tool of nativeTools(config.dir)) {
-        disposers.push(registry.register({
-          name: tool.name,
-          description: tool.description,
-          parameters: tool.inputSchema,
-          output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
-          async execute(args) { return JSON.stringify(await executeTool(config.dir, tool.rawName, args, true)); },
-        }, tool.when && { when: tool.when }));
+        disposers.push(register(tool.rawName, tool.description, tool.inputSchema, tool.when));
       }
+      refresh();
     } catch (error) {
       dispose();
       throw error;
     }
-    return { transport: 'native' as const, state: () => 'connected', name: nativeToolName, dispose };
+    return { transport: 'native' as const, state: () => 'connected', name: nativeToolName, dispose, refresh };
   }
   const manager = ctx.mcpManager;
   if (!manager) throw new Error('BotMosire requires the DSH tool registry or MCP manager');
@@ -149,7 +177,7 @@ function registerBridgeTools(ctx: Context, config: Config) {
     args: [config.entry, '--data-dir', config.dir, '--mcp-stdio'],
   });
   return { transport: 'mcp' as const, name: (raw: string) => 'mcp__botmosire__' + raw, dispose,
-    state: () => manager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown' };
+    refresh: undefined, state: () => manager.list().find(server => server.name === 'botmosire')?.status?.state ?? 'unknown' };
 }
 
 export function apply(ctx: Context, config: Config): void {
@@ -193,6 +221,7 @@ export function apply(ctx: Context, config: Config): void {
       return { session: agent.session, batchId: offer.id, flush: () => ctx.sessions.flush(agent.session) };
     }, pause => {
       pendingPause = pause;
+      tools.refresh?.();
       persistPause();
       console.warn(`BotMosire Inbox delivery paused after repeated Content Exists Risk: ${pause.batchId}`);
     }, next));
@@ -224,6 +253,7 @@ export function apply(ctx: Context, config: Config): void {
     let agent: Agent | undefined;
     let issue: string | undefined;
     try {
+      tools.refresh?.();
       persistPause();
       const lease = read<{ time: number }>(inChannel('lease.json'));
       if (!lease || Date.now() - lease.time >= leaseMs) {
