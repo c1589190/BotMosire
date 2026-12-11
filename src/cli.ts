@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { readStatus, submit, validateCommand } from './control.js';
 import { readMetrics } from './runtime-metrics.js';
 import { runDebug } from './debug-cli.js';
+import { readModelHealth } from './model-recovery.js';
 import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
 import { runUpgrade } from './upgrade.js';
@@ -23,7 +24,8 @@ botmosire [--data-dir DIR] config get|describe|reset SCOPE [REVISION]
 botmosire [--data-dir DIR] config update SCOPE JSON|@FILE [REVISION]
 botmosire [--data-dir DIR] harness restart [REQUEST_ID] | operation OPERATION_ID
 botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset [REQUEST_ID]
-botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore
+botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore [--immediate]
+botmosire [--data-dir DIR] harness model health | policy JSON | resume
 botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
@@ -225,11 +227,18 @@ async function main(args: string[]): Promise<void> {
   if (action === 'harness') {
     const [, command, subcommand, preset, requestId] = args;
     let result: unknown;
-    if (command === 'operation' && args.length === 3) result = readDshOperation(dir, subcommand);
+    if (command === 'model' && subcommand === 'health' && args.length === 3) result = readModelHealth(dir);
+    else if (command === 'operation' && args.length === 3) result = readDshOperation(dir, subcommand);
     else {
       let input: unknown[];
-      if (command === 'model' && (subcommand === 'get' || subcommand === 'restore') && args.length === 3) {
+      if (command === 'model' && subcommand === 'policy' && args.length === 4) {
+        input = ['model-recovery', { action: subcommand, patch: JSON.parse(preset) }];
+      } else if (command === 'model' && subcommand === 'resume' && args.length === 3) {
+        input = ['model-recovery', { action: subcommand }];
+      } else if (command === 'model' && (subcommand === 'get' || subcommand === 'restore') && args.length === 3) {
         input = ['dsh-model', { action: subcommand }];
+      } else if (command === 'model' && subcommand === 'restore' && preset === '--immediate' && args.length === 4) {
+        input = ['dsh-model', { action: subcommand, apply: 'immediate' }];
       } else if (command === 'model' && subcommand === 'list' && args.length <= 4) {
         input = ['dsh-model', { action: subcommand, provider: preset }];
       } else if (command === 'model' && subcommand === 'set' && args.length === 4) {

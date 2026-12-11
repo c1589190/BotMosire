@@ -2,6 +2,7 @@ import { checkId } from './qq-outbound.js';
 import { configKeys, configObject, readConfig } from './runtime-config.js';
 import type { QqMessage } from './onebot.js';
 import type { DshReport } from './dsh.js';
+import type { ModelIncident } from './model-recovery.js';
 import type { MetricsSample } from './runtime-metrics.js';
 
 type TrustedUser = string | { account: string; user: string };
@@ -44,6 +45,7 @@ interface DebugSnapshot {
   queued?: number;
   paused: boolean;
   metrics: MetricsSample | null;
+  modelIncident?: ModelIncident;
 }
 
 export function renderQqDebug(snapshot: DebugSnapshot) {
@@ -56,6 +58,13 @@ export function renderQqDebug(snapshot: DebugSnapshot) {
     `DSH ${dsh}${report?.model?.next?.model ? ' · ' + report.model.next.model : ''}`,
     `OneBot ${snapshot.sourceReady ? '在线' : '离线'} · Inbox 待办 ${snapshot.queued ?? '未知'}${snapshot.paused ? ' · 投递暂停' : ''}`,
   ];
+  if (snapshot.modelIncident) {
+    const { failure, phase } = snapshot.modelIncident;
+    const states = { stopping: '正在终止失败请求', switching: '正在回退模型', paused: '自动投递暂停', recovered: '已恢复' };
+    const causes = { authentication: '鉴权', history: '会话兼容性', 'rate-limit': '限流',
+      transient: '上游或网络', content: '内容拒绝', other: '其他' };
+    lines.push(`模型恢复 · ${states[phase]} · ${causes[failure.kind]}${failure.status ? ' HTTP ' + failure.status : ''}`);
+  }
   if (metrics) {
     const age = Math.max(0, Math.round((Date.now() - metrics.at) / 1000));
     const labels: Record<string, string> = { supervisor: 'BM', inbox: 'Inbox', source: '来源', agent: 'Agent 进程树' };

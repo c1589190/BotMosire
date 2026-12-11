@@ -45,6 +45,7 @@
 - [x] **Agent 分阶段升级 BotMosire。** 通过 CLI 或 MCP 准备指定发布版本，先替换外部运行时，再独立替换 DSH 桥接插件。每步持久化操作 ID，由独立的 systemd 用户单元等待会话收尾、切换版本并核对原会话、MCP 和来源。升级沿用同一 Inbox 数据目录、DSH 会话和渠道配置。超时或失败时尝试恢复对应步骤的旧版本选择，并记录恢复结果。[实现与验收](../openspec/changes/staged-self-upgrade/tasks.md)
 - [x] **Agent 自请重启 DSH 与应用原生预设。** 单次 CLI 或 MCP 调用提交重启或预设选择。BotMosire 持有操作回执并恢复原会话，DSH Creator 继续负责插件和预设的创作与安装。预设选择仅作用于绑定会话。 [实现与验收](../openspec/changes/managed-dsh-restart-and-presets/tasks.md)
 - [x] **恢复 DSH Inbox 请求。** 一次原地重试，再次拒绝后持久暂停，由 Agent 或用户查看并恢复投递。[实现与验收](../openspec/changes/restore-dsh-inbox-recovery/tasks.md)
+- [x] **模型健康与自动回退。** 按实际路由、模型及档位记录近期健康，默认在轮间应用跨模型切换。终止超出预算的失败请求，回退到此前可用的配置并接续原会话。已执行或结果不确定的动作保留核对入口。[设计](../openspec/changes/model-health-and-failover/design.md) · [开发任务](../openspec/changes/model-health-and-failover/tasks.md)
 - [ ] 根据进程退出、插件心跳和运行进度判断故障。插件优先尝试宿主内恢复，托管进程负责接管失联。接入 systemd，验证主动停机、崩溃重启和残留子进程回收。
 
 | 故障或操作 | 验收结果 |

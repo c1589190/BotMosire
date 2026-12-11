@@ -291,7 +291,7 @@ OneBot 更新传入 `accounts` 列表。对保留的账号只填账号 ID 和要
 
 ## 当前会话的模型和思考等级
 
-`harness_model` 支持 `get`、`list`、`set`、`restore`，作用于 BotMosire 绑定的 DSH 会话。模型 ID 和思考档位以 `list` 返回的 provider 目录为准。只传 `reasoningEffort` 时沿用当前模型，该字段为 `null` 时恢复适配器默认档位。切到不同模型且省略档位时，使用目标模型的默认档位。
+`harness_model` 支持 `get`、`list`、`set`、`restore`，作用于 BotMosire 绑定的 DSH 会话。模型 ID 和思考档位以 `list` 返回的 provider 目录为准。只传 `reasoningEffort` 时沿用当前模型，该字段为 `null` 时恢复适配器默认档位。切到不同模型且省略档位时，使用目标模型的默认档位。忙碌时切换提供者或模型默认在下一轮应用。确实需要当前轮下一步应用时，传入 `apply: "immediate"`。
 
 ```bash
 botmosire --data-dir DIR harness model get
@@ -300,7 +300,22 @@ botmosire --data-dir DIR harness model set '{"reasoningEffort":"medium"}'
 botmosire --data-dir DIR harness model restore
 ```
 
-`next` 是下一次尚未准备的模型请求将采用的选择，`lastUsed` 是最近一次已记录请求的配置。工具调用后如果本轮还有续答，续答就可能使用新选择。`saved` 表示 DSH 是否确认会话落盘。跨模型时 DSH 仍负责检查上下文容量和压缩，模型目录会同时显示可获知的上下文窗口。切换写入绑定会话的原生状态。分阶段升级时，会话模型工具在 bridge 更新后可用。
+回执的 `next` 是当前选择，`pending` 是等待新回合的选择，`lastUsed` 是最近一次已记录请求的配置。`activation` 标明何时应用，`saved` 表示已落盘，包括等待下一轮的选择。分阶段升级时，现有模型操作和统计能力取决于当前桥接版本。
+
+### 模型健康与自动回退
+
+```bash
+botmosire --data-dir DIR harness model health
+botmosire --data-dir DIR harness model policy '{"pinned":true}'
+botmosire --data-dir DIR harness model policy '{"pinned":false,"retries":2,"retryMs":45000}'
+botmosire --data-dir DIR harness model resume
+```
+
+Agent 在 DSH 使用 `bm_harness_model` 的 `health`、`policy` 或 `resume`。更新策略时把字段放在 `patch`。默认启用自动回退。模型健康按实际路由、模型、档位和配置版本计数，报告最近 24 小时内每项配置最多 100 次请求尝试和 100 个回合。明确的无效凭据和签名不兼容在首错后中止。可重试错误默认额外尝试两次，并从首次失败起限时 45 秒。可恢复故障的默认冷却为 10 分钟。`enabled:false` 关闭自动恢复，`pinned:true` 保留失败预算和暂停行为并固定模型。
+
+回退优先使用近期在原会话完成过回合的配置。`candidates` 可排序，元素为 `{provider,model,reasoningEffort?}`。可信 QQ `/debug` 展示回退原因。默认按 DSH profile 及凭据变化区分统计版本。不同提供者共享中转网关或凭据时，可在 `routes` 中按 provider 配置 `{route,revision,gateway,credential}`，各值为非密文标识。共享网关或凭据使用相同标识。更换密钥时递增 `revision`，并更新 `credential` 标识，密钥仍只配置在 DSH。
+
+全部候选失效时，BM 继续收消息并暂停自动唤醒。修复或选好当前模型后，执行 `harness model resume`。需要回切首选模型时，可先通过 `health` 查到 `preferred`，再用 `set` 在新的回合启用。确认工具尚未执行的失败批次可以自动续接一次。曾执行工具或结果不明确的批次见 `status` 的 `inbox.modelReview`。用 `inbox panel --batch 批次ID` 查看原消息，按列出的操作 ID 用 `qq operation-status` 查发送回执。
 
 ## Agent 发起分阶段升级
 

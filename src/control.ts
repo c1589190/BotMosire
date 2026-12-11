@@ -13,6 +13,7 @@ import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from '
 import type { BoardQuery, HistoryQuery } from './message-board.js';
 import { validateMemory, type MemoryRequest } from './memory.js';
 import { configRequest, type ConfigRequest } from './runtime-config.js';
+import { recoveryRequest, type ModelRecoveryRequest } from './model-recovery.js';
 import { modelRequest, type ModelRequest } from './dsh-model.js';
 
 export const maxForwardDepth = 4;
@@ -37,6 +38,7 @@ export type Command =
   | ['memory', ...MemoryRequest]
   | ['runtime-config', ConfigRequest]
   | ['dsh-model', ModelRequest]
+  | ['model-recovery', ModelRecoveryRequest]
   | ['publish', string, string]
   | ['tool', 'mock.info']
   | ['debug-ask', string, string, number]
@@ -106,6 +108,7 @@ export function validateCommand(value: unknown): Command {
   if (action === 'plugin-call' && value.length === 3 && typeof id === 'string' && pluginToolName.test(id) &&
       body && typeof body === 'object' && !Array.isArray(body) && Buffer.byteLength(JSON.stringify(body)) <= 65536) return [action, id, body];
   if (action === 'runtime-config' && value.length === 2) return [action, configRequest(id)];
+  if (action === 'model-recovery' && value.length === 2) return [action, recoveryRequest(id)];
   if (action === 'dsh-model' && value.length === 2) return [action, modelRequest(id)];
   if (action === 'memory' && value.length === 3) return [action, ...validateMemory(id, body)];
   if (value.length === 1 && (action === 'qq-capabilities' || action === 'qq-source-status')) return [action];

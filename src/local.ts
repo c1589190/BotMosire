@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { fsyncSync, closeSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 
 export function lock(path: string): () => void {
   const fd = openSync(path, 'a', 0o600);
@@ -22,12 +23,20 @@ export function privateDirectory(path: string): void {
   }
 }
 
-export function writeJson(path: string, data: unknown): void {
+export function writeJson(path: string, data: unknown, durable = false): void {
   const temporary = `${path}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, JSON.stringify(data) + '\n', { mode: 0o600, flag: 'wx' });
+    if (durable) syncPath(temporary);
     renameSync(temporary, path);
+    if (durable) syncPath(dirname(path));
   } finally {
     rmSync(temporary, { force: true });
   }
+}
+
+function syncPath(path: string): void {
+  const fd = openSync(path, 'r');
+  try { fsyncSync(fd); }
+  finally { closeSync(fd); }
 }

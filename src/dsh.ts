@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -11,7 +11,9 @@ import { privateDirectory, writeJson } from './local.js';
 import { contextBatchFile, type ContextBatch } from './memory-format.js';
 import { version } from './version.js';
 import type { DshLaunchSettings } from './runtime-config.js';
-import type { ModelRequest, ModelSelection } from './dsh-model.js';
+import type { BridgeModelRequest, ModelSelection } from './dsh-model.js';
+import { modelEventPath, readOptional, type ModelObservation } from './model-recovery.js';
+import type { DshModelObserver } from './dsh-model-observer.js';
 
 export interface DshOptions {
   sessionId: string;
@@ -38,8 +40,9 @@ export interface DshReport {
   drained?: string;
   error?: string;
   modelControl?: boolean;
-  model?: { next: ModelSelection | null; lastUsed: ModelSelection | null };
-  batch?: { id: string; phase: 'uncertain' | 'accepted' | 'finished' | 'expired'; outcome?: string };
+  model?: { next: ModelSelection | null; lastUsed: ModelSelection | null; pending?: ModelSelection | null };
+  modelRecovery?: { protocol: number; revision: string; active: ReturnType<DshModelObserver['status']> };
+  batch?: { id: string; phase: 'uncertain' | 'accepted' | 'finished' | 'expired'; outcome?: string; turn?: number; endSeq?: number; safeToRetry?: boolean; recovery?: number; tools?: { sequence: number; operation?: string }[] };
 }
 
 export const leaseMs = 30000;
@@ -77,7 +80,7 @@ export class DshRuntime {
     this.options = { ...this.options, ...settings };
   }
 
-  async modelCommand(value: ModelRequest): Promise<unknown> {
+  async modelCommand(value: BridgeModelRequest): Promise<unknown> {
     const channel = this.channel;
     const report = this.report();
     if (!channel || !report?.ready) throw new Error('The bound DSH session is not ready');
@@ -137,6 +140,10 @@ export class DshRuntime {
 
   private start(): void {
     privateDirectory(this.options.home);
+    privateDirectory(modelEventPath(this.dir));
+    const revisionKey = join(this.dir, 'model-revision-key');
+    try { writeFileSync(revisionKey, randomUUID(), { mode: 0o600, flag: 'wx' }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     const bridge = this.bridge();
     const generation = randomUUID();
     const channel = join(this.dir, `dsh-${generation}`);
@@ -147,7 +154,7 @@ export class DshRuntime {
     writeFileSync(patch, JSON.stringify([{ insert: [{
       id: 'botmosire-bridge', name: pathToFileURL(bridge.path).href,
       config: { channel, intents, generation, sessionId: this.options.sessionId, dir: this.dir, entry: this.entry,
-        preset: readDshPresetSelection(this.dir) },
+        preset: readDshPresetSelection(this.dir), recovery: { home: this.options.home, profile: this.options.profile } },
     }] }]), { mode: 0o600 });
 
     writeJson(join(channel, 'lease.json'), { time: Date.now() });
@@ -259,10 +266,24 @@ export class DshRuntime {
     }
   }
 
+  modelEvents() {
+    const dir = modelEventPath(this.dir);
+    let names: string[];
+    try { names = readdirSync(dir); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+    return names.filter(name => /^(?:\d{16}-[a-f0-9-]{36}|(?:step|end)-\d+-\d+)\.json$/.test(name)).slice(0, 256)
+      .flatMap(name => {
+        const path = join(dir, name);
+        const value = readOptional<ModelObservation>(path);
+        return value ? [{ value, accept: () => rmSync(path, { force: true }) }] : [];
+      }).sort((a, b) => a.value.at - b.value.at);
+  }
+
   offer(batch: Batch): void {
-    if (!this.channel || this.offered === batch.id) return;
+    const offered = batch.id + ':' + (batch.recovery ?? 0);
+    if (!this.channel || this.offered === offered) return;
     writeJson(join(this.channel, 'offer.json'), batch);
-    this.offered = batch.id;
+    this.offered = offered;
   }
 
   clearOffer(): void {

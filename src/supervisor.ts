@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WorkerProcess } from './child.js';
 import { requestPattern, validateCommand, type Command, type Reply } from './control.js';
-import { DshRuntime, type DshOptions } from './dsh.js';
+import { DshRuntime, type DshOptions, type DshReport } from './dsh.js';
 import { DshOperations } from './dsh-operations.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
 import { defaultLowPriorityMs } from './inbox-schedule.js';
@@ -27,6 +27,8 @@ import { Plugins } from './plugins.js';
 import { pluginPublication, type PluginSpec } from './plugin-api.js';
 import { qqToolCommand } from './mcp.js';
 import { RuntimeMetrics } from './runtime-metrics.js';
+import { ModelHealth, modelKey, modelRecoveryProtocol, sameSelection } from './model-recovery.js';
+import type { ModelSelection } from './dsh-model.js';
 import { roles, type Role } from './worker.js';
 
 function describe(error: unknown): string {
@@ -52,6 +54,8 @@ class Supervisor {
   private lastError: string | null = null;
   private readonly dsh?: DshRuntime;
   private readonly dshOperations?: DshOperations;
+  private modelHealth?: ModelHealth;
+  private modelSwitch?: Promise<void>;
   private dshBatch: Batch | null = null;
   private sourceStatus: ReturnType<OneBot['status']> | null = null;
   private readonly mediaRequests = new Set<Promise<void>>();
@@ -91,6 +95,7 @@ class Supervisor {
       this.sourceConfig = readConfig(this.dir, 'onebot');
       this.sourceStartup = this.onebotConfig ? readOneBotAccounts(this.onebotConfig) : [];
       this.dshOperations?.recoverInterrupted();
+      if (this.dshOptions) this.modelHealth = new ModelHealth(this.dir, this.dshOptions.sessionId);
       const launch = readConfig<DshLaunchSettings | null>(this.dir, 'dsh')?.settings;
       if (launch) this.dsh?.setLaunchSettings(launch);
       process.once('SIGTERM', stop);
@@ -111,6 +116,11 @@ class Supervisor {
           await this.receiveCommands();
           if (!this.stopping) await this.pollOneBot();
           if (!this.stopping && this.workers.get('inbox')?.ready) this.dsh?.tick(!this.maintenance);
+          if (!this.stopping && this.dsh && this.modelHealth) {
+            const events = this.dsh.modelEvents();
+            this.modelHealth.absorb(events.map(event => event.value));
+            for (const event of events) event.accept();
+          }
           if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
           if (!this.stopping && this.dsh) await this.syncMemoryContext();
           const inbox = this.workers.get('inbox');
@@ -133,7 +143,7 @@ class Supervisor {
         await this.plugins.shutdown();
         await Promise.allSettled(this.debugReplies.values());
         const stops = await Promise.allSettled([this.dsh?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
-        await Promise.allSettled(this.configurationWork);
+        await Promise.allSettled([...this.configurationWork, this.modelSwitch]);
         if (stops.some(stop => stop.status === 'rejected')) throw new Error('Could not stop all workers');
         this.saveStatus();
       } finally {
@@ -228,7 +238,13 @@ class Supervisor {
     const report = dsh.report();
     if (this.current?.generation !== report?.generation) this.current = null;
     if (!inbox?.ready || !report?.ready) return;
-    const paused = dsh.deliveryStatus(report).state !== 'active';
+    const incident = this.modelHealth?.incident;
+    const currentModel = report.model?.next;
+    if (this.modelHealth && report.modelRecovery?.protocol === modelRecoveryProtocol && currentModel) {
+      if (!this.modelHealth.preferred) this.modelHealth.select(currentModel, currentModel);
+      else if (!sameSelection(this.modelHealth.current, currentModel)) this.modelHealth.applied(currentModel);
+    }
+    const paused = dsh.deliveryStatus(report).state !== 'active' || !!incident && incident.phase !== 'recovered';
     if (!this.dshBatch && (this.maintenance || paused) && this.inboxStatus?.active) {
       this.dshBatch = await inbox.call<Batch | null>('active');
     }
@@ -237,11 +253,16 @@ class Supervisor {
       this.needsOffer = this.dshBatch !== null;
     }
     const batch = this.dshBatch;
+    if (batch) dsh.offer(batch);
+    if (incident && incident.phase !== 'recovered' &&
+        await this.recoverDshModel(dsh, report, inbox, batch)) return;
     if (!batch) return;
-    dsh.offer(batch);
     const evidence = report.batch;
-    if (!evidence || evidence.id !== batch.id || evidence.phase === 'uncertain') return;
-    if (evidence.phase !== 'expired') {
+    if (!evidence || evidence.id !== batch.id || (evidence.recovery ?? 0) !== (batch.recovery ?? 0)) return;
+    if (evidence.phase === 'uncertain') {
+      if (!batch.recovery || report.busy) return;
+      await inbox.call('model-review', { id: batch.id, turn: incident?.turn, reason: 'unconfirmed-recovery' });
+    } else if (evidence.phase !== 'expired') {
       if (!this.current || this.current.generation !== report.generation) {
         await this.acceptBatch(inbox, batch);
         this.current = { id: batch.id, generation: report.generation };
@@ -255,6 +276,93 @@ class Supervisor {
     this.dshBatch = null;
     this.current = null;
     this.needsOffer = true;
+  }
+
+  private async recoverDshModel(dsh: DshRuntime, report: DshReport, inbox: WorkerProcess, batch: Batch | null): Promise<boolean> {
+    const health = this.modelHealth!;
+    const incident = health.incident!;
+    // During a staged bridge upgrade, the old bridge retains its existing delivery behavior.
+    if (report.modelRecovery?.protocol !== modelRecoveryProtocol) return true;
+    if (this.maintenance || this.modelSwitch) return true;
+    const evidence = report.batch;
+    const ownedBatch = batch && incident.batchId === batch.id && batch.recoveryOwner !== incident.id;
+    const finished = ownedBatch && evidence?.id === batch.id && evidence.turn === incident.turn &&
+      evidence.phase === 'finished' && (evidence.recovery ?? 0) === (batch.recovery ?? 0);
+    if (ownedBatch && finished && !batch.acceptedAt) {
+      await this.acceptBatch(inbox, batch);
+      this.dshBatch = await inbox.call<Batch | null>('active');
+    }
+    if (report.busy) return true;
+    // An interrupted generation might leave no terminal event. Preserve its batch for review.
+    const uncertain = ownedBatch && evidence?.id === batch.id && evidence.phase === 'uncertain';
+    if (ownedBatch && !finished && !uncertain) return true;
+    if (ownedBatch && (uncertain || !evidence?.safeToRetry)) {
+      await inbox.call('model-review', { id: batch.id, turn: incident.turn, endSeq: evidence?.endSeq,
+        reason: incident.failure.kind, tools: evidence?.tools });
+      dsh.clearOffer();
+      this.dshBatch = null;
+      this.current = null;
+      this.needsOffer = true;
+    }
+    if (incident.phase === 'paused' && !incident.resumeRequested) return true;
+    if (dsh.deliveryStatus(report).state !== 'active') return true;
+    const current = report.model?.next;
+    const selected = current && (incident.resumeRequested || (incident.candidateConfirmed && incident.candidate && sameSelection(current, incident.candidate)));
+    if (selected) {
+      if (this.dshBatch?.id === incident.batchId && this.dshBatch && !this.dshBatch.recovery) {
+        if (!await inbox.call<boolean>('prepare-model-recovery', { id: this.dshBatch.id, incident: incident.id })) return true;
+        this.dshBatch = await inbox.call<Batch | null>('active');
+      }
+      incident.phase = 'recovered';
+      delete incident.resumeRequested;
+      health.applied(current);
+      if (this.dshBatch) dsh.offer(this.dshBatch);
+      this.needsOffer = true;
+      return true;
+    }
+    if (incident.candidateConfirmed) {
+      if (report.time > (incident.candidateConfirmedAt ?? report.time) + 1000) {
+        incident.phase = 'paused';
+        incident.controlError = 'selection-changed';
+        health.save();
+      }
+      return true;
+    }
+    const candidate = incident.candidate ?? health.candidate(report.modelRecovery.revision);
+    if (!candidate || !current) {
+      incident.phase = 'paused';
+      health.save();
+      return true;
+    }
+    const key = modelKey(candidate);
+    if (!incident.tried.includes(key)) incident.tried.push(key);
+    incident.candidate = candidate;
+    incident.phase = 'switching';
+    incident.controlAttempts = (incident.controlAttempts ?? 0) + 1;
+    health.save();
+    this.modelSwitch = dsh.modelCommand({ action: 'fallback', selection: candidate, expected: current, input: incident.input })
+      .then(value => {
+        const result = value as { saved?: boolean };
+        if (!result.saved) {
+          incident.controlError = 'unconfirmed';
+          return;
+        }
+        if (health.incident !== incident) return;
+        incident.candidateConfirmed = true;
+        incident.candidateConfirmedAt = Date.now();
+        delete incident.controlError;
+      })
+      .catch(() => { incident.controlError = 'unavailable'; })
+      .finally(() => {
+        if (health.incident !== incident) return;
+        if (!incident.candidateConfirmed && (incident.controlAttempts ?? 0) >= 2) {
+          incident.phase = 'stopping';
+          delete incident.candidate;
+          delete incident.controlAttempts;
+        }
+        health.save();
+      }).catch(error => { this.lastError = describe(error); }).finally(() => { this.modelSwitch = undefined; });
+    return true;
   }
 
   private async acceptBatch(inbox: WorkerProcess, batch: Batch) {
@@ -280,10 +388,38 @@ class Supervisor {
       case 'plugins': return this.plugins.control(command[1]);
       case 'plugin-call': return this.plugins.call(command[1], command[2]);
       case 'runtime-config': return this.configure(command[1]);
-      case 'dsh-model':
+      case 'model-recovery': {
+        const health = this.modelHealth;
+        if (!health) throw new Error('DSH Web is not configured');
+        const request = command[1];
+        if (request.action === 'policy') health.updatePolicy(request.patch);
+        if (request.action === 'resume') {
+          const report = this.dsh?.report();
+          if (!report?.ready || !report.model?.next || !report.modelRecovery || this.maintenance ||
+              this.dsh?.deliveryStatus(report).state !== 'active') throw new Error('The DSH session is not ready to resume');
+          health.resume(report.model.next, report.modelRecovery.revision);
+          this.needsOffer = true;
+        }
+        return health.status();
+      }
+      case 'dsh-model': {
         if (!this.dsh) throw new Error('DSH Web is not configured');
         if (readMaintenance(this.dir)) throw new Error('Another maintenance operation is in progress');
-        return this.dsh.modelCommand(command[1]);
+        if (this.modelSwitch) throw new Error('A model recovery switch is applying. Retry shortly.');
+        const request = command[1];
+        const result = await this.dsh.modelCommand(request);
+        if (request.action === 'set' || request.action === 'restore') {
+          const receipt = result as { desired?: ModelSelection; next?: ModelSelection; saved?: boolean };
+          if (receipt.saved && (receipt.desired ?? receipt.next)) {
+            this.modelHealth?.select((receipt.desired ?? receipt.next)!, receipt.next);
+            if (this.modelHealth?.incident?.phase === 'switching' || this.modelHealth?.incident?.phase === 'stopping') {
+              this.modelHealth.incident.resumeRequested = true;
+              this.modelHealth.save();
+            }
+          }
+        }
+        return result;
+      }
       case 'memory': return this.worker('inbox').call('memory', command.slice(1));
       case 'upgrade-reload-bridge': {
         const report = this.dsh?.report();
@@ -336,7 +472,7 @@ class Supervisor {
         return this.worker('inbox').call('quote', command.slice(1));
       case 'inbox-delivery':
         if (!this.dsh) return { state: 'active', recoveryAvailable: false };
-        if (command[1] === 'status') return this.dsh.deliveryStatus();
+        if (command[1] === 'status') return this.deliveryStatus();
         this.needsOffer = true;
         return this.dsh.resumeDelivery();
       case 'inbox-panel':
@@ -628,7 +764,8 @@ class Supervisor {
     const selected = source?.accounts?.find(account => account.account === target.account) ?? source;
     const text = renderQqDebug({ version, uptimeSeconds: process.uptime(), dsh: this.dsh?.status(),
       sourceReady: selected?.ready === true, queued: this.inboxStatus?.queued,
-      paused: this.dsh?.deliveryStatus().state === 'paused', metrics: this.metrics.current() });
+      paused: this.dsh?.deliveryStatus().state === 'paused' || this.modelHealth?.incident?.phase === 'paused',
+      modelIncident: this.modelHealth?.incident, metrics: this.metrics.current() });
     await this.sendQq(operation, target, text, undefined, { debug: true });
   }
 
@@ -756,6 +893,15 @@ class Supervisor {
     this.metrics.tick(roots, restarts, this.inboxStatus?.queued);
   }
 
+  private deliveryStatus() {
+    const native = this.dsh?.deliveryStatus();
+    const incident = this.modelHealth?.incident;
+    if (native?.state === 'active' && incident?.phase === 'paused') {
+      return { state: 'paused', reason: 'MODEL_RECOVERY', modelRecovery: incident };
+    }
+    return native && { ...native, modelRecovery: incident ?? null };
+  }
+
   private saveStatus(): void {
     const processes = Object.fromEntries(roles.map(role => {
       const worker = this.workers.get(role);
@@ -775,7 +921,8 @@ class Supervisor {
       agentEnabled: this.agentEnabled,
       agentRun: this.current,
       inbox: this.inboxStatus,
-      inboxDelivery: this.dsh?.deliveryStatus(),
+      inboxDelivery: this.deliveryStatus(),
+      modelRecovery: this.modelHealth?.status(),
       onebot: this.sourceStatus,
       onebotConfigured: this.sourceEnabled,
       lastError: this.lastError,

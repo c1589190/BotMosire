@@ -7,6 +7,7 @@ import { memoryRatings, memorySourceKinds, memoryTextLimit } from './memory.js';
 import { readPluginCatalog } from './plugins.js';
 import { pluginToolName } from './plugin-api.js';
 import { runUpgrade } from './upgrade.js';
+import { readModelHealth } from './model-recovery.js';
 import { readMetrics } from './runtime-metrics.js';
 import { version } from './version.js';
 
@@ -39,9 +40,10 @@ tools.push(
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['describe', 'get', 'update', 'reset'] },
       scope: { ...string, enum: ['inbox', 'onebot', 'dsh', 'debug'] }, patch: { type: 'object' }, expectedRevision: string },
       additionalProperties: false, required: ['action', 'scope'] } },
-  { name: 'harness_model', description: 'Get, list, set, or restore the bound DSH session model. Set supplies a model with an optional provider or adjusts reasoningEffort alone. Use null for the model default. The next unprepared request uses the new selection.',
-    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore'] },
-      provider: string, model: string, reasoningEffort: { type: ['string', 'null'] } },
+  { name: 'harness_model', description: 'Inspect or change the bound DSH model. Cross-model changes while busy default to the next turn. Use apply: immediate to opt in to same-turn activation. Use health, policy or resume for model recovery.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore', 'health', 'policy', 'resume'] },
+      provider: string, model: string, reasoningEffort: { type: ['string', 'null'] },
+      apply: { ...string, enum: ['next-turn', 'immediate'] }, patch: { type: 'object' } },
       additionalProperties: false, required: ['action'] } },
   { name: 'memory_write', description: 'Save a durable note, or import a whole UTF-8 file from downloads or media. Use tags and source references for later retrieval.',
     inputSchema: { type: 'object', properties: { text: { ...string, maxLength: memoryTextLimit }, file: string, tags: string,
@@ -174,7 +176,7 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
   if (name === 'qq_remote_history' || Object.hasOwn(directoryReads, name)) return ['qq-read', { ...args, tool: name }];
   switch (name) {
     case 'bm_config': return ['runtime-config', args];
-    case 'harness_model': return ['dsh-model', args];
+    case 'harness_model': return [args.action === 'resume' || args.action === 'policy' ? 'model-recovery' : 'dsh-model', args];
     case 'memory_write':
     case 'memory_search':
     case 'memory_view':
@@ -279,6 +281,10 @@ export async function executeTool(dir: string, name: unknown, input: unknown, na
   if (typeof name === 'string' && pluginToolName.test(name)) return submit(dir, validateCommand(['plugin-call', name, args]));
   if (name === 'plugins') return submit(dir, validateCommand(['plugins', args]));
   if (name === 'harness_status') return readStatus(dir);
+  if (name === 'harness_model' && args.action === 'health') {
+    validateCommand(['model-recovery', args]);
+    return readModelHealth(dir);
+  }
   if (name === 'metrics') {
     const limit = args.limit ?? 12;
     if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 120) throw new Error('Expected 1 to 120 metrics samples');

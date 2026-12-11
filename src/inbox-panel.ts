@@ -29,13 +29,14 @@ export interface ScopeSelection extends PanelFilter { through: number }
 export type InboxSelection = PanelSelection | { revision?: undefined; sequences: number[] };
 
 const pending = `FROM messages m LEFT JOIN batches b ON m.batch_id = b.id
-  WHERE m.notify = 1 AND m.source <> ? AND m.handled_at IS NULL AND b.finished_at IS NULL`;
+  WHERE m.notify = 1 AND m.source <> ? AND m.handled_at IS NULL`;
 const mentioned = `COALESCE(json_extract(m.qq, '$.mentioned'), 0)`;
 const kind = `json_extract(m.qq, '$.kind')`;
 const peer = `json_extract(m.qq, '$.peer')`;
 
 function scope(filter: PanelFilter, through: number) {
-  let sql = `${pending} AND m.sequence <= ?`;
+  const eligible = filter.batchId ? "(b.finished_at IS NULL OR b.outcome = 'model-review')" : 'b.finished_at IS NULL';
+  let sql = `${pending} AND ${eligible} AND m.sequence <= ?`;
   const parameters: SQLInputValue[] = [debugSource, through];
   for (const [column, value] of [['m.source', filter.source], [kind, filter.kind], [peer, filter.peer],
     ['m.batch_id', filter.batchId], ['m.priority', filter.priority]]) {

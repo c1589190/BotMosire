@@ -10,7 +10,11 @@ import { version } from './version.js';
 import { statSync } from 'node:fs';
 import { readPluginCatalog } from './plugins.js';
 import { executeTool, nativeToolName, nativeTools } from './mcp.js';
-import { controlDshModel, currentDshModel, type ModelAgent, type ModelLlm, type ModelRequest } from './dsh-model.js';
+import { activatePendingModel, confirmPendingModel, controlDshModel, currentDshModel, type BridgeModelRequest,
+  type ModelAgent, type ModelLlm } from './dsh-model.js';
+import { DshModelObserver, trackProfileRevision, type ModelError, type ModelStep, type StreamFrame } from './dsh-model-observer.js';
+import { modelRecoveryProtocol } from './model-recovery.js';
+import { readMaintenance } from './upgrade.js';
 
 type Session = ModelAgent['session'] & RecoverySession;
 interface Agent {
@@ -19,7 +23,7 @@ interface Agent {
   ctx?: unknown;
   model?: ModelAgent['model'];
   followup(message: unknown): void;
-  cancel(cause: { kind: 'user' }): void;
+  cancel(cause: { kind: 'user' }, options?: { keepInbox?: boolean }): void;
 }
 interface Config {
   sessionId: string;
@@ -29,10 +33,14 @@ interface Config {
   entry: string;
   generation: string;
   preset?: string;
+  recovery?: { home: string; profile: string };
 }
 interface Context {
   on?(event: 'agent/request-error', listener: (request: Parameters<typeof recoverInboxRequest>[0] & { agent: Agent },
-    next: Parameters<typeof recoverInboxRequest>[3]) => ReturnType<typeof recoverInboxRequest>): () => void;
+    next: Parameters<typeof recoverInboxRequest>[3]) => ReturnType<typeof recoverInboxRequest>, options?: { prepend?: boolean }): () => void;
+  on?(event: 'agent/pre-step', listener: (event: ModelStep, next: () => Promise<unknown>) => Promise<unknown>): () => void;
+  on?(event: 'agent/assistant-stream', listener: (event: { agent: Agent; frame: StreamFrame }) => void): () => void;
+  on?(event: 'agent/inbox/claimed', listener: (event: { agent: Agent; turn: number }) => void): () => void;
   effect(setup: () => () => void | Promise<void>): void;
   agents: {
     get(id: string): Agent | undefined;
@@ -103,12 +111,16 @@ function claim(path: string, parent: string, floor: number): boolean {
   return true;
 }
 
-async function findEvidence(ctx: Context, sessionId: string, batchId: string, floor: number): Promise<DshReport['batch']> {
+function inboxMessageId(batch: Batch) {
+  return `botmosire-${batch.id}${batch.recovery ? '-model-recovery' : ''}`;
+}
+
+async function findEvidence(ctx: Context, sessionId: string, batch: Batch, floor: number): Promise<DshReport['batch']> {
   const records = await ctx.sessionQuery.listEvents(sessionId);
   for (const record of records) {
     if (record.seq < floor || record.type !== 'user/message') continue;
     const event = (await ctx.sessionQuery.readEvent({ sessionId, seq: record.seq, before: 0, after: 0 })).target;
-    if (event.data.id !== `botmosire-${batchId}`) continue;
+    if (event.data.id !== inboxMessageId(batch)) continue;
 
     const start = records.findLast(candidate => candidate.seq >= floor && candidate.seq < record.seq && candidate.type === 'turn/start');
     const end = records.find(candidate => candidate.seq > record.seq && candidate.type === 'turn/end');
@@ -116,10 +128,33 @@ async function findEvidence(ctx: Context, sessionId: string, batchId: string, fl
       const boundary = (await ctx.sessionQuery.readEvent({ sessionId, seq: start.seq, before: 0, after: 0 })).target;
       const terminal = (await ctx.sessionQuery.readEvent({ sessionId, seq: end.seq, before: 0, after: 0 })).target;
       if (boundary.data.turn !== undefined && boundary.data.turn === terminal.data.turn) {
-        return { id: batchId, phase: 'finished', outcome: terminal.data.reason?.kind ?? 'unknown' };
+        const slice = records.filter(item => item.seq > start.seq && item.seq < end.seq);
+        const retryableEnding = ['aborted', 'error'].includes(terminal.data.reason?.kind ?? '');
+        let safeToRetry = retryableEnding && !batch.recovery && !batch.debug &&
+          !slice.some(item => ['assistant/message', 'tool/call', 'tool/result'].includes(item.type));
+        for (const row of safeToRetry ? slice.filter(item => item.type === 'user/message' && item.seq !== record.seq) : []) {
+          const data = (await ctx.sessionQuery.readEvent({ sessionId, seq: row.seq, before: 0, after: 0 })).target.data;
+          const source = (data as { source?: { kind?: string } }).source?.kind;
+          if (!source || !['runtime-context', 'skill-catalog', 'time-context'].includes(source)) safeToRetry = false;
+        }
+        const tools: { sequence: number; operation?: string }[] = [];
+        for (const row of retryableEnding ? slice.filter(item => item.type === 'tool/call').slice(-24) : []) {
+          const data = (await ctx.sessionQuery.readEvent({ sessionId, seq: row.seq, before: 0, after: 0 })).target.data as
+            { name?: string; arguments?: string };
+          let operation: string | undefined;
+          if (data.name?.startsWith('bm_qq_') && typeof data.arguments === 'string') {
+            try {
+              const arg = JSON.parse(data.arguments)?.operation;
+              if (typeof arg === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(arg)) operation = arg;
+            } catch { /* A logged tool call may have invalid arguments. */ }
+          }
+          tools.push({ sequence: row.seq, operation });
+        }
+        return { id: batch.id, phase: 'finished', outcome: terminal.data.reason?.kind ?? 'unknown',
+          turn: Number(boundary.data.turn), endSeq: end.seq, safeToRetry, recovery: batch.recovery, tools };
       }
     }
-    return { id: batchId, phase: 'accepted' };
+    return { id: batch.id, phase: 'accepted', recovery: batch.recovery };
   }
 }
 
@@ -212,10 +247,51 @@ export function apply(ctx: Context, config: Config): void {
     }
   }
 
-  const stopRecovery = ctx.on?.('agent/request-error', (request, next) =>
-    recoverInboxRequest(request, () => {
+  const liveAgent = (agent: ModelAgent) => !disposed && agent.session.id === config.sessionId &&
+    ctx.agents.get(config.sessionId) === agent;
+  const revision = config.recovery && trackProfileRevision(config.recovery.home, config.recovery.profile,
+    readFileSync(join(config.dir, 'model-revision-key'), 'utf8'));
+  function activeBatchFor(agent: ModelAgent, turn: number) {
+    const offer = read<Batch>(inChannel('offer.json'));
+    if (!offer || offer.sessionId !== config.sessionId) return;
+    for (let seq = (agent.session.seq ?? 0) - 1; seq >= 0; seq--) {
+      const event = agent.session.eventAt?.(seq);
+      if (!event || event.type === 'turn/start' || event.type === 'turn/end') return;
+      if (event.type === 'user/message' && event.data.id === inboxMessageId(offer)) {
+        while (--seq >= 0) {
+          const start = agent.session.eventAt?.(seq);
+          if (!start || start.type === 'turn/end') return;
+          if (start.type === 'turn/start') return start.data.turn === turn ? offer.id : undefined;
+        }
+      }
+    }
+  }
+  const observer = revision && ctx.on ? new DshModelObserver(config.dir, config.sessionId, revision, liveAgent,
+    () => !disposed && !readMaintenance(config.dir),
+    activeBatchFor) : undefined;
+  const stopStream = observer && ctx.on?.('agent/assistant-stream', ({ agent, frame }) => observer.stream(agent, frame));
+  let claimedModel: ReturnType<typeof activatePendingModel>;
+  const stopClaimed = ctx.on?.('agent/inbox/claimed', ({ agent, turn }) => {
+    if (liveAgent(agent) && !readMaintenance(config.dir)) claimedModel = activatePendingModel(agent, config.dir, turn) ?? claimedModel;
+  });
+  const stopStep = ctx.on?.('agent/pre-step', async (event, next) => {
+    if (liveAgent(event.agent)) {
+      if (claimedModel) {
+        await confirmPendingModel(event.agent, config.dir, claimedModel, () => ctx.sessions.flush(event.agent.session));
+        claimedModel = undefined;
+      }
+      observer?.begin(event);
+    }
+    return next();
+  });
+  const stopRecovery = ctx.on?.('agent/request-error', (request, next) => {
+    try {
+      if (observer?.fail(request as ModelError)) return Promise.resolve(undefined);
+    } catch { console.error('BotMosire could not observe the model failure'); }
+    return recoverInboxRequest(request, () => {
       const agent = request.agent;
       if (disposed || agent.session.id !== config.sessionId || ctx.agents.get(config.sessionId) !== agent) return;
+      if (modelControlBusy) return;
       const offer = read<Batch>(inChannel('offer.json'));
       if (!offer || offer.sessionId !== config.sessionId || offer.debug) return;
       return { session: agent.session, batchId: offer.id, flush: () => ctx.sessions.flush(agent.session) };
@@ -224,7 +300,8 @@ export function apply(ctx: Context, config: Config): void {
       tools.refresh?.();
       persistPause();
       console.warn(`BotMosire Inbox delivery paused after repeated Content Exists Risk: ${pause.batchId}`);
-    }, next));
+    }, next);
+  }, { prepend: true });
   const nativePreset = (agent: Agent) => ctx.agentPresets.presetForSession(agent.session) ?? ctx.agentPresets.defaultId;
   const effectivePreset = (agent: Agent) => agent.ctx && ctx.agentPresets.composedPreset ?
     ctx.agentPresets.composedPreset(agent.ctx) : mountedPreset;
@@ -232,19 +309,26 @@ export function apply(ctx: Context, config: Config): void {
   const modelRequestPath = inChannel('model-request.json');
   function handleModelControl(agent: Agent): void {
     if (modelControlBusy || !agent.model || !ctx.llm) return;
-    const request = read<{ id: string; expires: number; value: ModelRequest }>(modelRequestPath);
+    const request = read<{ id: string; expires: number; value: BridgeModelRequest }>(modelRequestPath);
     if (!request || lastModelControl === request.id || request.expires <= Date.now()) return;
     lastModelControl = request.id;
     modelControlBusy = true;
     const live = () => !disposed && request.expires > Date.now() &&
-      ctx.agents.get(config.sessionId) === agent && read<{ id: string }>(modelRequestPath)?.id === request.id;
+      ctx.agents.get(config.sessionId) === agent && read<{ id: string }>(modelRequestPath)?.id === request.id &&
+      (request.value.action !== 'fallback' || !readMaintenance(config.dir));
     const reply = (result: { ok: true; value: unknown } | { ok: false; error: string }) => {
       if (live()) writeJson(inChannel('model-response.json'), { id: request.id, ...result });
     };
-    void controlDshModel(agent, ctx.llm, config.dir, request.value, () => ctx.sessions.flush(agent.session), live)
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('DSH model validation timed out')), Math.max(1, request.expires - Date.now()));
+      timer.unref();
+    });
+    const apply = controlDshModel(agent, ctx.llm, config.dir, request.value, () => ctx.sessions.flush(agent.session), live);
+    void Promise.race([apply, deadline])
       .then(value => reply({ ok: true, value }), error => reply({ ok: false,
         error: error instanceof Error ? error.message.slice(0, 300) : 'DSH model operation failed' }))
-      .catch(() => undefined).finally(() => { modelControlBusy = false; });
+      .catch(() => undefined).finally(() => { clearTimeout(timer); modelControlBusy = false; });
   }
 
   async function tick(): Promise<void> {
@@ -288,6 +372,11 @@ export function apply(ctx: Context, config: Config): void {
       }
 
       const drainId = read<{ id: string }>(inChannel('drain.json'))?.id;
+      if (observer) observer.scan(agent);
+      if (!drainId && agent.status === 'idle' && !modelControlBusy && !readMaintenance(config.dir)) {
+        const pending = activatePendingModel(agent, config.dir);
+        if (pending) await confirmPendingModel(agent, config.dir, pending, () => ctx.sessions.flush(agent!.session));
+      }
       if (!drainId) handleModelControl(agent);
       if (!drainId || agent.status !== 'idle') drained = undefined;
       else if (drained !== drainId && await ctx.sessions.flush(agent.session) && agent.status === 'idle') drained = drainId;
@@ -313,24 +402,25 @@ export function apply(ctx: Context, config: Config): void {
         return;
       }
 
-      if (scannedBatch !== offer.id) {
-        scannedBatch = offer.id;
+      const messageId = inboxMessageId(offer);
+      if (scannedBatch !== messageId) {
+        scannedBatch = messageId;
         scannedSeq = undefined;
         progress = undefined;
       }
       if (progress?.phase === 'finished') return;
-      const path = join(config.intents, `${offer.id}.json`);
+      const path = join(config.intents, `${offer.id}${offer.recovery ? '-model-recovery' : ''}.json`);
       const intent = read<{ floor: number }>(path);
       if (intent) {
         if (scannedSeq === agent.session.seq) return;
         const seq = agent.session.seq;
-        const evidence = await findEvidence(ctx, config.sessionId, offer.id, intent.floor);
+        const evidence = await findEvidence(ctx, config.sessionId, offer, intent.floor);
         if (evidence && !await ctx.sessions.flush(agent.session)) throw new Error('DSH storage did not acknowledge flush');
-        progress = evidence ?? { id: offer.id, phase: 'uncertain' };
+        progress = evidence ?? { id: offer.id, phase: 'uncertain', recovery: offer.recovery };
         scannedSeq = seq;
         return;
       }
-      if (offer.acceptedAt) {
+      if (offer.acceptedAt && !offer.recovery) {
         progress = { id: offer.id, phase: 'uncertain' };
         return;
       }
@@ -352,9 +442,9 @@ export function apply(ctx: Context, config: Config): void {
               attachments: event.qq.segments.flatMap((entry, segment) =>
                 ['image', 'forward', 'record', 'file', 'video'].includes(entry.type) ? [{ segment, type: entry.type }] : []) } })).join('\n');
         agent.followup({
-          id: `botmosire-${offer.id}`, role: 'user',
-          content: [{ type: 'text', text }],
-          source: { kind: 'botmosire-inbox', batchId: offer.id },
+          id: messageId, role: 'user',
+          content: [{ type: 'text', text: offer.recovery ? `恢复 Inbox 原批次 ${offer.id}。上次模型请求中止。\n${text}` : text }],
+          source: { kind: 'botmosire-inbox', batchId: offer.id, ...(offer.recovery ? { modelRecovery: true } : {}) },
         });
       }
     } catch {
@@ -377,7 +467,8 @@ export function apply(ctx: Context, config: Config): void {
           preset: agent && effectivePreset(agent),
           presets,
           modelControl: !!agent?.model && !!ctx.llm,
-          model: agent && currentDshModel(agent),
+          model: agent && currentDshModel(agent, config.dir),
+          modelRecovery: observer && revision ? { protocol: modelRecoveryProtocol, revision: revision(), active: observer.status() } : undefined,
           drained: agent?.status === 'idle' ? drained : undefined,
           error: issue, batch: progress,
         } satisfies DshReport);
@@ -391,6 +482,10 @@ export function apply(ctx: Context, config: Config): void {
     disposed = true;
     clearInterval(timer);
     stopRecovery?.();
+    stopStep?.();
+    stopClaimed?.();
+    stopStream?.();
+    observer?.close();
     tools.dispose();
     await resume?.dispose();
   });

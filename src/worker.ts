@@ -65,6 +65,11 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         case 'ingest': return inbox.ingest(payload as SourceEvent);
         case 'offer': return inbox.offer(payload !== false);
         case 'active': return inbox.activeBatch();
+        case 'model-review': return inbox.reviewModelBatch(payload as Parameters<Inbox['reviewModelBatch']>[0]);
+        case 'prepare-model-recovery': {
+          const { id, incident } = payload as { id: string; incident: string };
+          return inbox.prepareModelRecovery(id, incident);
+        }
         case 'accept': return inbox.accept(String(payload));
         case 'finish': {
           const result = payload as { id: string; outcome: string };

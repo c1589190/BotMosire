@@ -42,6 +42,8 @@ export interface Batch {
   sessionId: string;
   messages: SourceEvent[];
   acceptedAt: string | null;
+  recovery?: number;
+  recoveryOwner?: string;
   debug?: { requestId: string; expiresAt: number };
   low?: { count: number; through: number; conversations: { source: string; kind: unknown; peer: unknown; count: number;
     lastSequence: number; preview: string }[] };
@@ -122,6 +124,15 @@ export class Inbox {
     const batchColumns = this.db.prepare('PRAGMA table_info(batches)').all();
     if (!batchColumns.some(column => column.name === 'outcome')) {
       this.db.exec('ALTER TABLE batches ADD COLUMN outcome TEXT');
+    }
+    if (!batchColumns.some(column => column.name === 'model_review')) {
+      this.db.exec('ALTER TABLE batches ADD COLUMN model_review TEXT');
+    }
+    if (!batchColumns.some(column => column.name === 'model_recovery')) {
+      this.db.exec('ALTER TABLE batches ADD COLUMN model_recovery INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!batchColumns.some(column => column.name === 'model_recovery_owner')) {
+      this.db.exec('ALTER TABLE batches ADD COLUMN model_recovery_owner TEXT');
     }
     if (!batchColumns.some(column => column.name === 'priority')) {
       this.db.exec("ALTER TABLE batches ADD COLUMN priority TEXT NOT NULL DEFAULT 'immediate'");
@@ -305,6 +316,21 @@ export class Inbox {
     return previous?.finished_at === null && typeof previous.accepted_at === 'string' ? now - Date.parse(previous.accepted_at) : null;
   }
 
+  reviewModelBatch(value: { id: string; turn?: number; endSeq?: number; reason: string;
+    tools?: { sequence: number; operation?: string }[] }): void {
+    const { id, ...evidence } = value;
+    this.db.prepare(`UPDATE batches SET model_review = ?, outcome = 'model-review', finished_at = ?
+      WHERE id = ? AND finished_at IS NULL`).run(JSON.stringify(evidence), new Date().toISOString(), id);
+  }
+
+  prepareModelRecovery(id: string, incident: string): boolean {
+    const changed = this.db.prepare(`UPDATE batches SET model_recovery = 1, model_recovery_owner = ? WHERE id = ?
+      AND accepted_at IS NOT NULL AND finished_at IS NULL AND model_recovery = 0`).run(incident, id);
+    if (changed.changes) return true;
+    const row = this.db.prepare('SELECT model_recovery_owner FROM batches WHERE id = ? AND finished_at IS NULL').get(id);
+    return row?.model_recovery_owner === incident;
+  }
+
   skipExpiredDebug(id: string): void {
     const result = this.db.prepare(`UPDATE batches SET outcome = 'expired', finished_at = COALESCE(finished_at, ?)
       WHERE id = ? AND accepted_at IS NULL AND EXISTS (
@@ -316,21 +342,23 @@ export class Inbox {
 
   activeBatch(): Batch | null {
     const row = this.db.prepare(`
-      SELECT b.id, s.session_id, b.accepted_at, b.priority FROM batches b JOIN binding s ON s.slot = b.binding
+      SELECT b.id, s.session_id, b.accepted_at, b.priority, b.model_recovery, b.model_recovery_owner FROM batches b JOIN binding s ON s.slot = b.binding
       WHERE b.finished_at IS NULL
     `).get();
     if (!row) return null;
     const id = String(row.id);
     const sessionId = String(row.session_id);
     const acceptedAt = row.accepted_at === null ? null : String(row.accepted_at);
-    if (row.priority === 'low') return { id, sessionId, acceptedAt, messages: [], low: this.lowDigest(id) };
+    const recovery = row.model_recovery === 1 ? 1 : undefined;
+    const recoveryOwner = typeof row.model_recovery_owner === 'string' ? row.model_recovery_owner : undefined;
+    if (row.priority === 'low') return { id, sessionId, acceptedAt, recovery, recoveryOwner, messages: [], low: this.lowDigest(id) };
     const messages = this.db.prepare(`
       SELECT sequence, source, event_id AS id, body AS text, qq FROM messages WHERE batch_id = ? ORDER BY sequence
     `).all(id).map(row => this.message(row));
     const debug = messages[0]?.source === debugSource && this.db.prepare(`SELECT request_id, expires_at
       FROM debug_requests WHERE request_id = ?`).get(messages[0].id);
     return {
-      id, sessionId, acceptedAt,
+      id, sessionId, acceptedAt, recovery, recoveryOwner,
       messages,
       debug: debug ? { requestId: String(debug.request_id), expiresAt: Number(debug.expires_at) } : undefined,
     };
@@ -369,6 +397,10 @@ export class Inbox {
       completed: Number(this.db.prepare('SELECT COUNT(*) AS count FROM batches WHERE finished_at IS NOT NULL').get()?.count),
       lastFinished: this.db.prepare(`SELECT id, outcome FROM batches WHERE finished_at IS NOT NULL
         ORDER BY rowid DESC LIMIT 1`).get() ?? null,
+      modelReview: this.db.prepare(`SELECT id, finished_at AS finishedAt,
+        model_review AS evidence, (SELECT COUNT(*) FROM messages m WHERE m.batch_id = b.id AND m.handled_at IS NULL) AS outstanding
+        FROM batches b WHERE b.outcome = 'model-review' ORDER BY b.rowid DESC LIMIT 20`).all()
+        .map(row => ({ ...row, evidence: JSON.parse(String(row.evidence)) })),
       immediateReady, nextLowAt, lowPriorityIntervalMs: this.lowIntervalMs,
       active: active ?? null,
     };
