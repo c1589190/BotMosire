@@ -166,8 +166,9 @@ tools.push(
   { name: 'qq_transcribe', description: 'Transcribe the selected QQ voice segment using DeepSeek ASR. Only the selected audio is sent to the service.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
       additionalProperties: false, required: ['sequence', 'segment'] } },
-  { name: 'harness_upgrade', description: 'Prepare a verified BotMosire release or schedule the runtime and DSH bridge phases separately. Runtime and bridge requests return an operation ID. Use status to retrieve results after the session resumes.',
-    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['prepare', 'runtime', 'bridge', 'status'] },
+  { name: 'harness_upgrade', description: 'Manage BM and DSH upgrades. check lists versions. host-prepare takes exact version (DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then runtime and bridge separately. Query status after resume.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['prepare', 'runtime', 'bridge', 'status', 'check', 'host-prepare', 'host-switch', 'host-rollback'] },
+      version: string, nodeVersion: string, candidate: string, plugins: { type: 'object', additionalProperties: string },
       tag: string, sha256: string, archive: string, operation: string }, additionalProperties: false, required: ['action'] } },
 );
 const versions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
@@ -228,6 +229,11 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
 
 function upgradeCommand(args: Record<string, unknown>): string[] {
   const { action, tag, sha256, archive, operation } = args;
+  if (action === 'check' || action === 'host-rollback') return [action];
+  if (action === 'host-switch' && typeof args.candidate === 'string') return [action, args.candidate];
+  if (action === 'host-prepare' && typeof args.version === 'string' && typeof args.nodeVersion === 'string') {
+    return [action, args.version, args.nodeVersion, JSON.stringify(args.plugins ?? {})];
+  }
   if (action === 'status' && (operation === undefined || typeof operation === 'string')) return ['status', ...(operation ? [operation] : [])];
   if ((action === 'runtime' || action === 'bridge') && typeof tag === 'string') return [action, tag];
   if (action === 'prepare' && typeof tag === 'string' && typeof sha256 === 'string' &&

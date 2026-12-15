@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { clearInboxPause, readInboxPause, type InboxPause } from './dsh-inbox-recovery.js';
@@ -14,6 +14,17 @@ import type { DshLaunchSettings } from './runtime-config.js';
 import type { BridgeModelRequest, ModelSelection } from './dsh-model.js';
 import { modelEventPath, readOptional, type ModelObservation } from './model-recovery.js';
 import type { DshModelObserver } from './dsh-model-observer.js';
+
+interface Host {
+  id: string;
+  node: string;
+  entry: string;
+  profile: string;
+  home: string;
+  baseProfile: string;
+  version: string;
+  nodeVersion: string;
+}
 
 export interface DshOptions {
   sessionId: string;
@@ -31,6 +42,7 @@ export interface DshReport {
   mcp: string;
   toolsTransport?: 'native' | 'mcp';
   toolsReady?: boolean;
+  managementProbe?: 'passed' | 'failed';
   bridgeVersion?: string;
   inboxRecovery?: boolean;
   inboxPausePending?: InboxPause;
@@ -62,6 +74,7 @@ export class DshRuntime {
   private modelPending = false;
   private lastBridgeAt = 0;
   private recovering?: Promise<void>;
+  private host?: Host;
   private recoveryCount = 0;
   private recoveryRetryAt = 0;
   private recoveryError?: string;
@@ -145,6 +158,9 @@ export class DshRuntime {
     try { writeFileSync(revisionKey, randomUUID(), { mode: 0o600, flag: 'wx' }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
     const bridge = this.bridge();
+    this.host = this.selectedHost();
+    const profile = this.host?.profile ?? this.options.profile;
+    const executable = this.host ? [this.host.node, this.host.entry] : ['dsh'];
     const generation = randomUUID();
     const channel = join(this.dir, `dsh-${generation}`);
     privateDirectory(channel);
@@ -154,14 +170,14 @@ export class DshRuntime {
     writeFileSync(patch, JSON.stringify([{ insert: [{
       id: 'botmosire-bridge', name: pathToFileURL(bridge.path).href,
       config: { channel, intents, generation, sessionId: this.options.sessionId, dir: this.dir, entry: this.entry,
-        preset: readDshPresetSelection(this.dir), recovery: { home: this.options.home, profile: this.options.profile } },
+        preset: readDshPresetSelection(this.dir), recovery: { home: this.options.home, profile } },
     }] }]), { mode: 0o600 });
 
     writeJson(join(channel, 'lease.json'), { time: Date.now() });
     const child = spawn('flock', ['-n', '-F', join(this.options.home, 'botmosire-web.lock'),
-      'dsh', '--profile', this.options.profile, '--patch', patch, '--no-open', '--host', '127.0.0.1',
+      ...executable, '--profile', profile, '--patch', patch, '--no-open', '--host', '127.0.0.1',
       '--port', String(this.options.port)], {
-      env: { ...process.env, DSH_HOME: this.options.home },
+      env: { ...process.env, ...(this.host && { PATH: dirname(this.host.node) + ':' + process.env.PATH }), DSH_HOME: this.options.home },
       stdio: ['ignore', 'inherit', 'inherit'],
       detached: true,
     });
@@ -198,7 +214,7 @@ export class DshRuntime {
 
   status() {
     const report = this.report();
-    return { pid: this.child?.pid ?? null, generation: this.generation ?? null, ready: report?.ready === true, report,
+    return { launch: this.launchSettings(), host: this.host ?? null, pid: this.child?.pid ?? null, generation: this.generation ?? null, ready: report?.ready === true, report,
       bridge: this.activeBridge ?? null, lastExit: this.exit,
       recovery: { count: this.recoveryCount, active: !!this.recovering, error: this.recoveryError } };
   }
@@ -220,6 +236,25 @@ export class DshRuntime {
     if (status.state === 'error') throw new Error('Could not read the saved Inbox pause.');
     if (status.state === 'paused') clearInboxPause(this.dir);
     return { state: 'active', resumedBatch: status.state === 'paused' ? status.pause.batchId : null };
+  }
+
+  private selectedHost(): Host | undefined {
+    const path = join(this.dir, 'dsh-host.json');
+    let host: Host | null;
+    try { host = JSON.parse(readFileSync(path, 'utf8')); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (!host) return;
+    if (host.home !== this.options.home || host.baseProfile !== this.options.profile) {
+      throw new Error('Roll back the managed DSH host before changing its home or base profile');
+    }
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(host.profile) ||
+        ![host.node, host.entry].every(file => isAbsolute(file) && statSync(file).isFile())) {
+      throw new Error('Invalid DSH host selection');
+    }
+    return host;
   }
 
   private bridge(): { path: string; version: string } {

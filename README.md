@@ -340,6 +340,31 @@ botmosire --data-dir DIR upgrade bridge v0.1.2
 
 Agent 可调用 `harness_upgrade` 执行同样的操作。用 v0.1.1 引导时，可在 DSH 终端运行新版发布包中的 `python3 scripts/upgrade.py --data-dir DIR ...`。首次切换前由升级执行器确认一段空闲时间。支持暂停交接的运行时会在升级期间停止启动新 Inbox 回合。
 
+### DSH 宿主升级
+
+Agent 使用 `bm_harness_upgrade`，stdio MCP 使用 `harness_upgrade`，CLI 使用以下命令。三个入口共用执行器和回执。需要上述 systemd 配置、Python 3.12+、pnpm 和可用的 npm 仓库。发布包需同时包含 `scripts/upgrade.py`、`scripts/host_upgrade.py` 和 `scripts/dsh-offline.cjs`。首次使用先按上节部署包含新能力的 BM 和桥接。
+
+```bash
+botmosire --data-dir DIR upgrade check
+botmosire --data-dir DIR upgrade host-prepare 0.3.0-rc.2 26.13.1
+botmosire --data-dir DIR upgrade status PREPARE_ID
+botmosire --data-dir DIR upgrade host-switch PREPARE_ID
+botmosire --data-dir DIR upgrade status SWITCH_ID
+botmosire --data-dir DIR upgrade host-rollback
+```
+
+每行是独立操作。最后一行只在需要退回上一个宿主时执行。`check` 查询 BM、DSH、Node 及公开插件的版本，查询失败的版本为 null。Agent 自行评估版本，候选使用精确版本号。准备的工具参数例如 `{"action":"host-prepare","version":"0.3.0-rc.2","nodeVersion":"26.13.1"}`。可选 `plugins` 是已有依赖名到精确版本的映射，CLI 将映射作为第三个 JSON 参数。未指定时复制当前 profile。pnpm 安装关闭生命周期脚本。
+
+**生产回执会唤醒真实 Agent。** 即使从 CLI 发起准备，预检结束后生产 Agent 也会收到结果，可能按原有策略发送 QQ 消息。需要静默演练时使用隔离实例和模拟来源。单独查询 check 或 status 不触发回执。
+
+准备、切换和主动回滚立即返回操作 ID，终态事件写入 Inbox。准备成功后读 `PREPARED` 回执，将其中的 `candidate` 传给 `{"action":"host-switch","candidate":"..."}`。原会话恢复后用 `{"action":"status","operation":"..."}` 核对结果。升级器不定时追随最新版本。选择托管宿主期间切换基础 home 或 profile 前先退回原启动配置。
+
+RC2 与旧版 dsh-mcp-connector 0.2.97 不兼容。含此插件时可在准备请求指定 `"plugins":{"dsh-mcp-connector":"0.2.130"}`。预检会检查 DSH 跳过的插件包，并通过离线模型调用管理工具，处理一条模拟消息。预检使用临时 HOME、独立数据目录、复制的会话与 profile、随机回环端口和模拟来源。自定义插件的绝对路径、外部服务及插件自有数据需单独核对。切换前等待会话落盘，停下 DSH 后备份绑定会话，BM 和 Inbox 继续运行。新代次必须恢复同一会话、预设、模型控制、来源和真实管理工具调用。失败回滚只还原本次绑定会话及宿主选择，不回退 Inbox 或撤销外部动作。主动退回旧版沿用最新会话。
+
+`ROLLED_BACK` 表示候选失败且旧宿主已验收。`RECOVERY_FAILED` 表示恢复未通过，应检查操作回执、systemd 日志与 DSH_HOME 下的 `botmosire-snapshots`，保留现场。私有安装及预检日志位于 `DIR/upgrade/hosts/准备ID/`，可能含 Web 登录信息。保留仍被当前或上一次选择引用的目录。
+
+开发时运行 `npm test`。提供两个 dsh 绝对路径可启用隔离的真实宿主测试，示例为 `BM_DSH_TEST_BINS=/old/bin/dsh:/new/bin/dsh npm test`。测试使用旧版会话和离线模型，不接入 QQ。
+
 ## Contributors
 
 - [M.Hikari (@c1589190)](https://github.com/c1589190) · 项目维护者

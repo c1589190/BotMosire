@@ -2,3 +2,4 @@
 /node_modules/
 /dist/
 /.botmosire/
+/scripts/__pycache__/

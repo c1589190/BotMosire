@@ -48,6 +48,7 @@ class Supervisor {
   private lastStatus = '';
   private stopping = false;
   private agentEnabled = true;
+  private nextUpgradeCheck = 0;
   private needsOffer = true;
   private current: { id: string; generation: string } | null = null;
   private inboxStatus: ReturnType<Inbox['status']> | null = null;
@@ -108,6 +109,7 @@ class Supervisor {
       while (!this.stopping) {
         try {
           this.maintenance = readMaintenance(this.dir);
+          if (!this.maintenance) this.dsh?.clearDrain();
           this.startWorkers();
           if (!pluginsStarted && this.workers.get('inbox')?.ready) {
             pluginsStarted = true;
@@ -120,6 +122,10 @@ class Supervisor {
             const events = this.dsh.modelEvents();
             this.modelHealth.absorb(events.map(event => event.value));
             for (const event of events) event.accept();
+          }
+          if (!this.stopping && this.dsh && !this.maintenance && Date.now() >= this.nextUpgradeCheck) {
+            this.nextUpgradeCheck = Date.now() + 1000;
+            await this.collectUpgradeResults().catch(error => { this.lastError = describe(error); });
           }
           if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
           if (!this.stopping && this.dsh) await this.syncMemoryContext();
@@ -179,6 +185,24 @@ class Supervisor {
     const child = this.workers.get(role);
     if (!child?.ready) throw new Error(`${role} is not ready`);
     return child;
+  }
+
+  private async collectUpgradeResults(): Promise<void> {
+    const pending = join(this.dir, 'upgrade', 'pending');
+    let files: string[];
+    try { files = readdirSync(pending); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    for (const file of files) {
+      if (!/^[a-f0-9-]{36}\.json$/.test(file)) continue;
+      const path = join(pending, file);
+      const { id, phase, state } = JSON.parse(readFileSync(path, 'utf8'));
+      await this.ingest({ source: 'botmosire-upgrade', id, wake: true,
+        text: `Host operation ${phase} ${id} finished with state ${state}. Check harness_upgrade status with this operation ID.` });
+      rmSync(path, { force: true });
+    }
   }
 
   private async syncMemoryContext(): Promise<void> {
@@ -421,6 +445,23 @@ class Supervisor {
         return result;
       }
       case 'memory': return this.worker('inbox').call('memory', command.slice(1));
+      case 'upgrade-host': {
+        const [, operation, phase] = command;
+        if (!this.dsh || readMaintenance(this.dir)?.id !== operation) throw new Error('Missing host maintenance window');
+        if (phase === 'drain') this.dsh.requestDrain(operation);
+        if (phase === 'stop') {
+          const report = this.dsh.report();
+          if (this.dshBatch || this.inboxStatus?.active || this.mediaRequests.size || report?.busy) {
+            throw new Error('Cannot stop an active DSH host');
+          }
+          await this.dsh.stop();
+        }
+        if (phase === 'start') {
+          if (this.dsh.pid) throw new Error('Previous DSH process is still running');
+          await this.dsh.restart();
+        }
+        return { phase };
+      }
       case 'upgrade-reload-bridge': {
         const report = this.dsh?.report();
         const inbox = await this.worker('inbox').call<ReturnType<Inbox['status']>>('status');

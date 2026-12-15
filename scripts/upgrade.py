@@ -180,15 +180,16 @@ class Upgrade:
         paths = sorted(self.state.glob('*.json'), key=lambda path: path.stat().st_mtime_ns, reverse=True)[:10]
         return [read(path) for path in paths]
 
-    def enqueue(self, phase, tag):
-        self.prepared(tag)
+    def enqueue(self, phase, tag=None, **options):
+        if phase in ('runtime', 'bridge'):
+            self.prepared(tag)
         operation = str(uuid.uuid4())
         path = self.receipt(operation)
-        record = {'id': operation, 'phase': phase, 'tag': tag, 'state': 'QUEUED', 'createdAt': now_ms()}
+        record = {'id': operation, 'phase': phase, 'tag': tag, **options, 'state': 'QUEUED', 'createdAt': now_ms()}
         write(path, record)
         try:
             run('systemd-run', '--user', '--quiet', '--collect', '--unit', f'botmosire-upgrade-{operation}',
-                sys.executable, str(Path(__file__).resolve()), '--data-dir', str(self.data), 'execute', operation)
+                '--setenv=PATH=' + os.environ['PATH'], sys.executable, str(Path(__file__).resolve()), '--data-dir', str(self.data), 'execute', operation)
         except subprocess.SubprocessError:
             write(path, {**record, 'state': 'FAILED', 'error': 'Could not launch the independent systemd user unit'})
             raise RuntimeError('Could not launch the independent upgrade unit')
@@ -222,14 +223,24 @@ class Upgrade:
         record = read(path)
         try:
             with self.lock():
+                record = read(path)
                 if record['state'] != 'QUEUED':
                     return record
+                if record['phase'].startswith('host-'):
+                    from host_upgrade import Hosts
+                    return Hosts(self).execute(path, record)
                 return self.change(path, record)
         except Exception as exc:
             record = read(path)
-            if record['state'] not in ('SUCCEEDED', 'ROLLED_BACK'):
+            if record['state'] not in ('SUCCEEDED', 'ROLLED_BACK', 'RECOVERY_FAILED', 'PREPARED'):
                 write(path, {**record, 'state': 'FAILED', 'error': str(exc)[:400], 'finishedAt': now_ms()})
             raise
+        finally:
+            # The Agent may have exited while this independent unit was running.
+            final = read(path)
+            if final['phase'].startswith('host-') and final.get('finishedAt'):
+                pending = private_dir(self.state / 'pending')
+                write(pending / (operation + '.json'), {key: final[key] for key in ('id', 'state', 'phase')})
 
     def change(self, path, record):
         phase, tag, operation = (record[key] for key in ('phase', 'tag', 'id'))
@@ -324,11 +335,21 @@ def main():
     prep.add_argument('--archive', type=Path)
     for phase in ('runtime', 'bridge'):
         commands.add_parser(phase).add_argument('tag')
+    commands.add_parser('check')
+    host = commands.add_parser('host-prepare')
+    host.add_argument('version')
+    host.add_argument('nodeVersion')
+    host.add_argument('plugins', nargs='?', type=json.loads, default={})
+    commands.add_parser('host-switch').add_argument('candidate')
+    commands.add_parser('host-rollback')
     commands.add_parser('status').add_argument('operation', nargs='?')
     commands.add_parser('execute').add_argument('operation')
     args = parser.parse_args()
     service = Upgrade(args.data_dir)
-    if args.command == 'prepare':
+    if args.command == 'check' or args.command.startswith('host-'):
+        from host_upgrade import Hosts
+        result = Hosts(service).request(args)
+    elif args.command == 'prepare':
         result = service.prepare(args.tag, args.sha256, args.archive)
     elif args.command == 'status':
         result = service.status(args.operation)

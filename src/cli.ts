@@ -26,6 +26,7 @@ botmosire [--data-dir DIR] harness restart [REQUEST_ID] | operation OPERATION_ID
 botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset [REQUEST_ID]
 botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore [--immediate]
 botmosire [--data-dir DIR] harness model health | policy JSON | resume
+botmosire [--data-dir DIR] upgrade check | host-prepare DSH NODE [PLUGINS_JSON] | host-switch ID | host-rollback
 botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
@@ -253,6 +254,10 @@ async function main(args: string[]): Promise<void> {
       result = await submit(dir, validateCommand(input));
     }
     console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (action === '--upgrade-host' && args.length === 3) {
+    console.log(JSON.stringify(await submit(dir, validateCommand(['upgrade-host', arg, args[2]]))));
     return;
   }
   if (action === '--reload-upgrade-bridge' && args.length === 2) {

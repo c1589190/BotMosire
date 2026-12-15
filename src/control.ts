@@ -70,6 +70,7 @@ export type Command =
   | ['inbox-ack', InboxSelection]
   | ['inbox-ack-scope', ScopeSelection]
   | ['upgrade-reload-bridge', string]
+  | ['upgrade-host', string, 'drain' | 'stop' | 'start']
   | ['dsh-operation', DshOperationRequest]
   | ['dsh-preset-list']
   | ['agent-start' | 'agent-stop' | 'finish' | 'dsh-cancel'];
@@ -161,6 +162,8 @@ export function validateCommand(value: unknown): Command {
   }
   if (value.length === 3 && action === 'qq-recall') return [action, checkOperation(id), checkSequence(body)];
 
+  if (action === 'upgrade-host' && value.length === 3 && typeof id === 'string' && uuidPattern.test(id) &&
+      (value[2] === 'drain' || value[2] === 'stop' || value[2] === 'start')) return [action, id, value[2]];
   if (action === 'upgrade-reload-bridge' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, id];
   if (action === 'dsh-preset-list' && value.length === 1) return [action];
   if (action === 'dsh-operation' && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {

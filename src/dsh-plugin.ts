@@ -7,7 +7,7 @@ import type { Batch } from './inbox.js';
 import { writeJson } from './local.js';
 import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
-import { statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { readPluginCatalog } from './plugins.js';
 import { executeTool, nativeToolName, nativeTools } from './mcp.js';
 import { activatePendingModel, confirmPendingModel, controlDshModel, currentDshModel, type BridgeModelRequest,
@@ -58,6 +58,10 @@ interface Context {
   sessionQuery: SessionQuery;
   llm: ModelLlm;
   tools?: {
+    setRoot?: unknown;
+    execute?(input: { agent: Agent; signal: AbortSignal; calls: {
+      type: 'tool-call'; id: string; name: string; arguments: string;
+    }[] }): Promise<{ results: { result: { isError: boolean; value?: unknown } }[] }>;
     register(definition: {
       name: string;
       description: string;
@@ -174,8 +178,22 @@ function registerBridgeTools(ctx: Context, config: Config) {
         name: nativeToolName(rawName), description, parameters,
         output: { schema: { type: 'string' }, render: (_args, text) => [{ type: 'text', text }] },
         async execute(args) { return JSON.stringify(await executeTool(config.dir, rawName, args, true)); },
-      }, when && { when });
+      }, when && !registry.setRoot ? { when } : undefined);
+    // RC2 dropped register(definition, { when }). Keep conditional tools out
+    // of its registry until the source is available.
+    const conditional = nativeTools(config.dir).filter(tool => registry.setRoot && tool.when);
+    const visible = new Map<string, () => void>();
+    disposers.push(() => { for (const remove of visible.values()) remove(); });
     const refresh = () => {
+      for (const tool of conditional) {
+        const remove = visible.get(tool.name);
+        if (tool.when!()) {
+          if (!remove) visible.set(tool.name, register(tool.rawName, tool.description, tool.inputSchema));
+        } else if (remove) {
+          remove();
+          visible.delete(tool.name);
+        }
+      }
       const file = statSync(join(config.dir, 'plugin-tools.json'), { throwIfNoEntry: false });
       const key = file ? file.ino + ':' + file.mtimeMs : '';
       if (key === lastCatalog) return;
@@ -196,6 +214,7 @@ function registerBridgeTools(ctx: Context, config: Config) {
     };
     try {
       for (const tool of nativeTools(config.dir)) {
+        if (registry.setRoot && tool.when) continue;
         disposers.push(register(tool.rawName, tool.description, tool.inputSchema, tool.when));
       }
       refresh();
@@ -222,6 +241,9 @@ export function apply(ctx: Context, config: Config): void {
   let disposed = false;
   let contextError = false;
   let working = false;
+  let checkedAgent: Agent | undefined;
+  let probeAfter = 0;
+  let managementProbe: 'passed' | 'failed' | undefined;
   let resume: Awaited<ReturnType<Context['agents']['resume']>> | undefined;
   let tryResumeAfter = 0;
   let lastCancel: string | undefined;
@@ -371,6 +393,26 @@ export function apply(ctx: Context, config: Config): void {
         return;
       }
 
+      if (ctx.tools?.execute && checkedAgent !== agent && agent.status === 'idle' && Date.now() >= probeAfter) {
+        probeAfter = Date.now() + 5000;
+        const upgrade = existsSync(join(config.dir, 'upgrade.json'));
+        try {
+          const response = await ctx.tools.execute({
+            agent, signal: AbortSignal.timeout(5000),
+            calls: [{ type: 'tool-call', id: 'bm-probe-' + config.generation,
+              name: nativeToolName(upgrade ? 'harness_upgrade' : 'harness_status'),
+              arguments: upgrade ? '{"action":"status"}' : '{}' }],
+          });
+          const result = response.results[0]?.result;
+          const value = !result?.isError && typeof result?.value === 'string' && JSON.parse(result.value);
+          if (upgrade ? !Array.isArray(value) : value?.processes?.agent?.generation !== config.generation) {
+            throw new Error('Unexpected management response');
+          }
+          checkedAgent = agent;
+          managementProbe = 'passed';
+        } catch { managementProbe = 'failed'; }
+      }
+
       const drainId = read<{ id: string }>(inChannel('drain.json'))?.id;
       if (observer) observer.scan(agent);
       if (!drainId && agent.status === 'idle' && !modelControlBusy && !readMaintenance(config.dir)) {
@@ -460,6 +502,7 @@ export function apply(ctx: Context, config: Config): void {
           mcp: toolsState,
           toolsTransport: tools.transport,
           toolsReady: toolsState === 'connected',
+          managementProbe: checkedAgent === agent && agent ? managementProbe : managementProbe === 'failed' ? 'failed' : undefined,
           bridgeVersion: version,
           inboxRecovery: !!stopRecovery,
           inboxPausePending: pendingPause,

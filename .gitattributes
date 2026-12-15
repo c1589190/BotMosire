@@ -1,3 +1,5 @@
 /scripts/upgrade.py text eol=lf
 /src/cli.ts text eol=lf
 /test/fixtures/dsh-web.mjs text eol=lf
+/scripts/host_upgrade.py text eol=lf
+/scripts/test-host-upgrade.sh text eol=lf

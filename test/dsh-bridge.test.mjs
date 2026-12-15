@@ -198,3 +198,45 @@ test('DSH registers and disposes one native BotMosire catalog with the shared di
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('RC2 registers conditional tools only while applicable and checks scoped management calls', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmosire-rc2-tools-'));
+  const registered = new Map();
+  const agent = { session: { id: 'fixture', seq: 0 }, status: 'idle' };
+  let dispose;
+  try {
+    writeFileSync(join(dir, 'lease.json'), JSON.stringify({ time: Date.now() }));
+    writeFileSync(join(dir, 'status.json'), '{"onebotConfigured":true}');
+    apply({
+      agents: { get: () => agent },
+      sessionQuery: { listEvents: async () => [] },
+      agentPresets: { presetForSession: () => 'standard' },
+      tools: {
+        setRoot() { assert.fail('BM must not replace the host root'); },
+        register(tool, options) {
+          assert.equal(options, undefined);
+          registered.set(tool.name, tool);
+          return () => registered.delete(tool.name);
+        },
+        async execute(request) {
+          assert.equal(request.agent, agent);
+          assert.equal(request.calls[0].name, 'bm_harness_status');
+          return { results: [{ result: { isError: true } }] };
+        },
+      },
+      effect(setup) { dispose = setup(); },
+    }, { dir, channel: dir, intents: dir, sessionId: agent.session.id, generation: 'fixture' });
+    assert.ok(!registered.has('bm_mock_info'));
+    writeFileSync(join(dir, 'status.json'), '{"onebotConfigured":false}');
+    await delay(300);
+    assert.ok(registered.has('bm_mock_info'));
+    const report = JSON.parse(readFileSync(join(dir, 'report.json')));
+    assert.equal(report.managementProbe, 'failed');
+    writeFileSync(join(dir, 'status.json'), '{"onebotConfigured":true}');
+    await delay(300);
+    assert.ok(!registered.has('bm_mock_info'));
+  } finally {
+    await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
