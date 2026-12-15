@@ -207,7 +207,8 @@ export function validateCommand(value: unknown): Command {
   if (action === 'qq-quote' && value.length === 3 && integer(id, 1) && integer(body, 0, 10)) return [action, id, body];
   if (action === 'qq-history' && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
     const { account, kind, peer, limit = 20, before, after } = id;
-    if (qqPeer(account) && qqPeer(peer) && (kind === 'group' || kind === 'private') && integer(limit, 1, 30) &&
+    if (!integer(limit, 1, 30)) throw new Error('qq_history limit must be an integer from 1 to 30. Use nextCursor for more messages.');
+    if (qqPeer(account) && qqPeer(peer) && (kind === 'group' || kind === 'private') &&
         (before === undefined || integer(before, 1)) && (after === undefined || integer(after, 0)) &&
         (before === undefined || after === undefined)) return [action, { account, kind, peer, limit, before, after }];
   }

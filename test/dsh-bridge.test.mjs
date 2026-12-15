@@ -30,7 +30,7 @@ test('DSH bridge defers busy sessions, reconciles intents, and registers stdio M
     const fd = openSync(output, 'w');
     try {
       return spawn(process.execPath, args, {
-        stdio: [input, fd, fd], env: { ...process.env, PATH: bin + ':' + process.env.PATH },
+        stdio: [input, fd, fd], env: { ...process.env, NODE_PATH: join(root, 'old-dsh'), PATH: bin + ':' + process.env.PATH },
       });
     } finally {
       closeSync(fd);
@@ -193,6 +193,47 @@ test('DSH registers and disposes one native BotMosire catalog with the shared di
     await dispose();
     dispose = undefined;
     assert.equal(tools.size, 0);
+  } finally {
+    await dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('bma3 reports missing scoped tools even when the native connection works', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmosire-inventory-'));
+  const session = { id: 'scoped' };
+  let agent = { session, status: 'running' };
+  const names = ['read_image', 'subagent', 'send_message', 'list_agents', 'interrupt_agent', 'wait_agent',
+    'plugin_manager', 'session_search', 'session_event_search', 'session_event_read', 'session_event_trace', 'session_trace'];
+  let dispose;
+  const report = () => JSON.parse(readFileSync(join(dir, 'report.json')));
+  try {
+    writeFileSync(join(dir, 'lease.json'), JSON.stringify({ time: Date.now() }));
+    apply({
+      agents: { get: () => agent },
+      agentPresets: { presetForSession: () => 'bma3' },
+      tools: {
+        register() { return () => {}; },
+        getAll(scope) {
+          assert.equal(scope, agent);
+          if (agent.unavailable) throw new Error('registry not mounted');
+          return names.map(name => ({ name }));
+        },
+      },
+      effect(setup) { dispose = setup(); },
+    }, { dir, channel: dir, intents: dir, sessionId: session.id, generation: 'fixture' });
+    assert.equal(report().mcp, 'connected');
+    assert.equal(report().toolsReady, false);
+    assert.deepEqual(report().missingTools, ['bash']);
+    names.push('bash');
+    agent = { ...agent };
+    await delay(300);
+    assert.equal(report().toolsReady, true);
+    assert.deepEqual(report().missingTools, []);
+    agent = { ...agent, unavailable: true };
+    await delay(300);
+    assert.equal(report().toolInventoryError, true);
+    assert.equal(report().toolsReady, false);
   } finally {
     await dispose?.();
     rmSync(dir, { recursive: true, force: true });

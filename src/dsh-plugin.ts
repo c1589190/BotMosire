@@ -59,6 +59,7 @@ interface Context {
   llm: ModelLlm;
   tools?: {
     setRoot?: unknown;
+    getAll?(scope: Agent): readonly { name: string }[];
     execute?(input: { agent: Agent; signal: AbortSignal; calls: {
       type: 'tool-call'; id: string; name: string; arguments: string;
     }[] }): Promise<{ results: { result: { isError: boolean; value?: unknown } }[] }>;
@@ -75,6 +76,11 @@ interface Context {
     list(): { name: string; status?: { state?: string } }[];
   };
 }
+
+// Only the bma3 preset promises these native tools. Other presets may deliberately omit them.
+const bma3Tools = [process.platform === 'win32' ? 'pwsh' : 'bash', 'read_image', 'subagent',
+  'send_message', 'list_agents', 'interrupt_agent', 'wait_agent', 'plugin_manager',
+  'session_search', 'session_event_search', 'session_event_read', 'session_event_trace', 'session_trace'];
 
 export const name = 'botmosire-bridge';
 export const inject = {
@@ -328,6 +334,21 @@ export function apply(ctx: Context, config: Config): void {
   const effectivePreset = (agent: Agent) => agent.ctx && ctx.agentPresets.composedPreset ?
     ctx.agentPresets.composedPreset(agent.ctx) : mountedPreset;
 
+  let inventory: { agent: Agent; until: number; missing?: string[] } | undefined;
+  function checkTools(agent: Agent) {
+    if (inventory?.agent === agent && Date.now() < inventory.until) return inventory.missing;
+    let missing: string[] | undefined;
+    try {
+      const definitions = ctx.tools?.getAll?.(agent);
+      if (definitions) {
+        const visible = new Set(definitions.map(tool => tool.name));
+        missing = bma3Tools.filter(name => !visible.has(name));
+      }
+    } catch { /* The scoped registry may be unavailable while DSH mounts plugins. */ }
+    inventory = { agent, until: Date.now() + 3000, missing };
+    return missing;
+  }
+
   const modelRequestPath = inChannel('model-request.json');
   function handleModelControl(agent: Agent): void {
     if (modelControlBusy || !agent.model || !ctx.llm) return;
@@ -495,19 +516,24 @@ export function apply(ctx: Context, config: Config): void {
       working = false;
       if (!disposed) {
         const toolsState = tools.state();
+        const preset = agent && effectivePreset(agent);
+        const needsInventory = agent && (preset ?? nativePreset(agent)) === 'bma3';
+        const missingTools = agent && needsInventory ? checkTools(agent) : undefined;
         writeJson(inChannel('report.json'), {
           generation: config.generation, sessionId: config.sessionId, time: Date.now(),
           ready: agent?.session.id === config.sessionId && !issue, busy: agent?.status === 'running',
           // Older runtime and upgrade readers use mcp as the tool-readiness field.
           mcp: toolsState,
           toolsTransport: tools.transport,
-          toolsReady: toolsState === 'connected',
+          toolsReady: toolsState === 'connected' && (!needsInventory || missingTools?.length === 0),
+          missingTools,
+          toolInventoryError: needsInventory && !missingTools ? true : undefined,
           managementProbe: checkedAgent === agent && agent ? managementProbe : managementProbe === 'failed' ? 'failed' : undefined,
           bridgeVersion: version,
           inboxRecovery: !!stopRecovery,
           inboxPausePending: pendingPause,
           nativePreset: agent && nativePreset(agent),
-          preset: agent && effectivePreset(agent),
+          preset,
           presets,
           modelControl: !!agent?.model && !!ctx.llm,
           model: agent && currentDshModel(agent, config.dir),

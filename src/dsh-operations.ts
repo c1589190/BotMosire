@@ -210,7 +210,7 @@ export class DshOperations {
       const report = this.dsh.report();
       if (!report || report.generation === oldGeneration || report.sessionId !== initial.sessionId) return;
       if (report.error === 'DSH_PRESET_MISMATCH') throw new Error('DSH restored the session with a different preset');
-      if (report.ready && report.mcp === 'connected' && (!expected || report.preset === expected)) return report;
+      if (report.ready && report.mcp === 'connected' && report.toolsReady !== false && (!expected || report.preset === expected)) return report;
     }, reconnectMs, signal, 'The new DSH process did not restore the session and MCP');
     let applied = false;
     try {

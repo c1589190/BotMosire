@@ -162,6 +162,7 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     send(41, '[CQ:reply,id=40] request');
     send(999, 'out of scope', 444);
     await status(s => s.inbox?.messages === 2 && s.inbox.active?.acceptedAt);
+    await assert.rejects(call(['qq', 'history', '111', 'private', '222', '--limit', '40']), /limit must be an integer from 1 to 30/);
     const newest = await call(['qq', 'history', '111', 'private', '222', '--limit', '1']);
     const quote = await mcp('qq_quote', { sequence: newest.messages[0].sequence });
     assert.equal(quote.quoted.qq.messageId, '40');

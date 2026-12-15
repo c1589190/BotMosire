@@ -42,6 +42,8 @@ export interface DshReport {
   mcp: string;
   toolsTransport?: 'native' | 'mcp';
   toolsReady?: boolean;
+  missingTools?: string[];
+  toolInventoryError?: boolean;
   managementProbe?: 'passed' | 'failed';
   bridgeVersion?: string;
   inboxRecovery?: boolean;
@@ -174,10 +176,14 @@ export class DshRuntime {
     }] }]), { mode: 0o600 });
 
     writeJson(join(channel, 'lease.json'), { time: Date.now() });
+    // A pnpm launcher's NODE_PATH can resolve the previous host's plugins first.
+    const env: NodeJS.ProcessEnv = { ...process.env, DSH_HOME: this.options.home };
+    delete env.NODE_PATH;
+    if (this.host) env.PATH = dirname(this.host.node) + ':' + process.env.PATH;
     const child = spawn('flock', ['-n', '-F', join(this.options.home, 'botmosire-web.lock'),
       ...executable, '--profile', profile, '--patch', patch, '--no-open', '--host', '127.0.0.1',
       '--port', String(this.options.port)], {
-      env: { ...process.env, ...(this.host && { PATH: dirname(this.host.node) + ':' + process.env.PATH }), DSH_HOME: this.options.home },
+      env,
       stdio: ['ignore', 'inherit', 'inherit'],
       detached: true,
     });

@@ -82,6 +82,12 @@ class TestHosts(TestCase):
             self.execute()
         self.assertFalse(self.started)
 
+    def test_disabled_tool_blocks_candidate(self):
+        self.log.write_text('dsh: disabling profile plugin row "tool-bash": incompatible')
+        with self.assertRaisesRegex(RuntimeError, 'disabled profile plugin tool-bash'):
+            self.execute()
+        self.assertFalse(self.started)
+
     def test_missing_management_tool_restores_snapshot(self):
         self.failure = 'tool'
         self.assertEqual(self.execute()['state'], 'ROLLED_BACK')

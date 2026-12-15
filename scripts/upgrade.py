@@ -207,6 +207,7 @@ class Upgrade:
         agent = status['processes'].get('agent') or {}
         report = agent.get('report') or {}
         if (not agent.get('ready') or report.get('mcp') != 'connected' or report.get('sessionId') != session or
+                report.get('toolsReady') is False or
                 (source and not (status.get('onebot') or {}).get('ready')) or
                 (version and status.get('version') != version) or
                 (bridge and (agent.get('bridge') or {}).get('path') != bridge['path']) or

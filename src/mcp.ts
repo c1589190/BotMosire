@@ -130,7 +130,7 @@ tools.push(
   { name: 'qq_reply', description: 'Send text or ordered parts to the QQ conversation associated with a local message sequence. Reuse the same operation ID for retries.',
     inputSchema: { type: 'object', properties: { operation: string, sequence: positive, text: string, parts: messageParts },
       additionalProperties: false, required: ['operation', 'sequence'] } },
-  { name: 'qq_history', description: 'Page local QQ conversation history including confirmed outgoing messages. Use nextCursor with the same before or after direction.',
+  { name: 'qq_history', description: 'Page local QQ conversation history including confirmed outgoing messages. Request 1 to 30 messages per page. Use nextCursor with the same before or after direction.',
     inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
       peer: string, limit, before: positive, after: index }, additionalProperties: false, required: ['account', 'kind', 'peer'] } },
   { name: 'qq_quote', description: 'Resolve the message quoted by an Inbox sequence and get nearby messages in the same conversation.',

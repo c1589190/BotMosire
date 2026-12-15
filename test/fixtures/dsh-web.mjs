@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+if (process.env.NODE_PATH) throw new Error('DSH inherited the previous host module path');
 const patch = process.argv[process.argv.indexOf('--patch') + 1];
 const { name, config } = JSON.parse(readFileSync(patch, 'utf8'))[0].insert[0];
 const { apply } = await import(name);

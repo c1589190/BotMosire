@@ -40,6 +40,9 @@ def latest(name):
 def require_bundles(log):
     # DSH can start and expose BM tools even when it discarded a profile bundle.
     for line in log.read_text(errors='replace').splitlines():
+        if 'disabling profile plugin row' in line.lower():
+            match = re.search(r'disabling profile plugin row "([^"]+)"', line, re.I)
+            raise RuntimeError('DSH disabled profile plugin ' + (match[1] if match else '(see preflight.log)'))
         if 'skipping profile bundle' in line.lower():
             match = re.search(r'skipping profile bundle "([^"]+)"', line, re.I)
             raise RuntimeError('DSH skipped profile bundle ' + (match[1] if match else '(see preflight.log)'))

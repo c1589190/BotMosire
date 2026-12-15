@@ -136,6 +136,8 @@ test('bma3 WAL import preserves the original tools, note IDs and context', { tim
     assert.equal(file.count, 2);
     assert.equal(file.chars, large.length);
     assert.match((await memory('view', { id: file.ids.at(-1) })).text, /最后一行$/);
+    writeFileSync(join(downloads, 'binary.bin'), Buffer.from([0x50, 0x4b, 0xff]));
+    await assert.rejects(raw('memory', 'write', '{"file":"binary.bin"}'), /Extract document text/);
     writeFileSync(join(root, 'outside.txt'), 'outside');
     symlinkSync(join(root, 'outside.txt'), join(downloads, 'symlink.txt'));
     await assert.rejects(raw('memory', 'write', '{"file":"symlink.txt"}'), /symlinks/);

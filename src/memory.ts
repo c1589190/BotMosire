@@ -103,15 +103,19 @@ function importText(dir: string, file: string): string {
       if (total !== stat.size || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) {
         throw new Error('Memory import file changed while reading');
       }
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, total))
-        .replace(/\r\n?/g, '\n');
+      let text: string;
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, total)).replace(/\r\n?/g, '\n');
+      } catch {
+        throw new Error('Memory import requires UTF-8 text. Extract document text first and pass it as text or save it as a UTF-8 file.');
+      }
       if (text.includes('\0') || !text.trim()) throw new Error('Memory import requires a nonempty text file');
       return text;
     } finally {
       closeSync(fd);
     }
   }
-  throw new Error('Memory import file must be in downloads or media');
+  throw new Error('Memory import file must be in downloads or media. For other locations, read the note and pass text instead.');
 }
 
 function* notebookChunks(body: string): Generator<string> {
