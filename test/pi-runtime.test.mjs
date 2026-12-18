@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { cliSync, missingPiDependency, readStatus, setupPiWorkspace, startSupervisor, stopChild, waitFor, waitStatus } from './fixtures/pi-env.mjs';
+import { startPiProvider } from './fixtures/pi-provider.mjs';
+
+function syntheticSession(dir, options = {}) {
+  const cwd = options.cwd ?? dir;
+  const id = options.id ?? 'synthetic-session';
+  const lines = [
+    { type: 'session', version: 3, id, timestamp: new Date().toISOString(), cwd },
+    { type: 'message', id: 'a1b2c3d4', parentId: null, timestamp: new Date().toISOString(),
+      message: { role: 'user', content: [{ type: 'text', text: 'hello' }], timestamp: Date.now() } },
+    { type: 'message', id: 'b2c3d4e5', parentId: 'a1b2c3d4', timestamp: new Date().toISOString(),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }], stopReason: 'stop', timestamp: Date.now() } },
+  ];
+  const path = join(dir, `${id}.jsonl`);
+  writeFileSync(path, lines.map(line => JSON.stringify(line)).join('\n') + '\n', { mode: 0o600 });
+  return path;
+}
+
+test('Pi CLI arguments are explicit, additive to existing hosts, and diagnose bad sessions', () => {
+  const root = mkdtempSync(join(tmpdir(), 'botmosire-pi-cli-'));
+  try {
+    for (const dir of ['run', 'agent', 'walk']) mkdirSync(join(root, dir), { mode: 0o700 });
+    const session = syntheticSession(root, { cwd: root });
+    const run = args => spawnSync(process.execPath, [new URL('../dist/cli.js', import.meta.url).pathname,
+      '--data-dir', join(root, 'run'), ...args], { encoding: 'utf8', timeout: 8000 });
+
+    const mixed = run(['run', '--dsh-session', 'dsh-native', '--pi-session', session]);
+    assert.notEqual(mixed.status, 0);
+    assert.match(mixed.stderr, /Select either --dsh-session or --pi-session/);
+
+    const manual = run(['run', '--pi-session', session, '--manual-agent']);
+    assert.notEqual(manual.status, 0);
+    assert.match(manual.stderr, /Pi requires a persisted session/);
+
+    const missingOption = run(['run', '--pi-bin', 'nonexistent']);
+    assert.notEqual(missingOption.status, 0);
+    assert.match(missingOption.stderr, /Pi options require --pi-session/);
+
+    const missing = run(['run', '--pi-session', join(root, 'missing.jsonl')]);
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /Pi session file not found/);
+
+    const corrupt = join(root, 'corrupt.jsonl');
+    writeFileSync(corrupt, '{"type":"session","id":"x","cwd":"' + root + '"}\nnot-json\n', { mode: 0o600 });
+    const bad = run(['run', '--pi-session', corrupt]);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /corrupt|no persisted/);
+
+    const empty = join(root, 'empty.jsonl');
+    writeFileSync(empty, JSON.stringify({ type: 'session', version: 3, id: 'empty', cwd: root }) + '\n', { mode: 0o600 });
+    const noConversation = run(['run', '--pi-session', empty]);
+    assert.notEqual(noConversation.status, 0);
+    assert.match(noConversation.stderr, /no persisted user or assistant message/);
+
+    const oldBin = join(root, 'old-pi');
+    writeFileSync(oldBin, '#!/bin/sh\necho 1.9.0\n', { mode: 0o755 });
+    const version = run(['run', '--pi-session', session, '--pi-bin', oldBin, '--pi-cwd', root]);
+    assert.notEqual(version.status, 0);
+    assert.match(version.stderr, /Unsupported Pi version 1\.9\.0/);
+
+    const goodBin = join(root, 'good-pi');
+    writeFileSync(goodBin, '#!/bin/sh\necho 1.10.0\n', { mode: 0o755 });
+    const mismatch = run(['run', '--pi-session', session, '--pi-cwd', join(root, 'walk'), '--pi-bin', goodBin]);
+    assert.notEqual(mismatch.status, 0);
+    assert.match(mismatch.stderr, /working directory must match/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Pi runtime binds, delivers, adopts after supervisor loss, recovers crashes, and releases locks',
+  { skip: missingPiDependency(), timeout: 90000 }, async () => {
+  const provider = await startPiProvider();
+  let workspace;
+  let supervisor;
+  try {
+    workspace = await setupPiWorkspace(provider.url);
+    supervisor = startSupervisor(workspace);
+    provider.requests.length = 0;
+    const initial = await waitStatus(workspace.runtime, s => s.host === 'pi' && s.processes?.agent?.ready &&
+      s.inbox?.binding?.key === 'pi:pi-test-session' && s.processes?.inbox?.ready, 'Pi startup');
+    assert.equal(initial.host, 'pi');
+    assert.equal(initial.processes.agent.host.kind, 'pi');
+    assert.equal(initial.processes.agent.launch.cwd, workspace.cwd);
+    assert.equal(initial.inbox.binding.host, 'pi');
+    assert.equal(initial.inbox.binding.nativeId, 'pi-test-session');
+    assert.equal(initial.inbox.binding.path, workspace.sessionFile);
+    assert.ok(initial.processes.agent.report.tools.includes('bm_harness_status'));
+    assert.ok(initial.processes.agent.report.tools.includes('bm_debug_reply'));
+    assert.deepEqual(initial.processes.agent.report.model.next, { provider: 'mock', model: 'mock-model' });
+    const firstPid = initial.processes.agent.pid;
+    const firstTmux = initial.processes.agent.tmuxPid;
+    const firstGeneration = initial.processes.agent.generation;
+    assert.ok(firstPid > 1 && firstTmux > 1);
+
+    // A second data directory cannot bind the same Pi session file.
+    mkdirSync(workspace.runtime2, { recursive: true, mode: 0o700 });
+    chmodSync(workspace.runtime2, 0o700);
+    const duplicate = cliSync(workspace.runtime2, ['run', '--pi-session', workspace.sessionFile,
+      '--pi-agent-dir', workspace.agentDir, '--pi-cwd', workspace.cwd, '--pi-bin', 'pi'], {
+      env: workspace.env, cwd: workspace.root, timeout: 8000,
+    });
+    assert.notEqual(duplicate.status, 0);
+    assert.match(duplicate.stderr, /Runtime already owned/);
+
+    const published = cliSync(workspace.runtime, ['mock', 'publish', 'pi-evt-1', 'Hello from Inbox']);
+    assert.equal(published.status, 0, published.stderr);
+    const completed = await waitStatus(workspace.runtime, s => s.inbox?.completed === 1, 'first Pi batch');
+    assert.equal(completed.inbox.lastFinished.outcome, 'completed');
+    assert.equal(completed.inbox.binding.key, 'pi:pi-test-session');
+    assert.equal(provider.requests.length, 1);
+    const firstRequest = provider.requests[0].body;
+    assert.ok(firstRequest.messages.some(message => JSON.stringify(message.content).includes('Hello from Inbox')));
+    assert.ok(firstRequest.tools.some(tool => tool.function.name === 'bm_harness_status'));
+    assert.ok(firstRequest.tools.some(tool => tool.function.name === 'bm_qq_send'));
+    const sessionRaw = readFileSync(workspace.sessionFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const inboxEntry = sessionRaw.find(entry => entry.type === 'custom_message' && entry.customType === 'botmosire-inbox');
+    assert.equal(inboxEntry.details.batchId, completed.inbox.lastFinished.id);
+    assert.equal(inboxEntry.details.recovery, 0);
+    assert.equal(inboxEntry.display, true);
+    assert.equal(sessionRaw.find(entry => entry.type === 'custom' && entry.customType === 'botmosire-turn').data.outcome, 'completed');
+    const evidence = JSON.parse(readFileSync(join(workspace.runtime, 'pi-evidence',
+      `${completed.inbox.lastFinished.id}-0.json`), 'utf8'));
+    assert.equal(evidence.outcome, 'completed');
+
+    // Native tool calls share the existing dispatcher and terminal evidence records the operation.
+    provider.enqueue({ toolCalls: [{ id: 'call_status', name: 'bm_harness_status', args: {} }] });
+    provider.enqueue({ text: 'Tool finished' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'pi-evt-2', 'Check status through a tool']);
+    const withTool = await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'Pi tool batch');
+    assert.equal(provider.requests.length, 3);
+    assert.ok(provider.requests[2].body.messages.some(message => message.role === 'tool'));
+    const sessionWithTool = readFileSync(workspace.sessionFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const terminalWithTool = sessionWithTool.findLast(entry => entry.type === 'custom' && entry.customType === 'botmosire-turn');
+    assert.ok(terminalWithTool.data.tools.some(tool => tool.name === 'bm_harness_status'));
+    assert.equal(withTool.inbox.lastFinished.outcome, 'completed');
+
+    // SIGKILL the supervisor: Pi stays alive and is adopted without a second writer.
+    await stopChild(supervisor.child, 'SIGKILL');
+    assert.ok(readStatus(workspace.runtime));
+    assert.equal(spawnSync('kill', ['-0', String(firstPid)]).status, 0);
+    supervisor = startSupervisor(workspace);
+    const adopted = await waitStatus(workspace.runtime, s => s.pid === supervisor.child.pid &&
+      s.processes?.agent?.ready, 'Supervisor adoption');
+    assert.equal(adopted.processes.agent.pid, firstPid);
+    assert.equal(adopted.processes.agent.tmuxPid, firstTmux);
+    assert.equal(adopted.processes.agent.generation, firstGeneration);
+    provider.enqueue({ text: 'After adoption' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'pi-evt-3', 'Adopted inbox message']);
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 3, 'post-adoption delivery');
+    const afterAdopt = readFileSync(workspace.sessionFile, 'utf8').trim().split('\n')
+      .filter(line => JSON.parse(line).type === 'custom_message' && JSON.parse(line).lastLine !== true)
+      .map(line => JSON.parse(line)).filter(entry => entry.customType === 'botmosire-inbox');
+    assert.equal(afterAdopt.length, 3, 'adopted Pi must not duplicate the frozen batch');
+
+    // Killing the Pi process itself restarts a fresh generation.
+    const crashTarget = readStatus(workspace.runtime).processes.agent.pid;
+    process.kill(crashTarget, 'SIGKILL');
+    const recovered = await waitStatus(workspace.runtime, s => s.processes?.agent?.ready &&
+      s.processes.agent.pid !== crashTarget && s.processes.agent.generation !== firstGeneration, 'Pi crash recovery');
+    assert.ok(recovered.processes.agent.recovery.count >= 1);
+    provider.enqueue({ text: 'After crash' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'pi-evt-4', 'After crash message']);
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 4, 'post-crash delivery');
+
+    // Graceful shutdown stops the private tmux server and releases the session lock.
+    const stopTarget = recovered.processes.agent.pid;
+    await stopChild(supervisor.child, 'SIGTERM');
+    assert.equal(spawnSync('kill', ['-0', String(stopTarget)]).status === 0 && !readFileSync(`/proc/${stopTarget}/stat`, 'utf8'), false);
+    const stopped = readStatus(workspace.runtime);
+    assert.equal(stopped.state, 'stopped');
+    assert.equal(existsSync(join(workspace.runtime, 'pi-tmux.sock')), false);
+    assert.notEqual(spawnSync('tmux', ['-S', join(workspace.runtime, 'pi-tmux.sock'),
+      '-f', '/dev/null', 'list-sessions'], { encoding: 'utf8' }).status, 0);
+    const server2 = startSupervisor(workspace, [], workspace.runtime2);
+    try {
+      await waitStatus(workspace.runtime2, s => s.processes?.agent?.ready, 'second data directory after stop', 25000);
+    } finally {
+      await stopChild(server2.child, 'SIGTERM');
+    }
+    supervisor = undefined;
+  } finally {
+    await stopChild(supervisor?.child);
+    await provider.close();
+    workspace?.cleanup();
+  }
+});

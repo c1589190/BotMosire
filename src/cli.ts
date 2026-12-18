@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -10,6 +11,7 @@ import { serveMcp } from './mcp.js';
 import { supervise } from './supervisor.js';
 import { runUpgrade } from './upgrade.js';
 import { readDshOperation } from './dsh-operations.js';
+import { readPiOperation } from './pi.js';
 import { importBma3Memory } from './memory-sqlite.js';
 import { version } from './version.js';
 import { roles, runWorker, type Role } from './worker.js';
@@ -18,11 +20,13 @@ const help = `
 botmosire --version
 botmosire [--data-dir DIR] run [--manual-agent]
 botmosire [--data-dir DIR] run --dsh-session ID [--dsh-home DIR] [--dsh-profile NAME] [--dsh-port PORT]
+botmosire [--data-dir DIR] run --pi-session FILE [--pi-bin PATH] [--pi-cwd DIR] [--pi-agent-dir DIR] [--pi-extension FILE]
+botmosire [--data-dir DIR] pi attach
 botmosire [--data-dir DIR] status | metrics [SAMPLES]
 botmosire [--data-dir DIR] plugins list | load JSON|@FILE | reload ID|JSON|@FILE | unload ID
 botmosire [--data-dir DIR] config get|describe|reset SCOPE [REVISION]
 botmosire [--data-dir DIR] config update SCOPE JSON|@FILE [REVISION]
-botmosire [--data-dir DIR] harness restart [REQUEST_ID] | operation OPERATION_ID
+botmosire [--data-dir DIR] harness restart [REQUEST_ID] | cancel | operation OPERATION_ID
 botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset [REQUEST_ID]
 botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore [--immediate]
 botmosire [--data-dir DIR] harness model health | policy JSON | resume
@@ -32,7 +36,7 @@ botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
 botmosire [--data-dir DIR] memory write|search|view|rate|context [JSON]
 botmosire [--data-dir DIR] memory import-bma3 MEMORY_DB
-botmosire [--data-dir DIR] inbox delivery status|resume
+botmosire [--data-dir DIR] inbox delivery status|resume [EXPECTED_JSON]
 botmosire [--data-dir DIR] inbox panel [LIMIT] [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions] [--cursor CURSOR]
 botmosire [--data-dir DIR] inbox ack REVISION [--sequences LIST] [--indices LIST] [--range-from N] [--range-to N]
 botmosire [--data-dir DIR] inbox ack --sequences LIST
@@ -96,7 +100,14 @@ function optionalNumber(value: unknown): number | undefined {
 }
 
 function inboxCommand(action: string, args: string[]): unknown[] {
-  if (action === 'delivery' && args.length === 1) return ['inbox-delivery', args[0]];
+  if (action === 'delivery' && (args.length === 1 || args.length === 2)) {
+    if (args[0] !== 'status' && args[0] !== 'resume') throw new Error('Expected inbox delivery status or resume');
+    if (args.length === 2) {
+      if (args[0] !== 'resume') throw new Error('Status does not accept an expected batch');
+      return ['inbox-delivery', args[0], JSON.parse(args[1])];
+    }
+    return ['inbox-delivery', args[0]];
+  }
   if (action === 'ack') {
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
       indices: { type: 'string' }, sequences: { type: 'string' }, 'range-from': { type: 'string' }, 'range-to': { type: 'string' },
@@ -139,23 +150,43 @@ async function main(args: string[]): Promise<void> {
   }
   const [action, arg] = args;
   if (action === '--worker' && process.send && roles.includes(arg as Role)) {
-    runWorker(arg as Role, dir, args[2], args[3]);
+    let host: 'mock' | 'dsh' | 'pi' | undefined;
+    let nativeId = '';
+    let sessionPath: string | undefined;
+    for (let i = 4; i < args.length; i++) {
+      if (args[i] === '--binding-host') host = args[++i] as typeof host;
+      else if (args[i] === '--binding-native-id') nativeId = args[++i] ?? '';
+      else if (args[i] === '--binding-path') sessionPath = args[++i] || undefined;
+    }
+    runWorker(arg as Role, dir, args[2], args[3], host && nativeId ? { host, nativeId, path: sessionPath } : undefined);
     return;
   }
   if (action === 'run') {
     const { values } = parseArgs({ args: args.slice(1), options: {
       'manual-agent': { type: 'boolean' }, 'dsh-session': { type: 'string' },
       'dsh-home': { type: 'string' }, 'dsh-profile': { type: 'string' }, 'dsh-port': { type: 'string' },
+      'pi-session': { type: 'string' }, 'pi-bin': { type: 'string' }, 'pi-cwd': { type: 'string' },
+      'pi-agent-dir': { type: 'string' }, 'pi-extension': { type: 'string' },
       'onebot-config': { type: 'string' }, 'low-priority-interval': { type: 'string' },
     } });
     const sessionId = values['dsh-session'];
+    const piSession = values['pi-session'];
     const port = Number(values['dsh-port'] ?? 3080);
+    const piFlags = Object.keys(values).filter(key => key.startsWith('pi-'));
+    if (sessionId !== undefined && piSession !== undefined) {
+      throw new Error('Select either --dsh-session or --pi-session, not both');
+    }
+    if (piSession !== undefined && values['manual-agent']) {
+      throw new Error('Pi requires a persisted session file and cannot use --manual-agent');
+    }
+    if (piSession === undefined && piFlags.length) throw new Error('Pi options require --pi-session');
     if (sessionId !== undefined && (!sessionId.trim() || sessionId === 'mock-session' || values['manual-agent'])) {
       throw new Error('DSH requires a native session ID and cannot use --manual-agent');
     }
     if (sessionId === undefined && Object.keys(values).some(key => key.startsWith('dsh-'))) {
       throw new Error('DSH options require --dsh-session');
     }
+    if (piSession !== undefined && !piSession.trim()) throw new Error('--pi-session needs a session file path');
     const profile = values['dsh-profile'] ?? 'web';
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(profile) || !Number.isInteger(port) || port < 0 || port > 65535) {
       throw new Error('Invalid DSH profile or port');
@@ -164,9 +195,31 @@ async function main(args: string[]): Promise<void> {
     const lowIntervalMs = lowInterval === 'off' ? null : lowInterval === undefined ? undefined : Number(lowInterval) * 1000;
     if (typeof lowIntervalMs === 'number' && (!/^\d+$/.test(lowInterval ?? '') ||
         !Number.isSafeInteger(Date.now() + lowIntervalMs))) throw new Error('Invalid low-priority interval');
+    const piOptions = piSession ? {
+      sessionFile: resolve(piSession),
+      bin: values['pi-bin'] ?? process.env.BOTMOSIRE_PI_BIN ?? 'pi',
+      ...(values['pi-cwd'] ? { cwd: resolve(values['pi-cwd']) } : {}),
+      ...(values['pi-agent-dir'] ? { agentDir: resolve(values['pi-agent-dir']) } : {}),
+      ...(values['pi-extension'] ? { extension: resolve(values['pi-extension']) } : {}),
+    } : undefined;
     await supervise(dir, process.argv[1], values['manual-agent'] === true, sessionId ? {
       sessionId, profile, port, home: resolve(values['dsh-home'] ?? resolve(dir, 'dsh-home')),
-    } : undefined, values['onebot-config'] ? resolve(values['onebot-config']) : undefined, lowIntervalMs);
+    } : undefined, values['onebot-config'] ? resolve(values['onebot-config']) : undefined, lowIntervalMs, piOptions);
+    return;
+  }
+  if (action === 'pi' && arg === 'attach' && args.length === 2) {
+    const status = readStatus(dir) as { host?: string; state?: string; processes?: { agent?: { tmuxSocket?: string; ready?: boolean } } };
+    if (status.host !== 'pi') throw new Error('The configured runtime host is not Pi');
+    if (status.state !== 'running' || !status.processes?.agent?.ready) {
+      throw new Error('The Pi host is not ready in this runtime directory');
+    }
+    const tmuxSocket = status.processes?.agent?.tmuxSocket;
+    if (!tmuxSocket) throw new Error('The Pi host is not running in this runtime directory');
+    const result = spawnSync('tmux', ['-S', tmuxSocket, '-f', '/dev/null', 'attach-session', '-t', 'botmosire-pi'], {
+      stdio: 'inherit',
+    });
+    if (result.error) throw result.error;
+    process.exitCode = result.status ?? 1;
     return;
   }
   if (action === '--mcp-stdio' && args.length === 1) {
@@ -228,8 +281,23 @@ async function main(args: string[]): Promise<void> {
   if (action === 'harness') {
     const [, command, subcommand, preset, requestId] = args;
     let result: unknown;
-    if (command === 'model' && subcommand === 'health' && args.length === 3) result = readModelHealth(dir);
-    else if (command === 'operation' && args.length === 3) result = readDshOperation(dir, subcommand);
+    if (command === 'model' && subcommand === 'health' && args.length === 3) {
+      try {
+        const status = readStatus(dir) as { host?: string };
+        if (status.host === 'pi') throw new Error('Model health failover is DSH-specific and unavailable with the Pi host; Pi retries natively');
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('unavailable with the Pi host')) throw error;
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      result = readModelHealth(dir);
+    } else if (command === 'operation' && args.length === 3) {
+      try { result = readDshOperation(dir, subcommand); }
+      catch (error) {
+        const pi = readPiOperation(dir, subcommand);
+        if (!pi) throw error;
+        result = pi;
+      }
+    }
     else {
       let input: unknown[];
       if (command === 'model' && subcommand === 'policy' && args.length === 4) {
@@ -244,7 +312,8 @@ async function main(args: string[]): Promise<void> {
         input = ['dsh-model', { action: subcommand, provider: preset }];
       } else if (command === 'model' && subcommand === 'set' && args.length === 4) {
         input = ['dsh-model', { ...JSON.parse(preset), action: subcommand }];
-      } else if (command === 'restart' && args.length <= 3) input = ['dsh-operation', { requestId: subcommand }];
+      } else if (command === 'cancel' && args.length === 2) input = ['dsh-cancel'];
+      else if (command === 'restart' && args.length <= 3) input = ['dsh-operation', { requestId: subcommand }];
       else if (command === 'preset' && subcommand === 'list' && args.length === 3) input = ['dsh-preset-list'];
       else if (command === 'preset' && subcommand === 'use' && args.length >= 4 && args.length <= 5) {
         input = ['dsh-operation', { preset, requestId }];

@@ -346,6 +346,14 @@ def main():
     commands.add_parser('status').add_argument('operation', nargs='?')
     commands.add_parser('execute').add_argument('operation')
     args = parser.parse_args()
+    status_path = args.data_dir / 'status.json'
+    if status_path.exists():
+        try:
+            status = read(status_path)
+        except (OSError, ValueError):
+            status = {}
+        if status.get('host') == 'pi':
+            raise RuntimeError('Managed host upgrades are unavailable with the Pi host in this release; stop the instance and follow the documented Pi upgrade steps')
     service = Upgrade(args.data_dir)
     if args.command == 'check' or args.command.startswith('host-'):
         from host_upgrade import Hosts

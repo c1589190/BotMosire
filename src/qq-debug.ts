@@ -2,6 +2,7 @@ import { checkId } from './qq-outbound.js';
 import { configKeys, configObject, readConfig } from './runtime-config.js';
 import type { QqMessage } from './onebot.js';
 import type { DshReport } from './dsh.js';
+import type { PiReport } from './pi.js';
 import type { ModelIncident } from './model-recovery.js';
 import type { MetricsSample } from './runtime-metrics.js';
 
@@ -41,6 +42,7 @@ interface DebugSnapshot {
   version: string;
   uptimeSeconds: number;
   dsh?: { pid: number | null; report: DshReport | null };
+  pi?: { pid: number | null; report: PiReport | null };
   sourceReady: boolean;
   queued?: number;
   paused: boolean;
@@ -49,13 +51,16 @@ interface DebugSnapshot {
 }
 
 export function renderQqDebug(snapshot: DebugSnapshot) {
-  const report = snapshot.dsh?.report;
-  const dsh = snapshot.dsh === undefined ? '未配置' : snapshot.dsh.pid === null ? '已停机' :
-    !report ? '桥接未就绪或失联' : !report.ready ? '未就绪' : report.busy ? '忙碌' : '空闲';
+  const piMode = snapshot.pi !== undefined;
+  const report = piMode ? snapshot.pi?.report : snapshot.dsh?.report;
+  const host = piMode ? (snapshot.pi === undefined ? '未配置' : snapshot.pi.pid === null ? '已停机' :
+    !report ? '桥接未就绪或失联' : !report.ready ? '未就绪' : report.busy ? '忙碌' : '空闲') :
+    (snapshot.dsh === undefined ? '未配置' : snapshot.dsh.pid === null ? '已停机' :
+      !report ? '桥接未就绪或失联' : !report.ready ? '未就绪' : report.busy ? '忙碌' : '空闲');
   const metrics = snapshot.metrics;
   const lines = [
     `BotMosire v${snapshot.version} · 已运行 ${Math.floor(snapshot.uptimeSeconds / 60)} 分钟`,
-    `DSH ${dsh}${report?.model?.next?.model ? ' · ' + report.model.next.model : ''}`,
+    `${piMode ? 'Pi' : 'DSH'} ${host}${report?.model?.next?.model ? ' · ' + report.model.next.model : ''}`,
     `OneBot ${snapshot.sourceReady ? '在线' : '离线'} · Inbox 待办 ${snapshot.queued ?? '未知'}${snapshot.paused ? ' · 投递暂停' : ''}`,
   ];
   if (snapshot.modelIncident) {

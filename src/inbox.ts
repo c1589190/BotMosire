@@ -49,10 +49,26 @@ export interface Batch {
     lastSequence: number; preview: string }[] };
 }
 
+export interface SessionBinding {
+  host: 'mock' | 'dsh' | 'pi';
+  nativeId?: string;
+  path?: string;
+}
+
+function bindingFor(sessionId: string, binding?: SessionBinding): Required<Pick<SessionBinding, 'host'>> & SessionBinding {
+  if (binding) return { ...binding, nativeId: binding.nativeId ?? (binding.host === 'pi' ? sessionId.replace(/^pi:/, '') : sessionId) };
+  if (sessionId.startsWith('pi:')) return { host: 'pi', nativeId: sessionId.slice(3) };
+  if (sessionId === 'mock-session') return { host: 'mock', nativeId: sessionId };
+  return { host: 'dsh', nativeId: sessionId };
+}
+
 export class Inbox {
   private readonly db: DatabaseSync;
+  private readonly binding: ReturnType<typeof bindingFor>;
 
-  constructor(path: string, sessionId = 'mock-session', public lowIntervalMs: number | null = defaultLowPriorityMs) {
+  constructor(path: string, sessionId = 'mock-session', public lowIntervalMs: number | null = defaultLowPriorityMs,
+    binding?: SessionBinding) {
+    this.binding = bindingFor(sessionId, binding);
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
@@ -116,10 +132,37 @@ export class Inbox {
         message_id TEXT
       );
     `);
-    this.db.prepare('INSERT OR IGNORE INTO binding VALUES (1, ?)').run(sessionId);
-    if (this.db.prepare('SELECT session_id FROM binding WHERE slot = 1').get()?.session_id !== sessionId) {
+    this.db.prepare('INSERT OR IGNORE INTO binding (slot, session_id) VALUES (1, ?)').run(sessionId);
+    const bindingColumns = this.db.prepare('PRAGMA table_info(binding)').all();
+    for (const [name, type] of [['host', 'TEXT'], ['native_id', 'TEXT'], ['session_path', 'TEXT']]) {
+      if (!bindingColumns.some(column => column.name === name)) this.db.exec(`ALTER TABLE binding ADD COLUMN ${name} ${type}`);
+    }
+    const stored = this.db.prepare('SELECT session_id, host, native_id, session_path FROM binding WHERE slot = 1').get();
+    if (stored?.session_id !== sessionId) {
       this.db.close();
       throw new Error('Runtime directory is bound to another session');
+    }
+    if (stored.host === null || stored.host === undefined) {
+      // Existing DSH and mock data directories predate host metadata.
+      this.db.prepare('UPDATE binding SET host = ?, native_id = ?, session_path = ? WHERE slot = 1')
+        .run(this.binding.host, this.binding.nativeId ?? null, this.binding.path ?? null);
+    } else {
+      if (stored.host !== this.binding.host) {
+        this.db.close();
+        throw new Error('Runtime directory is bound to another host');
+      }
+      if (typeof stored.native_id === 'string' && this.binding.nativeId && stored.native_id !== this.binding.nativeId) {
+        this.db.close();
+        throw new Error('Runtime directory is bound to another session ID');
+      }
+      if (typeof stored.session_path === 'string' && this.binding.path && stored.session_path !== this.binding.path) {
+        this.db.close();
+        throw new Error('Runtime directory is bound to another session file');
+      }
+      if (stored.session_path === null || stored.session_path === undefined) {
+        this.db.prepare('UPDATE binding SET native_id = ?, session_path = ? WHERE slot = 1')
+          .run(stored.native_id ?? this.binding.nativeId ?? null, this.binding.path ?? null);
+      }
     }
     const batchColumns = this.db.prepare('PRAGMA table_info(batches)').all();
     if (!batchColumns.some(column => column.name === 'outcome')) {
@@ -391,9 +434,13 @@ export class Inbox {
     const immediateReady = !!this.db.prepare(`SELECT 1 FROM messages m LEFT JOIN debug_requests d ON d.sequence = m.sequence
       WHERE m.batch_id IS NULL AND m.handled_at IS NULL AND m.notify = 1 AND m.priority = 'immediate' AND m.ready_at <= ?
         AND (d.request_id IS NULL OR (d.expires_at > ? AND d.answer IS NULL)) LIMIT 1`).get(now, now);
+    const binding = this.db.prepare('SELECT session_id, host, native_id, session_path FROM binding WHERE slot = 1').get();
     return {
       messages: Number(row?.messages),
       queued: Number(row?.queued),
+      binding: binding ? { key: String(binding.session_id), host: String(binding.host ?? this.binding.host),
+        nativeId: typeof binding.native_id === 'string' ? binding.native_id : this.binding.nativeId ?? null,
+        path: typeof binding.session_path === 'string' ? binding.session_path : null } : null,
       completed: Number(this.db.prepare('SELECT COUNT(*) AS count FROM batches WHERE finished_at IS NOT NULL').get()?.count),
       lastFinished: this.db.prepare(`SELECT id, outcome FROM batches WHERE finished_at IS NOT NULL
         ORDER BY rowid DESC LIMIT 1`).get() ?? null,

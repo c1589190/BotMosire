@@ -2,7 +2,7 @@
 
 BotMosire 旨在让一个全天候 Agent 在 QQ、微信和其他即时聊天平台收发消息。它沿用 bma3 的 OneBot 式接入和复用成品 Agent 的思路，允许自定义什么时候唤醒 Agent、它能用哪些工具，以及如何交给外部守护进程托管。
 
-首版设计采用一个统一托管进程，管理一个 Inbox、一个 Agent 和多个来源进程。Inbox 保管消息板并向已绑定的 Agent 会话推送，来源可以发布事件、注册工具或兼做两者。建议用 Node.js 上的 TypeScript 实现 BotMosire 自有进程。首个宿主方案是 DSH Web 独立 profile，通过宿主插件接入 Inbox，保留现有的上下文插件和网页端。首测渠道用 OneBot 11，模型暂用 DeepSeek V4.1 Flash。
+首版设计采用一个统一托管进程，管理一个 Inbox、一个 Agent 和多个来源进程。Inbox 保管消息板并向已绑定的 Agent 会话推送，来源可以发布事件、注册工具或兼做两者。建议用 Node.js 上的 TypeScript 实现 BotMosire 自有进程。首个宿主方案是 DSH Web 独立 profile，通过宿主插件接入 Inbox，保留现有的上下文插件和网页端；同时支持显式选择 Pi TUI 宿主。首测渠道用 OneBot 11，模型暂用 DeepSeek V4.1 Flash。
 
 主 Agent 以实例所有者的身份行动，拥有与用户相同的操作权限。它可以用托管进程提供的 MCP 工具管理自己的 harness，包括重启和切换宿主。
 
@@ -53,6 +53,40 @@ npm run botmosire -- --data-dir .botmosire/web-runtime run \
 托管进程加载桥接插件，通过 DSH 工具注册表提供 `bm_*`。恢复的会话和新会话使用相同名称，例如 `bm_harness_status`、`bm_qq_send` 和 `bm_debug_reply`。下文的独立 stdio MCP 名称可按同一规则使用，`bm_config` 已经带有前缀。较旧的宿主可经 MCP 管理器接入。
 
 用同一个 `--data-dir` 执行 `mock publish EVENT_ID MESSAGE` 可以向绑定会话投递。运行 `status` 查看 `processes.agent.report.toolsTransport` 和 `toolsReady`。启动输出中的 Web 地址按 DSH 原生方式访问。
+
+## 接入 Pi TUI 宿主
+
+Pi 宿主与 DSH 并列，通过 `--pi-session` 显式选择。它用实例私有的 tmux 服务运行真实 Pi TUI，并由 BotMosire 扩展桥接 Inbox、原生工具、调试问答和 QQ 工具；SSH 可以用 `pi attach` 连接正在处理消息的同一个 Pi 进程，断开后继续运行。完整运行说明、验收记录和能力边界见 [Pi 宿主适配说明](docs/pi-host.md)。
+
+准备专用私有配置目录和已落盘会话（需要 Pi 1.10.x 与 tmux；会话文件必须已经有 user/assistant 消息，BotMosire 不会静默新建）：
+
+```bash
+mkdir -p .botmosire/pi-agent .botmosire/pi-workspace .botmosire/pi-sessions
+chmod 700 .botmosire/pi-agent .botmosire/pi-workspace .botmosire/pi-sessions
+# 在 .botmosire/pi-agent/models.json 配置模型和认证后创建会话
+cd .botmosire/pi-workspace
+pi --agent-dir ../pi-agent --session-dir ../pi-sessions --session-id botmosire-main -p '初始化会话' --offline
+cd ../..
+```
+
+```bash
+botmosire --data-dir .botmosire/pi-runtime run   --pi-session .botmosire/pi-sessions/<file>.jsonl   --pi-agent-dir .botmosire/pi-agent --pi-cwd .botmosire/pi-workspace   --onebot-config .botmosire/onebot.json
+botmosire --data-dir .botmosire/pi-runtime pi attach
+```
+
+`run` 会拒绝混用 `--dsh-session`/`--pi-session`/`--manual-agent`，并在 Pi 缺失、版本不兼容、会话损坏或工作目录不匹配时给出诊断且不退回 mock。绑定记录宿主类型、稳定 ID 与规范路径（`pi:<id>`），同一会话文件跨数据目录互斥。Pi 使用私有 tmux socket 和 `pi-owner.json`；Supervisor 被强杀后会验证实例所有权与心跳再接管，否则先回收旧宿主。管理期内 `/new`、`/resume`、`/fork`、`/clone`、`/tree` 被保护取消，`/reload` 替换扩展，`/quit` 触发宿主重启。
+
+投递采用 `custom_message` 携带 `batchId/recovery`，终态写入 `botmosire-turn` 条目并先保存到 `pi-evidence/` 再幂等完成 Inbox。不确定的注入或缺少终态时进入暂停，不自动重放：
+
+```bash
+botmosire --data-dir DIR inbox delivery status
+botmosire --data-dir DIR inbox delivery resume '{"batchId":"...","generation":"...","recovery":0}'
+botmosire --data-dir DIR harness cancel
+botmosire --data-dir DIR harness model get
+botmosire --data-dir DIR harness restart REQUEST_ID
+```
+
+`bm_*` 工具、`debug ask/reply`、`inbox_panel/ack`、QQ 发送与引用/图片工具、插件热加载、记忆上下文同步和指标继续使用同一管理接口。DSH 专用的 preset、模型健康回退、`dsh` 配置范围和 `harness_upgrade` 在 Pi 下明确报告能力限制；Pi 使用自身重试和模型注册表。Pi 宿主升级不在线执行：发送 SIGTERM 停止实例，保持会话/配置/数据目录升级或回退安装，再启动并核对原会话与工具就绪；切换真实 QQ 前先排空并核查 `UNKNOWN` 出站。
 
 ## 向 Bot 提问调试
 

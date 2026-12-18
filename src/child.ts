@@ -15,9 +15,11 @@ export class WorkerProcess {
   exited = false;
 
   constructor(readonly role: Role, entry: string, dir: string, onExit: (child: WorkerProcess) => void, sessionId?: string,
-    lowIntervalMs?: number | null) {
+    lowIntervalMs?: number | null, binding?: { host: 'mock' | 'dsh' | 'pi'; nativeId: string; path?: string }) {
     const options = lowIntervalMs === undefined ? [] : [lowIntervalMs === null ? 'off' : String(lowIntervalMs)];
-    this.child = fork(entry, ['--data-dir', dir, '--worker', role, sessionId ?? '', ...options], {
+    const metadata = binding ? ['--binding-host', binding.host, '--binding-native-id', binding.nativeId, '--binding-path', binding.path ?? ''] : [];
+    if (metadata.length && lowIntervalMs === undefined) options.push('');
+    this.child = fork(entry, ['--data-dir', dir, '--worker', role, sessionId ?? '', ...options, ...metadata], {
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
     const gone = () => {

@@ -3,6 +3,7 @@ import { directoryReads } from './qq-directory.js';
 import { createInterface } from 'node:readline';
 import { maxForwardDepth, readStatus, submit, validateCommand } from './control.js';
 import { readDshOperation } from './dsh-operations.js';
+import { readPiOperation } from './pi.js';
 import { memoryRatings, memorySourceKinds, memoryTextLimit } from './memory.js';
 import { readPluginCatalog } from './plugins.js';
 import { pluginToolName } from './plugin-api.js';
@@ -26,8 +27,8 @@ const messageParts = { type: 'array', minItems: 1, maxItems: 16, items: { type: 
     value: { ...string, description: 'Text, an absolute local media path, a QQ ID, or a local message sequence for a quote.' } },
   required: ['type', 'value'], additionalProperties: false } };
 const tools = [
-  { name: 'harness_status', description: 'Read BotMosire and bound DSH session status' },
-  { name: 'harness_cancel', description: 'Request cancellation of the current run in the bound DSH session' },
+  { name: 'harness_status', description: 'Read BotMosire and bound Agent host status (DSH Web, Pi, or mock)' },
+  { name: 'harness_cancel', description: 'Request cancellation of the current run in the bound DSH or Pi session' },
   { name: 'mock_info', description: 'Query the simulated source' },
 ].map(tool => ({ ...tool, inputSchema: { type: 'object', properties: {} as Record<string, unknown>, additionalProperties: false, required: [] as string[] } }));
 tools.push(
@@ -40,7 +41,7 @@ tools.push(
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['describe', 'get', 'update', 'reset'] },
       scope: { ...string, enum: ['inbox', 'onebot', 'dsh', 'debug'] }, patch: { type: 'object' }, expectedRevision: string },
       additionalProperties: false, required: ['action', 'scope'] } },
-  { name: 'harness_model', description: 'Inspect or change the bound DSH model. Cross-model changes while busy default to the next turn. Use apply: immediate to opt in to same-turn activation. Use health, policy or resume for model recovery.',
+  { name: 'harness_model', description: 'Inspect or change the bound host model. With DSH, cross-model changes while busy default to the next turn and health/policy/resume manage failover. With Pi, get/list/set/restore use the native Pi model registry while busy changes are rejected.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore', 'health', 'policy', 'resume'] },
       provider: string, model: string, reasoningEffort: { type: ['string', 'null'] },
       apply: { ...string, enum: ['next-turn', 'immediate'] }, patch: { type: 'object' } },
@@ -60,7 +61,7 @@ tools.push(
   { name: 'memory_context', description: 'Browse the bound DSH session copy, read one event by sequence, or export it as text.',
     inputSchema: { type: 'object', properties: { from: positive, to: positive, limit: { ...positive, maximum: 50 }, view: positive,
       export: { ...string, enum: ['txt'] } }, additionalProperties: false, required: [] } },
-  { name: 'harness_lifecycle', description: 'Schedule a restart of the managed DSH process and return an operation ID. The bound session resumes after the current turn finishes.',
+  { name: 'harness_lifecycle', description: 'Schedule a restart of the managed DSH or Pi host and return an operation ID. The bound session resumes after the current turn and tool results finish.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['restart'] }, requestId: string },
       additionalProperties: false, required: ['action'] } },
   { name: 'harness_operation_status', description: 'Read a managed DSH restart, preset, or launch configuration result by operation ID.',
@@ -139,8 +140,8 @@ tools.push(
   { name: 'inbox_panel', description: 'Filter and page pending Inbox work. Use mentionsOnly for a compact direct-mention list. The revision identifies the displayed rows and through is the backlog boundary.',
     inputSchema: { type: 'object', properties: { ...panelFilter, limit: { ...positive, maximum: 100 }, cursor: string },
       additionalProperties: false, required: [] } },
-  { name: 'inbox_delivery', description: 'Check the DSH Inbox delivery pause or resume automatic delivery after a repeated model refusal. The failed batch remains available in Inbox history.',
-    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['status', 'resume'] } },
+  { name: 'inbox_delivery', description: 'Check the Inbox delivery pause or resume automatic delivery after a refusal or uncertain recovery. When resuming, pass the expected batch and generation from status so a stale command cannot acknowledge a different batch.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['status', 'resume'] }, batchId: string, generation: string, recovery: { ...index, maximum: 99 } },
       additionalProperties: false, required: ['action'] } },
   { name: 'inbox_ack', description: 'Confirm a revision or select displayed entries by indices or range. Pass sequences without a revision to confirm exact Inbox entries across pages.',
     inputSchema: { type: 'object', properties: { revision: string, sequences: { type: 'array', items: positive },
@@ -213,7 +214,11 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'qq_operation_status': return ['qq-operation-status', args.operation];
     case 'qq_history': return ['qq-history', args];
     case 'qq_quote': return ['qq-quote', args.sequence, args.context ?? 3];
-    case 'inbox_delivery': return ['inbox-delivery', args.action];
+    case 'inbox_delivery':
+      if (args.batchId !== undefined || args.generation !== undefined || args.recovery !== undefined) {
+        return ['inbox-delivery', args.action, { batchId: args.batchId, generation: args.generation, recovery: args.recovery }];
+      }
+      return ['inbox-delivery', args.action];
     case 'inbox_panel': return ['inbox-panel', args];
     case 'inbox_ack': return ['inbox-ack', args];
     case 'inbox_ack_scope': return ['inbox-ack-scope', args];
@@ -289,6 +294,13 @@ export async function executeTool(dir: string, name: unknown, input: unknown, na
   if (name === 'harness_status') return readStatus(dir);
   if (name === 'harness_model' && args.action === 'health') {
     validateCommand(['model-recovery', args]);
+    try {
+      const status = readStatus(dir) as { host?: string };
+      if (status.host === 'pi') throw new Error('Model health failover is DSH-specific and unavailable with the Pi host; Pi retries natively');
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('unavailable with the Pi host')) throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     return readModelHealth(dir);
   }
   if (name === 'metrics') {
@@ -297,8 +309,13 @@ export async function executeTool(dir: string, name: unknown, input: unknown, na
     return readMetrics(dir, limit);
   }
   if (name === 'harness_operation_status') {
-    if (typeof args.operation !== 'string') throw new Error('Invalid DSH operation ID');
-    return readDshOperation(dir, args.operation);
+    if (typeof args.operation !== 'string') throw new Error('Invalid operation ID');
+    try { return readDshOperation(dir, args.operation); }
+    catch (error) {
+      const pi = readPiOperation(dir, args.operation);
+      if (pi) return pi;
+      throw error;
+    }
   }
   if (name === 'harness_upgrade') return runUpgrade(dir, upgradeCommand(args));
   const value = await submit(dir, validateCommand(toolCommand(tool.name, args)));

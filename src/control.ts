@@ -12,7 +12,7 @@ import { writeJson } from './local.js';
 import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
 import type { BoardQuery, HistoryQuery } from './message-board.js';
 import { validateMemory, type MemoryRequest } from './memory.js';
-import { configRequest, type ConfigRequest } from './runtime-config.js';
+import { configKeys, configObject, configRequest, type ConfigRequest } from './runtime-config.js';
 import { recoveryRequest, type ModelRecoveryRequest } from './model-recovery.js';
 import { modelRequest, type ModelRequest } from './dsh-model.js';
 
@@ -31,6 +31,7 @@ export interface OutboundForward {
   merged: boolean;
 }
 export interface VoiceQuery { sequence: number; segment: number }
+export interface InboxDeliveryExpectation { batchId?: string; generation?: string; recovery?: number }
 
 export type Command =
   | ['plugins', PluginRequest]
@@ -65,7 +66,7 @@ export type Command =
   | ['qq-file', ImageQuery | GroupFileQuery]
   | ['qq-forward', ForwardQuery]
   | ['qq-voice' | 'qq-transcribe' | 'qq-provider-transcribe', VoiceQuery]
-  | ['inbox-delivery', 'status' | 'resume']
+  | ['inbox-delivery', 'status' | 'resume', InboxDeliveryExpectation?]
   | ['inbox-panel', PanelRequest]
   | ['inbox-ack', InboxSelection]
   | ['inbox-ack-scope', ScopeSelection]
@@ -183,7 +184,19 @@ export function validateCommand(value: unknown): Command {
   }
   if (action === 'qq-recent' && value.length === 2 && Number.isSafeInteger(id) && id >= 1 && id <= 30) return [action, id];
   if (action === 'qq-directories' && value.length === 1) return [action];
-  if (action === 'inbox-delivery' && value.length === 2 && (id === 'status' || id === 'resume')) return [action, id];
+  if (action === 'inbox-delivery' && (value.length === 2 || value.length === 3) && (id === 'status' || id === 'resume')) {
+    if (value.length === 2) return [action, id];
+    if (id === 'status') throw new Error('Invalid inbox delivery expectation');
+    const expected = configObject(body);
+    configKeys(expected, ['batchId', 'generation', 'recovery']);
+    if ((expected.batchId !== undefined && (typeof expected.batchId !== 'string' || !uuidPattern.test(expected.batchId))) ||
+        (expected.generation !== undefined && (typeof expected.generation !== 'string' || !uuidPattern.test(expected.generation))) ||
+        (expected.recovery !== undefined && !integer(expected.recovery, 0, 99))) {
+      throw new Error('Invalid inbox delivery expectation');
+    }
+    return [action, id, { batchId: expected.batchId as string | undefined,
+      generation: expected.generation as string | undefined, recovery: expected.recovery as number | undefined }];
+  }
   if (action === 'inbox-panel' && value.length === 2 && integer(id, 1, 100)) return [action, { limit: id }];
   if (action === 'inbox-ack' && value.length === 2 && typeof id === 'string' && uuidPattern.test(id)) return [action, { revision: id }];
   if ((action === 'inbox-panel' || action === 'inbox-ack-scope') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {

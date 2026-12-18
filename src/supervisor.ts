@@ -11,6 +11,7 @@ import { WorkerProcess } from './child.js';
 import { requestPattern, validateCommand, type Command, type Reply } from './control.js';
 import { DshRuntime, type DshOptions, type DshReport } from './dsh.js';
 import { DshOperations } from './dsh-operations.js';
+import { PiOperations, PiRuntime, type PiOptions, type PiReport } from './pi.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
 import { defaultLowPriorityMs } from './inbox-schedule.js';
 import type { BoardMessage } from './message-board.js';
@@ -55,6 +56,10 @@ class Supervisor {
   private lastError: string | null = null;
   private readonly dsh?: DshRuntime;
   private readonly dshOperations?: DshOperations;
+  private readonly pi?: PiRuntime;
+  private readonly piOperations?: PiOperations;
+  private piBatch: Batch | null = null;
+  private piUncertainSince: number | null = null;
   private modelHealth?: ModelHealth;
   private modelSwitch?: Promise<void>;
   private dshBatch: Batch | null = null;
@@ -73,7 +78,9 @@ class Supervisor {
 
   constructor(private readonly dir: string, private readonly entry: string, private readonly manual: boolean,
     private readonly dshOptions?: DshOptions, private readonly onebotConfig?: string,
-    private readonly lowIntervalMs: number | null = defaultLowPriorityMs) {
+    private readonly lowIntervalMs: number | null = defaultLowPriorityMs,
+    private readonly piOptions?: PiOptions) {
+    if (dshOptions && piOptions) throw new Error('Select either the DSH or Pi host, not both');
     this.channel = join(dir, `control-${this.instance}`);
     this.metrics = new RuntimeMetrics(dir, this.instance);
     this.plugins = new Plugins(dir, this.instance, (plugin, method, value) => this.pluginCall(plugin, method, value));
@@ -83,12 +90,26 @@ class Supervisor {
         this.maintenance?.id === id && this.inboxStatus !== null && !this.inboxStatus.active &&
         !this.dshBatch && this.mediaRequests.size === 0);
     }
+    if (piOptions) {
+      this.pi = new PiRuntime(dir, piOptions, entry);
+      this.piOperations = new PiOperations(dir, this.pi, id =>
+        this.piOperations?.active() === id && this.maintenance === null && this.inboxStatus !== null &&
+        !this.inboxStatus.active && !this.piBatch && this.mediaRequests.size === 0 &&
+        this.pi?.report()?.ready === true && this.pi?.report()?.busy === false);
+    }
   }
 
   async run(): Promise<void> {
     privateDirectory(this.dir);
-    const release = lock(join(this.dir, 'supervisor.lock'));
+    let release: (() => void) | undefined;
     const stop = () => { this.stopping = true; };
+    try {
+      release = lock(join(this.dir, 'supervisor.lock'));
+    } catch (error) {
+      // PiRuntime validates and locks its session in the constructor; release it without touching status.
+      await this.pi?.stop();
+      throw error;
+    }
     try {
       privateDirectory(this.channel);
       this.inboxConfig = readConfig(this.dir, 'inbox');
@@ -96,6 +117,7 @@ class Supervisor {
       this.sourceConfig = readConfig(this.dir, 'onebot');
       this.sourceStartup = this.onebotConfig ? readOneBotAccounts(this.onebotConfig) : [];
       this.dshOperations?.recoverInterrupted();
+      this.piOperations?.recoverInterrupted();
       if (this.dshOptions) this.modelHealth = new ModelHealth(this.dir, this.dshOptions.sessionId);
       const launch = readConfig<DshLaunchSettings | null>(this.dir, 'dsh')?.settings;
       if (launch) this.dsh?.setLaunchSettings(launch);
@@ -117,7 +139,10 @@ class Supervisor {
           }
           await this.receiveCommands();
           if (!this.stopping) await this.pollOneBot();
-          if (!this.stopping && this.workers.get('inbox')?.ready) this.dsh?.tick(!this.maintenance);
+          if (!this.stopping && this.workers.get('inbox')?.ready) {
+            this.dsh?.tick(!this.maintenance);
+            this.pi?.tick(!this.maintenance && !this.piOperations?.active());
+          }
           if (!this.stopping && this.dsh && this.modelHealth) {
             const events = this.dsh.modelEvents();
             this.modelHealth.absorb(events.map(event => event.value));
@@ -127,13 +152,13 @@ class Supervisor {
             this.nextUpgradeCheck = Date.now() + 1000;
             await this.collectUpgradeResults().catch(error => { this.lastError = describe(error); });
           }
-          if (!this.stopping) await (this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
-          if (!this.stopping && this.dsh) await this.syncMemoryContext();
+          if (!this.stopping) await (this.pi ? this.dispatchPi(this.pi) : this.dsh ? this.dispatchDsh(this.dsh) : this.dispatch());
+          if (!this.stopping && (this.dsh || this.pi)) await this.syncMemoryContext();
           const inbox = this.workers.get('inbox');
           this.inboxStatus = inbox?.ready ? await inbox.call<ReturnType<Inbox['status']>>('status') : null;
           const lowDue = this.inboxStatus?.nextLowAt;
           if (this.inboxStatus?.immediateReady || (typeof lowDue === 'number' && lowDue <= Date.now() &&
-              (!this.dsh || this.dsh.report()?.busy === false))) this.needsOffer = true;
+              (!this.dsh && !this.pi || this.agentBusy() === false))) this.needsOffer = true;
         } catch (error) {
           this.lastError = describe(error);
         }
@@ -145,10 +170,11 @@ class Supervisor {
       this.stopping = true;
       try {
         await this.dshOperations?.shutdown();
+        await this.piOperations?.shutdown();
         await this.metrics.drain();
         await this.plugins.shutdown();
         await Promise.allSettled(this.debugReplies.values());
-        const stops = await Promise.allSettled([this.dsh?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
+        const stops = await Promise.allSettled([this.dsh?.stop(), this.pi?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
         await Promise.allSettled([...this.configurationWork, this.modelSwitch]);
         if (stops.some(stop => stop.status === 'rejected')) throw new Error('Could not stop all workers');
         this.saveStatus();
@@ -156,14 +182,14 @@ class Supervisor {
         process.off('SIGTERM', stop);
         process.off('SIGINT', stop);
         rmSync(this.channel, { recursive: true, force: true });
-        release();
+        release?.();
       }
     }
   }
 
   private startWorkers(): void {
     for (const role of roles) {
-      if (role === 'agent' && (this.dsh || !this.agentEnabled)) continue;
+      if (role === 'agent' && (this.dsh || this.pi || !this.agentEnabled)) continue;
       if (this.workers.has(role) || Date.now() < (this.retryAt.get(role) ?? 0)) continue;
       const worker = new WorkerProcess(role, this.entry, this.dir, exited => {
         if (this.workers.get(role) !== exited) return;
@@ -174,8 +200,10 @@ class Supervisor {
         const count = Date.now() - exited.started > 5000 ? 1 : (this.failures.get(role) ?? 0) + 1;
         this.failures.set(role, count);
         this.retryAt.set(role, Date.now() + Math.min(2000, 100 * 2 ** Math.min(count, 5)));
-      }, role === 'inbox' ? this.dshOptions?.sessionId : role === 'source' ? this.onebotConfig : undefined,
-      role === 'inbox' ? this.effectiveLowInterval : undefined);
+      }, role === 'inbox' ? (this.pi ? this.pi.bindingKey : this.dshOptions?.sessionId) :
+        role === 'source' ? this.onebotConfig : undefined,
+      role === 'inbox' ? this.effectiveLowInterval : undefined,
+      role === 'inbox' && this.pi ? { host: 'pi' as const, nativeId: this.pi.info.id, path: this.pi.info.path } : undefined);
       this.workers.set(role, worker);
       this.starts.set(role, (this.starts.get(role) ?? 0) + 1);
     }
@@ -210,7 +238,7 @@ class Supervisor {
     if (!inbox?.ready || Date.now() < this.nextContextSync) return;
     this.nextContextSync = Date.now() + 1000;
     try {
-      const pending = this.dsh?.pendingMemoryContext();
+      const pending = this.dsh?.pendingMemoryContext() ?? this.pi?.pendingMemoryContext();
       if (!pending) return;
       await inbox.call('memory-context-append', pending.batch);
       pending.collected();
@@ -389,6 +417,173 @@ class Supervisor {
     return true;
   }
 
+  private hostKind(): 'mock' | 'dsh' | 'pi' {
+    return this.pi ? 'pi' : this.dsh ? 'dsh' : 'mock';
+  }
+
+  private agentReport(): DshReport | PiReport | null {
+    return this.pi?.report() ?? this.dsh?.report() ?? null;
+  }
+
+  private agentBusy(): boolean {
+    return this.agentReport()?.busy !== false;
+  }
+
+  private piOutcome(value: unknown): string {
+    const text = typeof value === 'string' ? value : 'unknown';
+    return /^[a-z][a-z0-9-]{0,39}$/.test(text) ? text : 'unknown';
+  }
+
+  private pausePi(pi: PiRuntime, batch: Batch, reason: 'INJECTION_UNKNOWN' | 'TERMINAL_UNKNOWN' | 'BRANCH_CHANGED' | 'SESSION_CHANGED', evidence: Record<string, unknown>): void {
+    if (pi.readPause()) return;
+    pi.pause({ batchId: batch.id, recovery: batch.recovery ?? 0, reason,
+      generation: pi.report()?.generation ?? null, evidence });
+  }
+
+  private finishPiBatch(pi: PiRuntime, batch: Batch): void {
+    pi.clearOffer();
+    pi.clearBatchFiles(batch);
+    this.piBatch = null;
+    this.current = null;
+    this.piUncertainSince = null;
+    this.needsOffer = true;
+  }
+
+  private async dispatchPi(pi: PiRuntime): Promise<void> {
+    const inbox = this.workers.get('inbox');
+    if (!inbox?.ready) return;
+    const report = pi.report();
+    let batch = this.piBatch ?? await inbox.call<Batch | null>('active');
+    if (!this.piBatch && batch) this.piBatch = batch;
+    if (pi.readPause()) return;
+    if (batch) {
+      const evidence = pi.evidence(batch);
+      if (evidence.present && !evidence.onBranch) {
+        this.pausePi(pi, batch, 'BRANCH_CHANGED', {
+          customEntryId: evidence.customEntry?.entry.id ?? null, leafId: evidence.leafId ?? null,
+          pauseGeneration: report?.generation ?? null,
+        });
+        return;
+      }
+      if (evidence.customEntry) {
+        const intent = pi.readIntent(batch);
+        const intentGeneration = typeof intent?.generation === 'string' ? intent.generation : null;
+        const persisted = pi.readTerminalEvidence(batch);
+        if (!batch.acceptedAt) {
+          await this.acceptBatch(inbox, batch);
+          this.piUncertainSince = null;
+        }
+        if (!this.current) this.current = { id: batch.id, generation: report?.generation ?? 'pi' };
+        if (persisted) {
+          await this.finishRecordedBatch(inbox, batch.id, this.piOutcome(persisted.outcome));
+          this.finishPiBatch(pi, batch);
+          return;
+        }
+        if (evidence.terminal) {
+          const data = evidence.terminal.entry.data && typeof evidence.terminal.entry.data === 'object' &&
+            !Array.isArray(evidence.terminal.entry.data) ? evidence.terminal.entry.data as Record<string, unknown> : {};
+          const outcome = this.piOutcome(data.outcome);
+          pi.writeTerminalEvidence(batch, {
+            outcome, aborted: data.aborted === true,
+            customEntryId: evidence.customEntry.entry.id ?? null,
+            terminalEntryId: evidence.terminal.entry.id ?? null,
+            terminalLine: evidence.terminal.line,
+            branchLeafId: evidence.leafId ?? null,
+            turns: typeof data.turns === 'number' ? data.turns : null,
+            tools: Array.isArray(data.tools) ? data.tools.slice(-256) : [],
+            generation: typeof data.generation === 'string' ? data.generation : null,
+            hostGeneration: typeof data.hostGeneration === 'string' ? data.hostGeneration : null,
+            recordedAt: Date.now(),
+          });
+          await this.finishRecordedBatch(inbox, batch.id, outcome);
+          this.finishPiBatch(pi, batch);
+          return;
+        }
+        if (!report?.ready) {
+          if (report?.generation && intentGeneration && report.generation !== intentGeneration) {
+            this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', {
+              customEntryId: evidence.customEntry.entry.id ?? null, leafId: evidence.leafId ?? null,
+              intentGeneration, pauseGeneration: report.generation, reason: 'host-generation-changed',
+            });
+            return;
+          }
+          this.piUncertainSince ??= Date.now();
+          if (Date.now() - this.piUncertainSince >= 2000) {
+            this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', {
+              customEntryId: evidence.customEntry.entry.id ?? null, leafId: evidence.leafId ?? null,
+              intentGeneration, pauseGeneration: report?.generation ?? null, reason: 'host-unavailable',
+            });
+          }
+          return;
+        }
+        if (intentGeneration && report.generation !== intentGeneration) {
+          this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', {
+            customEntryId: evidence.customEntry.entry.id ?? null, leafId: evidence.leafId ?? null,
+            intentGeneration, pauseGeneration: report.generation, reason: 'host-generation-changed',
+          });
+          return;
+        }
+        if (!report.busy) {
+          this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', {
+            customEntryId: evidence.customEntry.entry.id ?? null, leafId: evidence.leafId ?? null,
+            intentGeneration, pauseGeneration: report.generation,
+            extensionGeneration: report.extensionGeneration ?? null, reason: 'settled-without-terminal-evidence',
+          });
+          return;
+        }
+        this.piUncertainSince = null;
+        return;
+      }
+      if (evidence.present) {
+        this.pausePi(pi, batch, 'BRANCH_CHANGED', {
+          customEntryId: null, leafId: evidence.leafId ?? null, reason: 'entry-outside-active-branch',
+        });
+        return;
+      }
+      const intent = pi.readIntent(batch);
+      const marker = pi.readInjectingMarker(batch);
+      if (!marker && batch.debug && batch.debug.expiresAt <= Date.now()) {
+        await inbox.call('skip-expired-debug', batch.id);
+        this.finishPiBatch(pi, batch);
+        return;
+      }
+      if (marker) {
+        const markerAt = typeof marker.at === 'number' ? marker.at : 0;
+        const markerGeneration = typeof marker.hostGeneration === 'string' ? marker.hostGeneration : null;
+        const age = Date.now() - markerAt;
+        const generationChanged = !!report?.ready && !!markerGeneration && report.generation !== markerGeneration;
+        if (age >= 2000 || generationChanged) {
+          this.pausePi(pi, batch, 'INJECTION_UNKNOWN', {
+            intentGeneration: intent?.generation ?? null, markerGeneration, markerAt: markerAt || null,
+            pauseGeneration: report?.generation ?? null, ageMs: age,
+          });
+        }
+        return;
+      }
+      if (!report?.ready || report.busy) return;
+      if (this.piOperations?.active() || this.maintenance) return;
+      if (pi.deliveryStatus(report).state !== 'active') return;
+      if (!intent) pi.writeIntent(batch, { leafId: report.leafId ?? null, sessionLeaf: report.leafId ?? null });
+      else if (typeof intent.generation !== 'string' || !intent.generation) {
+        pi.writeIntent(batch, { leafId: report.leafId ?? null, sessionLeaf: report.leafId ?? null });
+      }
+      pi.offer(batch);
+      this.piUncertainSince = null;
+      return;
+    }
+    if (!this.needsOffer || this.maintenance || this.piOperations?.active()) return;
+    if (!report?.ready || report.busy || !report.toolsReady) return;
+    if (pi.deliveryStatus(report).state !== 'active') return;
+    const offered = await inbox.call<Batch | null>('offer', true);
+    if (!offered) {
+      this.needsOffer = false;
+      return;
+    }
+    this.piBatch = offered;
+    pi.writeIntent(offered, { leafId: report.leafId ?? null, sessionLeaf: report.leafId ?? null });
+    pi.offer(offered);
+  }
+
   private async acceptBatch(inbox: WorkerProcess, batch: Batch) {
     const queued = await inbox.call<number | null>('accept', batch.id);
     this.metrics.record(batch.low ? 'lowQueue' : 'queue', queued);
@@ -414,6 +609,7 @@ class Supervisor {
       case 'runtime-config': return this.configure(command[1]);
       case 'model-recovery': {
         const health = this.modelHealth;
+        if (this.pi) throw new Error('Model health failover is DSH-specific and unavailable with the Pi host; Pi retries natively');
         if (!health) throw new Error('DSH Web is not configured');
         const request = command[1];
         if (request.action === 'policy') health.updatePolicy(request.patch);
@@ -427,6 +623,13 @@ class Supervisor {
         return health.status();
       }
       case 'dsh-model': {
+        if (this.pi) {
+          const request = command[1];
+          if (request.action === 'set' || request.action === 'restore') {
+            if (this.piOperations?.active()) throw new Error('A Pi restart is in progress');
+          }
+          return await this.pi.modelCommand(request as unknown as Record<string, unknown>);
+        }
         if (!this.dsh) throw new Error('DSH Web is not configured');
         if (readMaintenance(this.dir)) throw new Error('Another maintenance operation is in progress');
         if (this.modelSwitch) throw new Error('A model recovery switch is applying. Retry shortly.');
@@ -474,12 +677,21 @@ class Supervisor {
         return { restarted: true };
       }
       case 'dsh-operation': {
+        if (this.pi) {
+          const request = command[1];
+          if (request.preset !== undefined) {
+            throw new Error('DSH presets are unavailable with the Pi host');
+          }
+          if (!this.piOperations) throw new Error('Pi host is not ready');
+          return this.piOperations.enqueue(request.requestId);
+        }
         if (!this.dshOperations) throw new Error('DSH Web is not configured');
         const receipt = this.dshOperations.enqueue(command[1]);
         this.maintenance = readMaintenance(this.dir);
         return receipt;
       }
       case 'dsh-preset-list': {
+        if (this.pi) throw new Error('DSH presets are unavailable with the Pi host');
         const report = this.dsh?.report();
         if (!report?.presets) throw new Error('DSH preset inventory is not ready');
         return { sessionId: report.sessionId, nativePreset: report.nativePreset, preset: report.preset, presets: report.presets };
@@ -492,7 +704,7 @@ class Supervisor {
       case 'tool':
         return this.worker('source').call('tool', command[1]);
       case 'debug-ask': {
-        if (!this.dsh) throw new Error('Debug questions require a bound DSH Web session');
+        if (!this.dsh && !this.pi) throw new Error('Debug questions require a bound Agent session');
         const request = await this.worker('inbox').call('debug-ask', command.slice(1));
         this.needsOffer = true;
         return request;
@@ -512,6 +724,22 @@ class Supervisor {
       case 'qq-quote':
         return this.worker('inbox').call('quote', command.slice(1));
       case 'inbox-delivery':
+        if (this.pi) {
+          if (command[1] === 'status') return this.pi.deliveryStatus();
+          const expected = command.length > 2 ? command[2] : undefined;
+          const resumed = this.pi.resumeDelivery(expected);
+          if (resumed.resumedBatch) {
+            const inbox = this.worker('inbox');
+            const active = await inbox.call<Batch | null>('active');
+            if (active && active.id === resumed.resumedBatch) {
+              if (!active.acceptedAt) await this.acceptBatch(inbox, active);
+              await this.finishRecordedBatch(inbox, active.id, 'reviewed');
+              if (this.piBatch?.id === active.id) this.finishPiBatch(this.pi, active);
+            }
+            this.needsOffer = true;
+          }
+          return resumed;
+        }
         if (!this.dsh) return { state: 'active', recoveryAvailable: false };
         if (command[1] === 'status') return this.deliveryStatus();
         this.needsOffer = true;
@@ -649,16 +877,17 @@ class Supervisor {
         return this.sendQq(operation, await this.selectTarget(operation, kind, peer), body);
       }
       case 'dsh-cancel':
-        if (!this.dsh) throw new Error('DSH Web is not configured');
+        if (this.pi) return this.pi.cancel();
+        if (!this.dsh) throw new Error('No managed Agent host is configured');
         this.dsh.cancel();
         return { requested: true };
       case 'agent-stop':
-        if (this.dsh) throw new Error('This command is for the simulated Agent');
+        if (this.dsh || this.pi) throw new Error('This command is for the simulated Agent');
         this.agentEnabled = false;
         await this.workers.get('agent')?.stop();
         return { enabled: false };
       case 'agent-start':
-        if (this.dsh) throw new Error('This command is for the simulated Agent');
+        if (this.dsh || this.pi) throw new Error('This command is for the simulated Agent');
         this.agentEnabled = true;
         this.retryAt.delete('agent');
         return { enabled: true };
@@ -734,6 +963,7 @@ class Supervisor {
   }
 
   private configureDsh({ action, expectedRevision, patch }: ConfigRequest): unknown {
+    if (this.pi) throw new Error('DSH launch configuration is unavailable with the Pi host');
     if (!this.dsh || !this.dshOperations || !this.dshOptions) throw new Error('DSH Web is not configured');
     const { home, profile, port } = this.dshOptions;
     const startup = { home, profile, port };
@@ -804,8 +1034,10 @@ class Supervisor {
     const source = this.sourceStatus as (ReturnType<OneBot['status']> & { accounts?: ReturnType<OneBot['status']>[] }) | null;
     const selected = source?.accounts?.find(account => account.account === target.account) ?? source;
     const text = renderQqDebug({ version, uptimeSeconds: process.uptime(), dsh: this.dsh?.status(),
+      pi: this.pi?.status(),
       sourceReady: selected?.ready === true, queued: this.inboxStatus?.queued,
-      paused: this.dsh?.deliveryStatus().state === 'paused' || this.modelHealth?.incident?.phase === 'paused',
+      paused: (this.pi ? this.pi.deliveryStatus().state === 'paused' : this.dsh?.deliveryStatus().state === 'paused') ||
+        this.modelHealth?.incident?.phase === 'paused',
       modelIncident: this.modelHealth?.incident, metrics: this.metrics.current() });
     await this.sendQq(operation, target, text, undefined, { debug: true });
   }
@@ -931,10 +1163,15 @@ class Supervisor {
       roots.agent = this.dsh.pid;
       restarts.agent = Math.max(0, this.dsh.starts - 1);
     }
+    if (this.pi) {
+      roots.agent = this.pi.metricsPid;
+      restarts.agent = Math.max(0, this.pi.startsCount - 1);
+    }
     this.metrics.tick(roots, restarts, this.inboxStatus?.queued);
   }
 
   private deliveryStatus() {
+    if (this.pi) return this.pi.deliveryStatus();
     const native = this.dsh?.deliveryStatus();
     const incident = this.modelHealth?.incident;
     if (native?.state === 'active' && incident?.phase === 'paused') {
@@ -946,11 +1183,13 @@ class Supervisor {
   private saveStatus(): void {
     const processes = Object.fromEntries(roles.map(role => {
       const worker = this.workers.get(role);
-      return [role, role === 'agent' && this.dsh ? this.dsh.status() :
+      return [role, role === 'agent' && this.pi ? this.pi.status() :
+        role === 'agent' && this.dsh ? this.dsh.status() :
         worker ? { pid: worker.child.pid ?? null, generation: worker.generation, ready: worker.ready } : null];
     }));
     const status = {
       version,
+      host: this.hostKind(),
       maintenance: this.maintenance && { id: this.maintenance.id, draining: !!this.inboxStatus?.active ||
         this.dsh?.report()?.busy !== false || this.mediaRequests.size > 0 },
       instance: this.instance,
@@ -978,6 +1217,6 @@ class Supervisor {
 }
 
 export async function supervise(dir: string, entry: string, manual: boolean, dsh?: DshOptions, onebotConfig?: string,
-  lowIntervalMs?: number | null): Promise<void> {
-  await new Supervisor(dir, entry, manual, dsh, onebotConfig, lowIntervalMs).run();
+  lowIntervalMs?: number | null, pi?: PiOptions): Promise<void> {
+  await new Supervisor(dir, entry, manual, dsh, onebotConfig, lowIntervalMs, pi).run();
 }

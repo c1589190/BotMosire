@@ -19,7 +19,8 @@ import { readConfig } from './runtime-config.js';
 export const roles = ['inbox', 'source', 'agent'] as const;
 export type Role = typeof roles[number];
 
-export function runWorker(role: Role, dir: string, sessionId?: string, lowInterval?: string): void {
+export function runWorker(role: Role, dir: string, sessionId?: string, lowInterval?: string,
+  binding?: { host: 'mock' | 'dsh' | 'pi'; nativeId: string; path?: string }): void {
   let release: (() => void) | undefined;
   let inbox: Inbox | undefined;
   let memory: ReturnType<typeof openMemory> | undefined;
@@ -40,7 +41,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
   if (role === 'inbox') {
     release = lock(join(dir, 'inbox.lock'));
     const interval = lowInterval === 'off' ? null : lowInterval === undefined ? undefined : Number(lowInterval);
-    inbox = new Inbox(join(dir, 'inbox.sqlite'), sessionId || undefined, interval);
+    inbox = new Inbox(join(dir, 'inbox.sqlite'), sessionId || undefined, interval, binding);
   }
 
   function handle(action: string, payload: unknown): unknown {
