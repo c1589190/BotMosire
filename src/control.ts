@@ -19,7 +19,7 @@ import { modelRequest, type ModelRequest } from './dsh-model.js';
 export const maxForwardDepth = 4;
 export interface ForwardHop { node: number; segment: number }
 export interface ForwardLocation { sequence: number; segment: number; forwardPath?: ForwardHop[] }
-export interface ImageQuery extends ForwardLocation { node?: number; imageSegment?: number; part?: number; split?: 'auto' | 'never' }
+export interface ImageQuery extends ForwardLocation { node?: number; imageSegment?: number; part?: number; split?: 'auto' | 'never' | 'preview' }
 export interface ForwardQuery extends ForwardLocation { offset: number; limit: number }
 export interface GroupFileQuery { group: string; fileId: string; account?: string; name?: string }
 export interface OutboundForward {
@@ -43,6 +43,7 @@ export type Command =
   | ['publish', string, string]
   | ['tool', 'mock.info']
   | ['debug-ask', string, string, number]
+  | ['debug-history', number]
   | ['debug-reply', string, string]
   | ['qq-recent', number]
   | ['qq-directories' | 'qq-capabilities' | 'qq-source-status']
@@ -174,6 +175,7 @@ export function validateCommand(value: unknown): Command {
       return [action, { preset, requestId }];
     }
   }
+  if (action === 'debug-history' && value.length === 2 && integer(id, 1, 30)) return [action, id];
   if ((action === 'debug-ask' || action === 'debug-reply') && typeof id === 'string' && debugIdPattern.test(id) &&
       typeof body === 'string' && body.trim()) {
     if (action === 'debug-ask' && value.length === 4 && Buffer.byteLength(body) <= 4096 &&
@@ -245,7 +247,7 @@ export function validateCommand(value: unknown): Command {
           (id.imageSegment === undefined || id.entrySegment === undefined || id.imageSegment === id.entrySegment) &&
           (imageSegment === undefined || (node !== undefined && integer(imageSegment, 0, 79))) &&
           (part === undefined || (action === 'qq-image' && integer(part, 1, 24))) &&
-          (split === undefined || (action === 'qq-image' && (split === 'auto' || split === 'never')))) {
+          (split === undefined || (action === 'qq-image' && (split === 'auto' || split === 'never' || split === 'preview')))) {
         return [action, { ...location, node, imageSegment, part, split }];
       }
     }
@@ -271,6 +273,12 @@ export function validateCommand(value: unknown): Command {
   if (value.length === 1 && (action === 'agent-start' || action === 'agent-stop' || action === 'finish' || action === 'dsh-cancel')) {
     return [action];
   }
+  if (action === 'qq-image') {
+    const fields = id && typeof id === 'object' ? Object.keys(id).slice(0, 12).map(key => key.slice(0, 32)) : [];
+    throw new Error(`qq_media_view received fields [${fields.join(', ')}]. Use sequence (>=1) + segment (0–79). ` +
+      `For forwarded images copy the image ref from qq_forward_view including node (>=0) and optional imageSegment (0–79). ` +
+      `A nonempty forwardPath requires node and up to ${maxForwardDepth} {node,segment} hops. part is 1–24, split is auto, preview or never.`);
+  }
   throw new Error('Invalid command arguments');
 }
 
@@ -289,7 +297,7 @@ export async function submit(dir: string, command: Command): Promise<unknown> {
   const response = join(channel, `${id}.response`);
   writeJson(request, command);
   try {
-    const timeout = command[0] === 'plugin-call' ? 95000 : command[0] === 'plugins' ? 35000 : command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
+    const timeout = command[0] === 'upgrade-reload-bridge' ? 30000 : command[0] === 'plugin-call' ? 95000 : command[0] === 'plugins' ? 35000 : command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
       command[0] === 'qq-forward' ? 25000 : command[0] === 'qq-read' || command[0] === 'qq-send-forward' || command[0] === 'qq-manage' || command[0] === 'qq-request-decide' || command[0] === 'qq-message-action' ? 18000 : 10000;
     const expires = Date.now() + timeout;
     while (Date.now() < expires) {

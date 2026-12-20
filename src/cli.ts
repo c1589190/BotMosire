@@ -30,7 +30,7 @@ botmosire [--data-dir DIR] harness restart [REQUEST_ID] | cancel | operation OPE
 botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset [REQUEST_ID]
 botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore [--immediate]
 botmosire [--data-dir DIR] harness model health | policy JSON | resume
-botmosire [--data-dir DIR] upgrade check | host-prepare DSH NODE [PLUGINS_JSON] | host-switch ID | host-rollback
+botmosire [--data-dir DIR] upgrade check | host-prepare HOST_VERSION NODE [PLUGINS_JSON] | host-switch ID | host-rollback
 botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
@@ -49,7 +49,7 @@ botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE | mentions [
 botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N]
 botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT]
 botmosire [--data-dir DIR] qq image|file|forward JSON
-botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N] [--split auto|never]
+botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N] [--split auto|preview|never]
 botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N]
 botmosire [--data-dir DIR] qq voice SEQUENCE SEGMENT | transcribe SEQUENCE SEGMENT
 botmosire [--data-dir DIR] qq file SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] | provider-transcribe SEQUENCE SEGMENT

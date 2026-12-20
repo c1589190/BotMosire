@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, type BigIntStats } from 'node:fs';
 import { relative } from 'node:path';
 import { contextEntryLimit, contextLimit, redactMemory, type ContextBatch, type ContextEntry } from './memory-format.js';
 
@@ -64,9 +64,14 @@ export function parsePiSession(path: string): PiSessionInfo {
   isPrivateOwner(path);
   const text = readFileSync(path, 'utf8');
   const lines = text.split('\n').filter(line => line.length > 0);
-  if (!lines.length) throw new Error('Pi session file is empty');
+  return parseLines(path, lines.values());
+}
+
+function parseLines(path: string, lines: IterableIterator<string>, retain = Infinity): PiSessionInfo {
+  const first = lines.next();
+  if (first.done) throw new Error('Pi session file is empty');
   let header: PiSessionHeader;
-  try { header = JSON.parse(lines[0]) as PiSessionHeader; }
+  try { header = JSON.parse(first.value) as PiSessionHeader; }
   catch { throw new Error('Pi session header is not valid JSON'); }
   if (!header || header.type !== 'session' || typeof header.id !== 'string' ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(header.id)) {
@@ -76,20 +81,130 @@ export function parsePiSession(path: string): PiSessionInfo {
   if (![1, 2, 3].includes(version)) throw new Error(`Unsupported Pi session format v${version}`);
   if (typeof header.cwd !== 'string' || !header.cwd) throw new Error('Pi session header is missing its working directory');
   const entries: PiSessionLine[] = [];
-  for (let index = 1; index < lines.length; index++) {
-    let entry: PiSessionEntry;
-    try { entry = JSON.parse(lines[index]) as PiSessionEntry; }
-    catch { throw new Error(`Pi session is corrupt at line ${index + 1}`); }
-    if (!entry || typeof entry.type !== 'string') throw new Error(`Pi session entry has no type at line ${index + 1}`);
-    entries.push({ line: index + 1, entry });
+  let persisted = false;
+  for (const line of lines) {
+    const row = parseEntry(line, entries.length + 2);
+    const role = row.entry.message?.role;
+    if (row.entry.type === 'message' && (role === 'user' || role === 'assistant')) persisted = true;
+    entries.push(row);
+    if (entries.length > retain) compactRow(entries[entries.length - retain - 1]);
   }
-  // Pi only creates a persistent file once a user or assistant message exists.
-  // Requiring it keeps every extension custom message durable from the first injection.
-  if (!entries.some(({ entry }) => entry.type === 'message' &&
-      (entry.message?.role === 'user' || entry.message?.role === 'assistant'))) {
+  // Pi delays the initial flush until a conversation exists.
+  if (!persisted) {
     throw new Error('Pi session has no persisted user or assistant message; create the dedicated session in Pi first');
   }
   return { path, id: header.id, cwd: header.cwd, version, header, entries };
+}
+
+function parseEntry(text: string, line: number): PiSessionLine {
+  let entry: PiSessionEntry;
+  try { entry = JSON.parse(text); }
+  catch { throw new Error(`Pi session is corrupt at line ${line}`); }
+  if (!entry || typeof entry.type !== 'string') throw new Error(`Pi session entry has no type at line ${line}`);
+  return { line, entry };
+}
+
+// Preserve branch links and delivery evidence without retaining old model/tool payloads.
+function compactRow(row: PiSessionLine): void {
+  const { type, id, parentId, customType, details, data } = row.entry;
+  row.entry = { type, id, parentId, customType,
+    details: customType === 'botmosire-inbox' ? details : undefined,
+    data: customType === 'botmosire-turn' ? data : undefined };
+}
+
+// Bound startup memory by the largest row plus a fixed read buffer. Keep incomplete
+// UTF-8 bytes on disk until the writer has committed the newline.
+function* completeLines(fd: number, cursor: { offset: number }, size: number): Generator<string> {
+  const chunk = Buffer.allocUnsafe(Math.min(128 * 1024, size - cursor.offset));
+  let fragments: Buffer[] = [];
+  for (let pos = cursor.offset; pos < size;) {
+    const count = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+    if (!count) throw new Error('Pi session truncated during read');
+    const bytes = chunk.subarray(0, count);
+    let start = 0;
+    for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
+      const part = bytes.subarray(start, end);
+      const line = fragments.length ? Buffer.concat([...fragments, part]) : part;
+      fragments = [];
+      start = end + 1;
+      cursor.offset = pos + start;
+      if (line.length) yield line.toString('utf8');
+    }
+    if (start < count) fragments.push(Buffer.from(bytes.subarray(start)));
+    pos += count;
+  }
+}
+
+/** Share a snapshot between context capture and dispatch. Only publish complete JSONL rows. */
+export class PiSessionIndex {
+  private info?: PiSessionInfo;
+  private stamp?: BigIntStats;
+  private offset = 0;
+  private prefix = Buffer.alloc(0);
+  private tail = Buffer.alloc(0);
+  private compacted = 0;
+  private cached?: { id: string; recovery: number; evidence: PiBatchEvidence };
+
+  constructor(private readonly path: string) {}
+
+  read(): PiSessionInfo {
+    const prev = this.stamp;
+    const fd = openSync(this.path, 'r');
+    try {
+      const stat = fstatSync(fd, { bigint: true });
+      if (!stat.isFile() || stat.uid !== BigInt(process.getuid!())) throw new Error('Invalid Pi session owner or file');
+      // Coarse filesystem timestamps can miss equal-size rewrites. Check the start
+      // of the header even on cache hits, independently of history length.
+      const prefix = Buffer.alloc(Math.min(512, Number(stat.size)));
+      if (readSync(fd, prefix, 0, prefix.length, 0) !== prefix.length) throw new Error('Pi session truncated during read');
+      const same = prev && prev.ino === stat.ino && prev.dev === stat.dev &&
+        prefix.subarray(0, this.prefix.length).equals(this.prefix);
+      if (same && prev.size === stat.size && prev.mtimeNs === stat.mtimeNs && prev.ctimeNs === stat.ctimeNs && this.info) {
+        return this.info;
+      }
+      let start = 0;
+      // Check the last committed bytes before trusting an append after an in-place rewrite.
+      if (same && stat.size > prev.size && this.offset && this.tail.length) {
+        const probe = Buffer.alloc(this.tail.length);
+        if (readSync(fd, probe, 0, probe.length, this.offset - probe.length) === probe.length && probe.equals(this.tail)) {
+          start = this.offset;
+        }
+      }
+      const cursor = { offset: start };
+      const lines = completeLines(fd, cursor, Number(stat.size));
+      if (!start || !this.info) {
+        const next = parseLines(this.path, lines, 200);
+        if (this.info && (next.id !== this.info.id || next.cwd !== this.info.cwd)) throw new Error('Pi session binding changed');
+        this.info = next;
+        this.compacted = Math.max(0, next.entries.length - 200);
+      } else {
+        const entries = this.info.entries;
+        const rows = Array.from(lines, (line, i) => parseEntry(line, entries.length + i + 2));
+        for (const row of rows) entries.push(row);
+      }
+      this.offset = cursor.offset;
+      this.tail = Buffer.alloc(Math.min(this.offset, 128));
+      readSync(fd, this.tail, 0, this.tail.length, this.offset - this.tail.length);
+      this.prefix = prefix;
+      this.stamp = stat;
+      this.cached = undefined;
+      return this.info;
+    } finally { closeSync(fd); }
+  }
+
+  discardThrough(line: number): void {
+    const entries = this.info?.entries;
+    if (!entries) return;
+    while (this.compacted < entries.length && entries[this.compacted].line <= line) compactRow(entries[this.compacted++]);
+  }
+
+  evidence(id: string, recovery: number): PiBatchEvidence {
+    const info = this.read();
+    if (this.cached?.id !== id || this.cached.recovery !== recovery) {
+      this.cached = { id, recovery, evidence: findPiBatchEvidence(info, id, recovery) };
+    }
+    return this.cached.evidence;
+  }
 }
 
 export function loadPiSession(path: string): PiSessionInfo {

@@ -88,7 +88,7 @@ async function createSlices(dir: string, record: ImageRecord, height: number, pa
 }
 
 export async function openQqImage(root: string, locator: string, part: number | undefined, load: () => Promise<Buffer | undefined>,
-    signal?: AbortSignal, split: 'auto' | 'never' = 'auto') {
+    signal?: AbortSignal, split: 'auto' | 'never' | 'preview' = 'auto') {
   const media = join(root, 'media');
   privateDirectory(media);
   const dir = join(media, createHash('sha256').update(locator).digest('hex'));
@@ -106,6 +106,18 @@ export async function openQqImage(root: string, locator: string, part: number | 
     else splitUnavailable = 'Image exceeds the slicing size limit';
   }
   if (part !== undefined && (part < 1 || part > parts)) throw new Error(splitUnavailable ?? 'Image slice is unavailable');
+  if (split === 'preview' && parts && part === undefined) {
+    const thumbnail = join(dir, 'preview.png');
+    if (!existsSync(thumbnail)) {
+      const temp = join(dir, `${randomUUID()}.png`);
+      try {
+        await runMediaTool('ffmpeg', ['-nostdin', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-threads', '1',
+          '-i', path, '-vf', 'scale=1024:1536:force_original_aspect_ratio=decrease', '-frames:v', '1', '-threads', '1', temp], 8000, signal);
+        renameSync(temp, thumbnail);
+      } finally { rmSync(temp, { force: true }); }
+    }
+    return { path: thumbnail, width, height, preview: true, parts, partPaths: [] };
+  }
   if (height && parts) {
     const pages = part === undefined ? Array.from({ length: parts }, (_, index) => index + 1) : [part];
     try {

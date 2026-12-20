@@ -121,6 +121,8 @@ tools.push(
   { name: 'qq_operation_status', description: 'Read a persisted QQ write result by operation ID. A failed delivery can include provider message, wording and stage. Keep the same ID when checking an uncertain delivery.',
     inputSchema: { type: 'object', properties: { operation: string }, additionalProperties: false, required: ['operation'] } },
 
+  { name: 'debug_history', description: 'Read recent private operator questions and answer previews, newest first. Keep these out of QQ replies.',
+    inputSchema: { type: 'object', properties: { limit }, additionalProperties: false, required: [] } },
   { name: 'debug_reply', description: 'Answer a local operator debug question using its request ID. The result is stored for the operator.',
     inputSchema: { type: 'object', properties: { requestId: { type: 'string' }, text: { type: 'string' } },
       additionalProperties: false, required: ['requestId', 'text'] } },
@@ -131,7 +133,7 @@ tools.push(
   { name: 'qq_reply', description: 'Send text or ordered parts to the QQ conversation associated with a local message sequence. Reuse the same operation ID for retries.',
     inputSchema: { type: 'object', properties: { operation: string, sequence: positive, text: string, parts: messageParts },
       additionalProperties: false, required: ['operation', 'sequence'] } },
-  { name: 'qq_history', description: 'Page local QQ conversation history including confirmed outgoing messages. Request 1 to 30 messages per page. Use nextCursor with the same before or after direction.',
+  { name: 'qq_history', description: 'Page local QQ history. Outbound qq.origin is botmosire for confirmed sends or onebot for observed self messages. For missing events try qq_remote_history with import=true. Request 1 to 30 messages per page. Use nextCursor with the same before or after direction.',
     inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
       peer: string, limit, before: positive, after: index }, additionalProperties: false, required: ['account', 'kind', 'peer'] } },
   { name: 'qq_quote', description: 'Resolve the message quoted by an Inbox sequence and get nearby messages in the same conversation.',
@@ -140,17 +142,17 @@ tools.push(
   { name: 'inbox_panel', description: 'Filter and page pending Inbox work. Use mentionsOnly for a compact direct-mention list. The revision identifies the displayed rows and through is the backlog boundary.',
     inputSchema: { type: 'object', properties: { ...panelFilter, limit: { ...positive, maximum: 100 }, cursor: string },
       additionalProperties: false, required: [] } },
-  { name: 'inbox_delivery', description: 'Check the Inbox delivery pause or resume automatic delivery after a refusal or uncertain recovery. When resuming, pass the expected batch and generation from status so a stale command cannot acknowledge a different batch.',
+  { name: 'inbox_delivery', description: 'Check the Inbox delivery pause or resume automatic delivery after a refusal or uncertain recovery. For Pi resume, batchId, recovery and generation from the current pause are all required. This closes the batch as reviewed.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['status', 'resume'] }, batchId: string, generation: string, recovery: { ...index, maximum: 99 } },
       additionalProperties: false, required: ['action'] } },
-  { name: 'inbox_ack', description: 'Confirm a revision or select displayed entries by indices or range. Pass sequences without a revision to confirm exact Inbox entries across pages.',
+  { name: 'inbox_ack', description: 'Pass revision alone to confirm the entire displayed page, or select displayed entries by indices or range. Pass sequences without a revision to confirm exact Inbox entries across pages.',
     inputSchema: { type: 'object', properties: { revision: string, sequences: { type: 'array', items: positive },
       indices: { type: 'array', items: positive }, rangeFrom: positive, rangeTo: positive }, additionalProperties: false, required: [] } },
-  { name: 'inbox_ack_scope', description: 'Explicit bulk confirmation of matching pending work through a panel boundary, including entries outside the displayed page.',
+  { name: 'inbox_ack_scope', description: 'Repeat the panel filters and through to confirm matching pending work across pages. through is a global upper bound even if total=0. remainingCount includes newer matching entries.',
     inputSchema: { type: 'object', properties: { ...panelFilter, through: index }, additionalProperties: false, required: ['through'] } },
-  { name: 'qq_media_view', description: 'Open a QQ image by sequence and segment or from a forwarded attachment ref. Use read_image on path or on ordered partPaths for long images. A one-based part selects just that slice; split=never returns the original.',
+  { name: 'qq_media_view', description: 'Open a QQ image by sequence and segment. For forwarded images copy the image ref including node from qq_forward_view. Try split=preview for a single long-image thumbnail, then part (one-based) for detail. split=auto returns ordered partPaths. Use split=never for the original alone.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, node: index,
-      imageSegment: index, part: positive, split: { ...string, enum: ['auto', 'never'] } },
+      imageSegment: index, part: positive, split: { ...string, enum: ['auto', 'never', 'preview'] } },
       additionalProperties: false, required: ['sequence', 'segment'] } },
   { name: 'qq_forward_view', description: 'Read a merged forward. Pass nested-forward refs back here, image refs to qq_media_view and file refs to qq_file_view.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, offset: index, limit },
@@ -167,7 +169,7 @@ tools.push(
   { name: 'qq_transcribe', description: 'Transcribe the selected QQ voice segment using DeepSeek ASR. Only the selected audio is sent to the service.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
       additionalProperties: false, required: ['sequence', 'segment'] } },
-  { name: 'harness_upgrade', description: 'Manage BM and DSH upgrades. check lists versions. host-prepare takes exact version (DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then runtime and bridge separately. Query status after resume.',
+  { name: 'harness_upgrade', description: 'Manage BM, Pi and DSH upgrades. check lists versions. host-prepare takes exact version (Pi 1.10.x or DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then runtime and bridge separately. Query status after resume.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['prepare', 'runtime', 'bridge', 'status', 'check', 'host-prepare', 'host-switch', 'host-rollback'] },
       version: string, nodeVersion: string, candidate: string, plugins: { type: 'object', additionalProperties: string },
       tag: string, sha256: string, archive: string, operation: string }, additionalProperties: false, required: ['action'] } },
@@ -193,6 +195,7 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
       if (args.action === 'use' && typeof args.preset === 'string') return ['dsh-operation', { preset: args.preset, requestId: args.requestId }];
       if (args.action === 'reset' && args.preset === undefined) return ['dsh-operation', { preset: null, requestId: args.requestId }];
       throw new Error('Expected list, use with a preset ID, or reset');
+    case 'debug_history': return ['debug-history', args.limit ?? 5];
     case 'debug_reply': return ['debug-reply', args.requestId, args.text];
     case 'mock_info': return ['tool', 'mock.info'];
     case 'qq_directories': return ['qq-directories'];

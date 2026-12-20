@@ -21,4 +21,4 @@ BotMosire 需要一个可由常驻 Pi Agent 同时服务 Inbox 和 SSH 用户的
 
 ## Impact
 
-新增 `src/pi.ts`、`src/pi-session.ts`、`src/pi-extension.ts`，修改 CLI、Supervisor、Inbox/worker 绑定、MCP 工具、控制命令、升级脚本和测试文档；Pi 宿主升级与 DSH 专用能力在首轮保持明确边界。
+新增 `src/pi.ts`、`src/pi-session.ts`、`src/pi-extension.ts`，修改 CLI、Supervisor、Inbox/worker 绑定、MCP 工具、控制命令、升级脚本和测试文档；Pi 支持自定义系统提示、独立工作区指令和通过 CLI 或 Agent 发起的分阶段升级。

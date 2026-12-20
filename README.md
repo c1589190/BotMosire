@@ -86,7 +86,7 @@ botmosire --data-dir DIR harness model get
 botmosire --data-dir DIR harness restart REQUEST_ID
 ```
 
-`bm_*` 工具、`debug ask/reply`、`inbox_panel/ack`、QQ 发送与引用/图片工具、插件热加载、记忆上下文同步和指标继续使用同一管理接口。DSH 专用的 preset、模型健康回退、`dsh` 配置范围和 `harness_upgrade` 在 Pi 下明确报告能力限制；Pi 使用自身重试和模型注册表。Pi 宿主升级不在线执行：发送 SIGTERM 停止实例，保持会话/配置/数据目录升级或回退安装，再启动并核对原会话与工具就绪；切换真实 QQ 前先排空并核查 `UNKNOWN` 出站。
+`bm_*` 工具、`debug ask/reply`、`inbox_panel/ack`、QQ 发送与引用/图片工具、插件热加载、记忆上下文同步和指标继续使用同一管理接口。DSH 专用的 preset、模型健康回退和 `dsh` 配置范围在 Pi 下明确报告能力限制。Pi 使用自身重试和模型注册表。Pi 的系统提示词、工作区指令、`harness_upgrade` 与宿主回退见 [Pi 操作手册](docs/pi-host.md#操作手册)。
 
 ## 向 Bot 提问调试
 
@@ -100,7 +100,7 @@ npm run botmosire -- --data-dir .botmosire/web-runtime debug get --wait check-in
 npm run botmosire -- --data-dir .botmosire/web-runtime debug list --limit 10
 ```
 
-调试问题经 Inbox 送入原会话。正在执行的回合结束后，队列优先处理调试提问。DSH Agent 调用 `bm_debug_reply`，传入 `requestId` 和 `text`，将答复写回本地。`debug get` 可查看 `PENDING`、`ANSWERED` 或 `EXPIRED`，即使托管进程已退出也能查询。提交结果不确定时，用同一个请求 ID、问题和时限重试。调试问题与答复保存在该实例的私有数据库中。
+调试问题经 Inbox 送入原会话。正在执行的回合结束后，队列优先处理调试提问。DSH Agent 调用 `bm_debug_reply`，传入 `requestId` 和 `text`，将答复写回本地。`debug get` 可查看 `PENDING`、`ANSWERED` 或 `EXPIRED`，即使托管进程已退出也能查询。提交结果不确定时，用同一个请求 ID、问题和时限重试。调试问题与答复保存在该实例的私有数据库中。Agent 可用 `bm_debug_history` 按提问时间倒序查看问题和答复预览，默认 5 条，`limit` 支持 1 至 30。每条最多显示问题前 160 个字符和答复前 400 个字符。
 
 ## 性能监控与 QQ 状态命令
 
@@ -225,9 +225,11 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq history ACCOUNT group GROU
 node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
 ```
 
-带 `revision` 的确认只处理该页，支持选择位置、区间和消息序号。按消息序号确认时可跨页选择。需要一次确认整个来源时，使用 `ack-scope` 加上面板返回的 `through` 和所需的过滤条件，覆盖该上界内的匹配待办。之后到达的消息继续排队。版本冲突时重新读取面板。MCP 对应使用 `inbox_panel`、`inbox_ack` 和 `inbox_ack_scope`。
+带 `revision` 的确认只处理该页，仅传 `revision` 即确认整页，也支持选择位置、区间和消息序号。按消息序号确认时可跨页选择。需要一次确认整个来源时，使用 `ack-scope` 加上面板返回的 `through` 和所需的过滤条件，覆盖该上界内的匹配待办。之后到达的消息继续排队。`through` 是全局序号上界，筛选结果为空时也可能非零。`ack-scope` 回执的 `remainingCount` 统计相同过滤条件下仍待处理的消息，包括上界之后的新消息。版本冲突时重新读取面板。MCP 对应使用 `inbox_panel`、`inbox_ack` 和 `inbox_ack_scope`。
 
 历史包含本实例保存的入站消息和已确认的出站消息。默认从最新开始。翻页用 `--before` 和上一页的 `nextCursor`，按升序读取用 `--after`。引用查询在同一账号和会话里定位原消息，返回其前后的消息。升级时补录的旧发送回执按本地补录顺序排列。Agent 可用 MCP `qq_history` 和 `qq_quote` 执行同样的操作。
+
+同账号的 `message_sent` 或自发 `message` 只进入历史和搜索，私聊需要提供 `target_id` 或 `peer_id`。`qq.origin` 的 `onebot` 表示网关观察到的出站，`botmosire` 表示已与本地成功发送记录关联。发送回执与回显按账号、会话和消息 ID 去重。网关未上报的消息可用 `qq_remote_history` 按需导入。旧记录可能没有来源字段。
 
 `qq_mentions` 按账号、会话或时间回查点名，包含已结束 Inbox 批次中的记录。`qq_search` 支持按关键词和批次查消息。`qq_remote_history` 读取提供者历史，传入 `import: true` 会保存本地副本。重复导入会去重，历史回补不会触发 Inbox 投递。
 
@@ -247,7 +249,7 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq file '{"group":"10003","fi
 
 在 DSH 中用 `bm_qq_forward_view` 查看转发，条目中的 `attachments[].ref` 可以原样传给工具。子转发传回 `bm_qq_forward_view`，图片传给 `bm_qq_media_view`，文件和视频传给 `bm_qq_file_view`。子转发支持最多四层路径。直接用消息序号打开群文件时，BotMosire 会按消息中的群号和文件 ID 向 OneBot 取下载地址。也可以传入目录项的 `ref` 或直接传 `group` 和 `fileId`，有多个 QQ 账号时再传 `account`。每个文件或视频最多 8 MiB。
 
-图片保存在私有运行目录的 `media/`。安装 `ffmpeg` 和 `ffprobe` 后，高度超过 1600 像素且高于宽度的图片默认附带已生成的 `partPaths`，可以按顺序交给 DSH 的 `read_image`。用原图的 `path` 可直接阅读，传 `split: "never"` 或 CLI 的 `--split never` 可跳过分片。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)
+图片保存在私有运行目录的 `media/`。查看合并转发中的图片时，直接传入 `qq_forward_view` 返回的图片 `ref`。对支持分片的长图，`split: "preview"` 或 `--split preview` 只返回一张缩略图和 `parts` 总数，再传 `part` 从 1 开始按需取高清切片。安装 `ffmpeg` 和 `ffprobe` 后，高度超过 1600 像素且高于宽度的图片默认附带已生成的 `partPaths`，可以按顺序交给 DSH 的 `read_image`。用原图的 `path` 可直接阅读，传 `split: "never"` 或 CLI 的 `--split never` 可跳过分片。[OneBot 图片接口](https://github.com/botuniverse/onebot-11/blob/master/api/public.md#get_image-%E8%8E%B7%E5%8F%96%E5%9B%BE%E7%89%87)
 
 `qq_upload_file` 把本地文件上传到私聊或群文件目录。群文件和相册可通过目录工具查看，部分改动通过 `qq_manage` 执行。`qq_provider_transcribe` 调用提供者的单语音消息转写。
 

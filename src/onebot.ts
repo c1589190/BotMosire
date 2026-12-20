@@ -20,6 +20,7 @@ import { llonebot832 } from './onebot-capabilities.js';
 type Data = Record<string, unknown>;
 export interface QqTarget { account: string; kind: 'private' | 'group'; peer: string }
 export interface QqMessage extends QqTarget {
+  origin?: 'onebot' | 'botmosire';
   messageId: string;
   sender: string;
   segments: { type: string; data: Data }[];
@@ -146,13 +147,15 @@ function numericId(id: string): unknown {
 }
 
 export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceEvent | undefined {
-  if (frame.post_type !== 'message' || qqId(frame.self_id) !== account) return;
+  if ((frame.post_type !== 'message' && frame.post_type !== 'message_sent') || qqId(frame.self_id) !== account) return;
   const kind = frame.message_type;
   if (kind !== 'private' && kind !== 'group') return;
   const sender = qqId(frame.user_id);
-  const peer = kind === 'group' ? qqId(frame.group_id) : sender;
+  const outbound = sender === account;
+  if (!outbound && frame.post_type === 'message_sent') return;
+  const peer = kind === 'group' ? qqId(frame.group_id) : outbound ? qqId(frame.target_id ?? frame.peer_id) : sender;
   const messageId = qqId(frame.message_id, true);
-  if (!sender || sender === account || !peer || !messageId) return;
+  if (!sender || !peer || !messageId || (kind === 'private' && peer === account)) return;
   const segments = segmentsOf(frame.message ?? frame.raw_message);
   const mentioned = segments.some(s => s.type === 'at' && qqId(s.data.qq) === account);
   const replyId = qqId(segments.find(s => s.type === 'reply')?.data.id, true);
@@ -160,9 +163,11 @@ export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceE
   return {
     source: 'onebot:' + account, id: [kind, peer, messageId].join(':'),
     text: segmentText(segments, 16000),
-    qq: { account, kind, peer, sender, messageId, segments, mentioned, replyId, sentAt },
-    wake: kind === 'private' || mentioned, readyAt: Date.now() + (mentioned ? 0 : settleMs),
-    priority: kind === 'group' && !mentioned ? 'low' : undefined,
+    qq: { account, kind, peer, sender, messageId, segments, mentioned: !outbound && mentioned, replyId, sentAt,
+      origin: outbound ? 'onebot' : undefined },
+    direction: outbound ? 'outbound' : undefined, historical: outbound,
+    wake: !outbound && (kind === 'private' || mentioned), readyAt: Date.now() + (mentioned ? 0 : settleMs),
+    priority: !outbound && kind === 'group' && !mentioned ? 'low' : undefined,
   };
 }
 
@@ -402,7 +407,7 @@ export class OneBot {
     const sentAt = typeof frame.time === 'number' && Number.isSafeInteger(frame.time * 1000) ? frame.time * 1000 : undefined;
     return { source: 'onebot:' + target.account, id: [target.kind, target.peer, messageId].join(':'),
       text: segmentText(segments, 16000), direction: sender === target.account ? 'outbound' : undefined,
-      qq: { ...target, messageId, sender, segments, sentAt,
+      qq: { ...target, messageId, sender, segments, sentAt, origin: sender === target.account ? 'onebot' : undefined,
         mentioned: sender !== target.account && segments.some(part => part.type === 'at' && qqId(part.data.qq) === target.account),
         replyId: qqId(segments.find(part => part.type === 'reply')?.data.id, true) } };
   }

@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { piPersona } from '../dist/pi-prompt.js';
+
+test('Pi persona reload, explicit overrides, containment and independent workspace instructions', t => {
+  const root = mkdtempSync(join(tmpdir(), 'bm-prompt-'));
+  const original = process.env.DSH_HOME;
+  t.after(() => {
+    if (original === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = original;
+    rmSync(root, { recursive: true, force: true });
+  });
+  process.env.DSH_HOME = root;
+  const cwd = join(root, 'work');
+  mkdirSync(cwd);
+  mkdirSync(join(root, 'bma3'));
+  const fallback = join(root, 'bma3', 'systemprompt.md');
+  const workspace = join(cwd, 'systemprompt.md');
+  const instructions = join(cwd, 'AGENTS.md');
+  const config = join(root, 'pi-prompt.json');
+  const apply = piPersona(root, cwd);
+  const assemble = () => {
+    const opts = { customPrompt: 'original', sections: {}, contextFiles: [{ path: instructions, content: 'stale' }] };
+    apply(opts);
+    return opts;
+  };
+  assert.equal(assemble().customPrompt, 'original');
+  writeFileSync(fallback, 'fallback persona');
+  writeFileSync(workspace, 'workspace persona');
+  writeFileSync(instructions, 'first workspace instruction');
+  assert.equal(assemble().customPrompt, 'workspace persona');
+  writeFileSync(workspace, 'changed persona');
+  writeFileSync(instructions, 'second workspace instruction');
+  const updated = assemble();
+  assert.equal(updated.customPrompt, 'changed persona');
+  assert.deepEqual(updated.contextFiles, [{ path: instructions, content: 'second workspace instruction' }]);
+  rmSync(workspace);
+  writeFileSync(join(root, 'outside.md'), 'outside persona');
+  symlinkSync(join(root, 'outside.md'), workspace);
+  assert.equal(assemble().customPrompt, 'fallback persona');
+  writeFileSync(fallback, ' ');
+  assert.equal(assemble().customPrompt, 'fallback persona');
+  writeFileSync(config, JSON.stringify({ promptFile: '../outside.md', complete: false }));
+  const prefixed = assemble();
+  assert.equal(prefixed.customPrompt, 'original');
+  assert.equal(prefixed.sections.botmosire_persona, 'outside persona');
+  assert.doesNotMatch(readFileSync(join(root, 'pi-prompt-status.json'), 'utf8'), /outside persona|second workspace instruction/);
+});

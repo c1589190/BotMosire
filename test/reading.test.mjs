@@ -18,6 +18,34 @@ function event(messageId, body, peer = 333, self = 111) {
     message_id: messageId, message: body }, String(self));
 }
 
+test('same-account gateway events are searchable, silent and deduplicated in either send order', () => {
+  const inbox = new Inbox(':memory:');
+  const frame = { post_type: 'message_sent', self_id: 111, user_id: 111, message_type: 'group', group_id: 333,
+    message_id: 99, message: '[CQ:at,qq=111] echo' };
+  try {
+    const echo = oneBotEvent(frame, account);
+    const { sequence } = inbox.ingest(echo);
+    assert.equal(inbox.search({ term: 'echo', limit: 10 }).messages[0].qq.origin, 'onebot');
+    assert.equal(inbox.qqMessage(sequence).direction, 'outbound');
+    assert.equal(inbox.qqMessage(sequence).qq.mentioned, false);
+    inbox.beginSend('first', group, 'echo');
+    inbox.finishSend('first', { status: 'SENT', messageId: '99' });
+    inbox.beginSend('second', group, 'later');
+    inbox.finishSend('second', { status: 'SENT', messageId: '100' });
+    const later = oneBotEvent({ ...frame, post_type: 'message', message_id: 100, message: '[CQ:reply,id=99] later' }, account);
+    assert.equal(inbox.ingest(later).duplicate, true);
+    assert.deepEqual(inbox.history({ ...group, limit: 10 }).messages.map(m => m.qq.origin), ['botmosire', 'botmosire']);
+    inbox.ingest({ ...later, id: 'group:333:101', qq: { ...later.qq, messageId: '101' } });
+    const direct = { ...frame, message_type: 'private' };
+    assert.equal(oneBotEvent(direct, account), undefined);
+    assert.equal(oneBotEvent(frame, '222'), undefined);
+    inbox.ingest(oneBotEvent({ ...direct, target_id: 222 }, account));
+    assert.equal(inbox.history({ account, kind: 'private', peer: '222', limit: 1 }).messages[0].qq.origin, 'onebot');
+    assert.equal(inbox.panel({ limit: 10 }).total, 0);
+    assert.deepEqual(inbox.recent(10), []);
+  } finally { inbox.close(); }
+});
+
 test('history pages the original account and conversation and resolves saved quotes', () => {
   const inbox = new Inbox(':memory:');
   try {
@@ -123,7 +151,7 @@ test('mention pages stay on their boundary and ACK supports a chosen range and f
     assert.deepEqual(exact.acknowledged, [30, 100, 300]);
     assert.deepEqual(inbox.confirmPanel({ sequences: [30, 100, 300] }).alreadyHandled, [30, 100, 300]);
     assert.throws(() => inbox.confirmPanel({ sequences: [40, 9999] }), /not an Inbox entry/);
-    assert.equal(inbox.confirmScope(batch).acknowledgedCount, 37);
+    assert.deepEqual(inbox.confirmScope(batch), { through: page.through, acknowledgedCount: 37, remainingCount: 1 });
     assert.equal(inbox.confirmScope(batch).acknowledgedCount, 0);
     assert.deepEqual(inbox.panel({ ...filter, limit: 20 }).entries.map(row => row.sequence), [appended]);
     assert.equal(inbox.panel({ priority: 'low', limit: 2 }).total, 378);
@@ -187,6 +215,11 @@ test('media materializes a checked image and reusable long-image slices', async 
       { stdio: 'ignore' });
     const data = 'base64://' + readFileSync(input).toString('base64');
     const packageImage = () => fetchQqImage(data, AbortSignal.timeout(1000));
+    const preview = await openQqImage(dir, 'first', undefined, packageImage, undefined, 'preview');
+    assert.equal(preview.preview, true);
+    assert.equal(preview.parts, 3);
+    assert.deepEqual(preview.partPaths, []);
+    assert.equal(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=height', '-of', 'csv=p=0', preview.path], { encoding: 'utf8' }).trim(), '1536');
     const image = await openQqImage(dir, 'first', undefined, packageImage);
     assert.equal(image.height, 3200);
     assert.equal(image.parts, 3);

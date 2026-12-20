@@ -100,7 +100,13 @@ class Upgrade:
             raise ValueError('Invalid systemd user service name')
         self.state = private_dir(self.data / 'upgrade')
         self.pause = self.data / 'maintenance.json'
-        self.bridge = self.data / 'dsh-bridge.json'
+        self.pi = config.get('host') == 'pi'
+        if (self.data / 'status.json').exists():
+            host = read(self.data / 'status.json').get('host')
+            if host and (host == 'pi') != self.pi:
+                raise ValueError('Upgrade host does not match the running instance')
+        self.bridge = self.data / ('pi-extension.json' if self.pi else 'dsh-bridge.json')
+        self.bridge_name = 'pi-extension.js' if self.pi else 'dsh-plugin.js'
         self.node = read(self.settings)['node']
         if not Path(self.node).is_absolute():
             raise ValueError('The Node.js launcher must be an absolute path')
@@ -161,8 +167,11 @@ class Upgrade:
                 candidate = temp / top
                 candidate.chmod(0o700)
                 private_dir(candidate)
-                if not (candidate / 'dist/dsh-plugin.js').is_file():
-                    raise ValueError('Release is missing the DSH bridge')
+                if not (candidate / 'dist' / self.bridge_name).is_file():
+                    raise ValueError('Release is missing ' + self.bridge_name)
+                if self.pi and not all((candidate / 'scripts' / file).is_file() for file in
+                                       ('upgrade.py', 'pi_upgrade.py', 'host_upgrade.py')):
+                    raise ValueError('Release is missing Pi upgrade support')
                 if run(self.node, str(candidate / 'dist/cli.js'), '--version', timeout=8) != tag[1:]:
                     raise ValueError('Packaged runtime version does not match the tag')
                 write(candidate / '.verified-release.json', {'tag': tag, 'sha256': checksum})
@@ -219,6 +228,13 @@ class Upgrade:
     def restart_service(self):
         run('systemctl', '--user', 'restart', self.service, timeout=30)
 
+    def hosts(self):
+        if self.pi:
+            from pi_upgrade import PiHosts
+            return PiHosts(self)
+        from host_upgrade import Hosts
+        return Hosts(self)
+
     def execute(self, operation):
         path = self.receipt(operation)
         record = read(path)
@@ -228,8 +244,7 @@ class Upgrade:
                 if record['state'] != 'QUEUED':
                     return record
                 if record['phase'].startswith('host-'):
-                    from host_upgrade import Hosts
-                    return Hosts(self).execute(path, record)
+                    return self.hosts().execute(path, record)
                 return self.change(path, record)
         except Exception as exc:
             record = read(path)
@@ -239,7 +254,7 @@ class Upgrade:
         finally:
             # The Agent may have exited while this independent unit was running.
             final = read(path)
-            if final['phase'].startswith('host-') and final.get('finishedAt'):
+            if (self.pi or final['phase'].startswith('host-')) and final.get('finishedAt'):
                 pending = private_dir(self.state / 'pending')
                 write(pending / (operation + '.json'), {key: final[key] for key in ('id', 'state', 'phase')})
 
@@ -255,9 +270,11 @@ class Upgrade:
         old_agent = before['processes']['agent']
         paused_supported = 'maintenance' in before
         original_selection = read(owner_file(self.bridge)) if self.bridge.exists() else None
-        old_bridge = original_selection or {'path': str(Path(origin['release']) / 'dist/dsh-plugin.js'),
-                                           'version': before['version']}
-        target_bridge = {'path': str(candidate / 'dist/dsh-plugin.js'), 'version': tag[1:]}
+        old_bridge = original_selection or {'path': old_agent['bridge']['path'] if self.pi else str(Path(origin['release']) / 'dist/dsh-plugin.js'),
+                                           'version': old_agent['report'].get('bridgeVersion') or before['version']}
+        target_bridge = {'path': str(candidate / 'dist' / self.bridge_name), 'version': tag[1:]}
+        if self.pi and (not Path(target_bridge['path']).is_file() or not (candidate / 'scripts/pi_upgrade.py').is_file()):
+            raise ValueError('This release does not support managed Pi upgrades')
         if phase == 'bridge' and (origin['release'] != str(candidate) or not paused_supported):
             raise ValueError('Switch to the target runtime before replacing its bridge')
         if origin['release'] == str(candidate) and (phase == 'runtime' or old_agent.get('bridge') == target_bridge):
@@ -292,15 +309,15 @@ class Upgrade:
             else:
                 write(self.bridge, target_bridge)
                 run(self.node, str(candidate / 'dist/cli.js'), '--data-dir', str(self.data),
-                    '--reload-upgrade-bridge', operation, timeout=15)
+                    '--reload-upgrade-bridge', operation, timeout=35 if self.pi else 15)
             selected = old_bridge if phase == 'runtime' else target_bridge
             stable = wait_for(lambda: self.ready(session, wanted_source, version=tag[1:], bridge=selected,
                                                   old_generation=drained_status['processes']['agent']['generation'],
                                                   pid=before['pid'] if phase == 'bridge' else None,
                                                   old_instance=before['instance'] if phase == 'runtime' else None),
-                              55, 'Target runtime or DSH bridge did not recover')
+                              55, 'Target runtime or bridge did not recover')
             if phase == 'bridge' and stable['processes']['agent']['report'].get('bridgeVersion') != tag[1:]:
-                raise RuntimeError('DSH did not report the requested bridge version')
+                raise RuntimeError('Agent did not report the requested bridge version')
             if phase == 'bridge' and wanted_source:
                 if stable['processes']['source']['pid'] != before['processes']['source']['pid']:
                     raise RuntimeError('The OneBot source restarted during the bridge phase')
@@ -315,9 +332,14 @@ class Upgrade:
                     self.bridge.unlink(missing_ok=True)
                 else:
                     write(self.bridge, original_selection)
-                self.restart_service()
-                wait_for(lambda: self.ready(session, wanted_source, version=before.get('version'),
-                                            old_instance=before['instance']), 55, 'Rollback did not recover')
+                try:
+                    self.restart_service()
+                    wait_for(lambda: self.ready(session, wanted_source, version=before.get('version'),
+                                                bridge=old_bridge if self.pi else None, old_instance=before['instance']),
+                             55, 'Rollback did not recover')
+                except Exception as recovery:
+                    write(path, {**read(path), 'state': 'RECOVERY_FAILED', 'error': str(recovery)[:400], 'finishedAt': now_ms()})
+                    raise
                 write(path, {**read(path), 'state': 'ROLLED_BACK', 'error': str(error)[:400], 'finishedAt': now_ms()})
             raise
         finally:
@@ -346,18 +368,9 @@ def main():
     commands.add_parser('status').add_argument('operation', nargs='?')
     commands.add_parser('execute').add_argument('operation')
     args = parser.parse_args()
-    status_path = args.data_dir / 'status.json'
-    if status_path.exists():
-        try:
-            status = read(status_path)
-        except (OSError, ValueError):
-            status = {}
-        if status.get('host') == 'pi':
-            raise RuntimeError('Managed host upgrades are unavailable with the Pi host in this release; stop the instance and follow the documented Pi upgrade steps')
     service = Upgrade(args.data_dir)
     if args.command == 'check' or args.command.startswith('host-'):
-        from host_upgrade import Hosts
-        result = Hosts(service).request(args)
+        result = service.hosts().request(args)
     elif args.command == 'prepare':
         result = service.prepare(args.tag, args.sha256, args.archive)
     elif args.command == 'status':

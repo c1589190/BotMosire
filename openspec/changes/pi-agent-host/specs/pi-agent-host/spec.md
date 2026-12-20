@@ -98,8 +98,27 @@ The Pi extension SHALL reuse BotMosire's shared tool dispatch and management int
 
 #### Scenario: DSH-only operations on Pi
 
-- **WHEN** DSH presets, DSH launch configuration, DSH model health/failover policy, or managed host upgrades are invoked directly through CLI, MCP, or Pi tools
+- **WHEN** DSH presets, DSH launch configuration, or DSH model health/failover policy are invoked directly through CLI, MCP, or Pi tools
 - **THEN** BotMosire SHALL report a clear capability limitation and SHALL NOT execute a DSH-specific action
+
+### Requirement: Pi persona and managed upgrades
+
+Pi SHALL preserve independent system and workspace instructions and expose the same staged upgrade actions to the CLI and Agent.
+
+#### Scenario: Prompt assembly
+
+- **WHEN** a bound workspace provides systemprompt.md and AGENTS.md
+- **THEN** Pi SHALL use the custom system prefix and include the workspace instructions once, reporting file hashes without exposing their contents in status
+
+#### Scenario: Staged bridge replacement
+
+- **WHEN** a verified BM runtime replaces the old runtime and the operator then switches the Pi bridge
+- **THEN** BM SHALL drain active work, preserve the old bridge during runtime replacement, check the new bridge against the original session and source process, and recover the previous selection on failure
+
+#### Scenario: Host selection
+
+- **WHEN** an Agent requests a Pi host change
+- **THEN** BM SHALL require a prepared candidate with an isolated preflight, preserve the session, and record switch and rollback outcomes
 
 ### Requirement: Memory context and observability
 

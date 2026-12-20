@@ -4,7 +4,7 @@
 Pi 1.10.0 的 TUI 由单个进程持有 JSONL 会话；`custom_message` 仅在会话已有持久化 user/assistant 消息后稳定追加，终态需在 `agent_settled` 由扩展持久化为自定义条目。现有 Inbox、批次规则、工具分发和 QQ 出站台账可复用，宿主差异集中在进程生命周期、投递注入、会话证据和控制能力。
 
 ## Goals / Non-Goals
-支持常驻 Pi TUI、SSH 附加/断开、单写入者、跨重启核对与人工恢复，保留 mock/DSH 回归。首轮不实现 Pi 宿主在线自助升级、DSH preset/模型健康回退、键盘/屏幕文本判定投递，也不做 24 小时资源对比。
+支持常驻 Pi TUI、SSH 附加/断开、单写入者、跨重启核对与人工恢复，保留 mock/DSH 回归。Pi 每轮通过结构化提示选项装配系统前缀与工作区指令。升级使用共享的独立 systemd 操作单元，先切运行时并固定旧桥接，再重启 Pi 切换扩展。Pi 宿主候选先在独立会话预检，失败按阶段恢复。首轮不实现 DSH preset/模型健康回退、键盘/屏幕文本判定投递，也不做 24 小时资源对比。
 
 ## Decisions
 1. 专用 tmux socket 与 `-f /dev/null` 启动私有 Pi 服务；启动参数单引号转义，环境清除父 Pi 会话标记；Supervisor 通过所有权文件、`/proc` starttime、tmux server cmdline 和扩展握手验证实例，先接管，失败再有序回收，不触碰个人 tmux。

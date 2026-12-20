@@ -3,6 +3,8 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, 
 import { randomUUID } from 'node:crypto';
 import { connect, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
+import { piPersona } from './pi-prompt.js';
+import { version } from './version.js';
 import { executeTool, nativeTools } from './mcp.js';
 import { readPluginCatalog } from './plugins.js';
 
@@ -78,15 +80,8 @@ function sameFile(a: string, b: string): boolean {
   catch { return a === b; }
 }
 
-function hasInjection(path: string, batchId: string, recovery: number): boolean {
-  let text: string;
-  try { text = readFileSync(path, 'utf8'); }
-  catch { return false; }
-  for (const line of text.split('\n')) {
-    if (!line) continue;
-    let entry: any;
-    try { entry = JSON.parse(line); }
-    catch { continue; }
+function hasInjection(entries: readonly any[], batchId: string, recovery: number): boolean {
+  for (const entry of entries) {
     if (entry?.type === 'custom_message' && entry.customType === 'botmosire-inbox' &&
         entry.details && entry.details.batchId === batchId && Number(entry.details.recovery ?? 0) === recovery) return true;
   }
@@ -122,6 +117,7 @@ function content(offer: Offer, names: { reply: string; panel: string }): string 
 
 function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   const dir = config.dir;
+  const applyPrompt = piPersona(dir, config.cwd);
   const generation = randomUUID();
   let disposed = false;
   let ctxRef: any;
@@ -203,7 +199,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
       connecting = false;
       welcomed = false;
       current.write(JSON.stringify({
-        type: 'hello', protocol: config.protocol, hostGeneration: config.hostGeneration,
+        type: 'hello', bridgeVersion: version, protocol: config.protocol, hostGeneration: config.hostGeneration,
         generation, connectionId, sessionId: config.sessionId, sessionFile: config.sessionFile,
         cwd: config.cwd, pid: process.pid, idle: !!ctxRef?.isIdle?.() && promptDepth === 0,
         busy: !!ctxRef && !ctxRef.isIdle?.(), promptActive: promptDepth > 0,
@@ -399,7 +395,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     if (offer.sessionId !== config.sessionId && offer.sessionId !== 'pi:' + config.sessionId) { pendingOffer = undefined; return; }
     if (offer.debug && offer.debug.expiresAt <= Date.now()) { pendingOffer = undefined; return; }
     if (!ctx.isIdle() || ctx.hasPendingMessages?.() || promptDepth > 0) return;
-    if (hasInjection(config.sessionFile, offer.id, offer.recovery ?? 0) || injectedKeys.has(key)) {
+    if (injectedKeys.has(key) || hasInjection(ctx.sessionManager.getEntries(), offer.id, offer.recovery ?? 0)) {
       pendingOffer = undefined;
       return;
     }
@@ -639,6 +635,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     }
     sendEvent('run-start', { messageType: event?.messageType ?? 'unknown' });
     reportState();
+    applyPrompt(event.systemPromptOptions);
   });
   pi.on('agent_start', () => {
     lastTurnOutcome = undefined;

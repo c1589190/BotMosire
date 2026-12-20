@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { cli, missingPiDependency, readStatus, setupPiWorkspace, startSupervisor, stopChild, waitStatus } from './fixtures/pi-env.mjs';
@@ -74,6 +76,31 @@ test('real Pi TUI attaches and detaches without affecting the host, protects its
     assert.equal(blocked.processes.agent.report.ready, true);
     assert.equal(blocked.inbox.binding.path, initialSession);
     assert.equal(blocked.inbox.binding.nativeId, 'pi-tui');
+
+    // Seed a second selectable session in Pi's default workspace directory.
+    const sessions = join(workspace.agentDir, 'sessions', `--${workspace.cwd.slice(1).replaceAll('/', '-')}--`);
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, 'other.jsonl'), readFileSync(initialSession, 'utf8')
+      .replace('"pi-tui"', '"other"').replace('Seed message', 'Other session'));
+    for (const [command, keys, code] of [
+      ['/clone', [], 'SESSION_FORK_BLOCKED'],
+      ['/fork', ['Enter'], 'SESSION_FORK_BLOCKED'],
+      ['/tree', ['Up', 'Enter', 'Enter'], 'SESSION_TREE_BLOCKED'],
+      ['/resume', ['Enter'], 'SESSION_SWITCH_BLOCKED'],
+    ]) {
+      const previous = readStatus(workspace.runtime).processes.agent.lastViolation.at;
+      sendLine(workspace, command);
+      for (const key of keys) {
+        await delay(450);
+        assert.equal(tmux(workspace, ['send-keys', '-t', 'botmosire-pi', key]).status, 0);
+      }
+      const protectedState = await waitStatus(workspace.runtime, s => {
+        const event = s.processes?.agent?.lastViolation;
+        return event?.at > previous && event.code === code;
+      }, command + ' protection', 6000);
+      assert.equal(protectedState.processes.agent.pid, initialPid);
+      assert.equal(protectedState.processes.agent.report.sessionId, 'pi-tui');
+    }
 
     // /reload disposes the old extension instance and subscribes exactly one replacement.
     const beforeReload = readStatus(workspace.runtime).processes.agent.report.extensionGeneration;

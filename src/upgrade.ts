@@ -21,15 +21,6 @@ const helper = fileURLToPath(new URL('../scripts/upgrade.py', import.meta.url));
 
 export async function runUpgrade(dir: string, args: string[]): Promise<unknown> {
   try {
-    const status = JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8')) as { host?: string };
-    if (status.host === 'pi') {
-      throw new Error('Managed host upgrades are unavailable with the Pi host in this release; stop the instance and follow the documented upgrade steps');
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('unavailable with the Pi host')) throw error;
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  try {
     const { stdout } = await execute('python3', [helper, '--data-dir', dir, ...args], { timeout: 110000, maxBuffer: 512 * 1024 });
     return JSON.parse(stdout);
   } catch (error) {

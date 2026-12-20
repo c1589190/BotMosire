@@ -172,6 +172,8 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     assert.equal(forward.entries[0].text, 'inside forward[image]');
     assert.deepEqual(forward.entries[0].images, [1]);
     assert.deepEqual(forward.entries[0].attachments[0].ref, { sequence, segment: 1, node: 0, imageSegment: 1 });
+    await assert.rejects(call(['qq', 'image', JSON.stringify({ sequence, segment: 1, forwardPath: [{ node: 0, segment: 1 }] })]),
+      /qq_media_view.*forwardPath requires node/);
     const image = await mcp('qq_media_view', { sequence, segment: 1, node: 0, imageSegment: 1 });
     assert.equal(readFileSync(image.path).toString('base64'), png);
     assert.deepEqual(operations.filter(entry => entry.action === 'get_forward_msg').map(entry => Object.keys(entry.params)[0]),

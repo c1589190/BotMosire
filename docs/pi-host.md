@@ -1,6 +1,6 @@
 # Pi 宿主适配说明与验收记录
 
-基线与实现环境：BotMosire `0.1.11+`、Linux、Node.js 24+、tmux 3.4、Pi `1.10.0`。实现遵循 [Pi 适配开发计划](pi-agent-plan.md)，首轮交付 P0–P2 闭环和基础工具/控制面（P3 的大部分项）。计划与实现差异见下方“能力边界”。
+基线与实现环境：BotMosire `0.1.12+`、Linux、Node.js 24+、tmux 3.4、Pi `1.10.0`。实现遵循 [Pi 适配开发计划](pi-agent-plan.md)，首轮交付 P0–P2 闭环和基础工具/控制面（P3 的大部分项）。计划与实现差异见下方“能力边界”。
 
 ## P0 真实行为核对
 
@@ -37,31 +37,31 @@
 | 终态已记录、Inbox 未完成 | 先持久化 `pi-evidence/`，再幂等 `finish()`；重启后只补记完成，不重复注入。 | `test/pi-recovery.test.mjs` “Pi recovery preserves…” |
 | 旧连接迟到 / 旧恢复轮次 / 人工回合 | IPC 只接受当前 socket 与宿主代次；证据按 `batchId + recovery` 精确匹配；人工回合没有 bot 批次消费记录时不产生对当前批次的终态。 | `test/pi-recovery.test.mjs` 单元测试 + 代次/恢复轮次验证 |
 
-`botmosire --data-dir DIR inbox delivery status` 显示暂停批次、原因与代次；`inbox delivery resume '{"batchId":"...","generation":"...","recovery":0}'` 先校验预期批次/恢复轮次/代次，再把不确定批次人工标记为 `reviewed` 并清除暂停。`inbox_delivery` MCP 工具使用同一入口。
+`botmosire --data-dir DIR inbox delivery status` 显示暂停批次、原因与代次。核查外部操作后，从当前 `pause` 复制全部三个字段执行 `inbox delivery resume '{"batchId":"...","generation":"...","recovery":0}'`。缺少或不匹配的字段会被拒绝。尚未握手时，`generation` 使用持久化的校验令牌。该命令会关闭此批次，标记为 `reviewed`，不会重发。若 Inbox 提交后进程退出，重启会核对最近完成的批次并清除残留暂停。`inbox_delivery` MCP 工具使用同一入口。
 
 ## 能力对照
 
 | 能力 | Pi 宿主 | 说明 |
 | --- | --- | --- |
 | 显式宿主选择 | 支持 | `run --pi-session FILE`；与 `--dsh-session`/`--manual-agent` 混用启动前报错；Pi 缺失、版本不 1.10.x、会话损坏/缺失/工作目录不匹配时直接报错，不退回 mock。 |
-| 单写入者与接管 | 支持 | 会话文件旁 flock 跨数据目录互斥；Supervisor 强杀后验证 `pi-owner.json`、tmux server PID/starttime/cmdline、扩展握手与心跳后接管同一 Pi；否则先有序回收旧实例再启动。 |
+| 单写入者与接管 | 支持 | 会话文件旁分别由 Supervisor 和 Pi 持有启动锁与写锁。Supervisor 被强杀后，存活的 Pi 继续持有写锁，其他数据目录无法启动第二个写入者。原目录验证 `pi-owner.json`、tmux server PID/starttime/cmdline、扩展握手与心跳后接管同一 Pi；否则先有序回收旧实例再启动。 |
 | 私有 tmux 与连接 | 支持 | 私有 `pi-tmux.sock`、`-f /dev/null`、参数 shell 单引号转义；`botmosire pi attach` 只连接实例自己的服务，不触碰个人 tmux。 |
 | 会话保护 | 支持 | `session_before_switch/fork/tree` 默认取消并提示恢复办法；`session_tree`/绑定变化报告违规；`/reload` 正常替换扩展；`/quit` 被视为宿主退出并重启，主动停止使用 Supervisor 信号。 |
 | Inbox 投递与恢复 | 支持 | 批量冻结、高低优先级、低优先级摘要、过期调试请求沿用既有 Inbox 规则；Pi 证据独立实现；暂停/恢复校验预期批次与代次。 |
 | 原生工具 | 支持 | `bm_*` 名称/参数校验/执行复用 `src/mcp.ts`，插件工具热加载/卸载，错误结果与取消信号，图片工具附图片内容；实际请求工具列表已在模拟 provider 捕获验证。 |
 | 调试与 QQ | 支持 | `debug ask/reply`、`bm_debug_reply`、`bm_qq_send/reply/*`、引用/图片/超时与 Inbox 出站台账（操作 ID 幂等）复用；TUI 普通输出不会自动发 QQ。 |
 | 控制面 | 部分 | `harness cancel`、`harness_lifecycle restart`（返回操作 ID，待当前工具结果落盘后重启）、`harness operation`、`harness model get/list/set/restore`、`inbox_delivery` 支持。`bm_config` 的 inbox/onebot/debug 范围可用。 |
-| DSH 专用能力边界 | 明确拒绝 | `harness_preset`/`dsh-preset-list`、`config` 的 `dsh` 范围、`harness_model health/policy/resume`、`harness_upgrade`、`scripts/upgrade.py` 在 Pi 下明确报告能力限制，不误执行。 |
+| DSH 专用能力边界 | 明确拒绝 | `harness_preset`/`dsh-preset-list`、`config` 的 `dsh` 范围、`harness_model health/policy/resume` 在 Pi 下明确报告能力限制，不误执行。 |
 | 模型控制与恢复 | 有限支持 | 查询/切换/恢复走 Pi 原生模型注册表，忙碌切换拒绝；Pi 自身重试先于任何 BM 模型操作。BM 的 DSH 模型健康/自动回退未在 Pi 启用；不可安全切换时给出明确原因。 |
 | 上下文与记忆 | 支持 | Pi 会话条目按行号稳定映射到 `memory_context` 上下文副本；支持 user/assistant/tool/custom_message/compaction，重启与增量扫描去重，敏感信息脱敏。 |
 | 指标 | 支持 | `metrics` 包含 supervisor/inbox/source/agent 分组；agent 以 tmux server 为根统计 Pi+工具子进程+tmux 服务；状态展示忙闲、暂停原因、绑定、代次和重启次数。 |
-| 发布/升级/回退 | 有限支持 | 扩展从安装产物 `dist/pi-extension.js` 加载，仓库外工作目录启动已验证（工作目录与会话头一致）。Pi 宿主自身不自动升级；停止实例后升级/回退 BM 与 Pi 版本并沿用原数据目录与会话文件；DSH 路径保持原升级流程。 |
+| 发布/升级/回退 | 支持 | CLI 与 `bm_harness_upgrade` 共用分阶段发布、维护窗口、候选预检、回执与失败回退。Pi 宿主支持 1.10.x。 |
 
 ## 能力边界与未完成项
 
 - 本机未用真实 QQ 账号做 Pi 全链路验收；QQ 仅通过模拟 OneBot 验证工具出站幂等。真实账号验收沿用 [OneBot 验收文档](onebot-live-acceptance.md) 的授权范围。
 - 未做 DSH Web 与 Pi TUI 的同机同模型 24 小时资源长跑对比；现有指标窗口约 10 分钟，PSS 需按 [开发计划](../docs/development-plan.md) 另行采集。先前模拟/空载数据不代表 TUI 收益。
-- 真实 `/resume`、`/fork`、`/tree` 的交互式选择器只核对了取消处理器与 `/new` 的 PTY 场景；`/reload`、detach、`/quit`、取消、重试、强杀已自动化覆盖。
+- `test/pi-tui.test.mjs` 已通过真实 PTY 验证 `/new`、`/clone` 及 `/resume`、`/fork`、`/tree` 的交互选择，检查命令被阻止后 Pi PID 和会话 ID 保持不变。
 - 真实自动压缩轮次未纳入 PTY 自动化；Pi 自身负责自动压缩，`compaction`/`context_edit` 条目映射由会话解析单测覆盖。人工 `/compact` 在无交互确认的当前 TUI 下未产生压缩条目，留待交互式验证。
 - 未提供键盘输入或屏幕文本用于投递/成功判定；所有投递与证据来自会话 JSONL、持久意图/注入标记/终态证据与 IPC 握手。
 
@@ -72,10 +72,24 @@
 ```bash
 npm ci
 npm run build
-npm test
+BM_DSH_TEST_BINS="$(command -v dsh)" npm test
 ```
 
-记录（2026-12-19，Node 26.13.1、Pi 1.10.0、tmux 3.4）：`npm ci` 成功（5 个包，0 漏洞）；`npm test` 共 44 项，43 通过、1 跳过（既有 DSH Web 离线工具轮次测试因本机无可用 DSH Web 跳过）、0 失败，耗时约 20 秒。DSH、mock、OneBot、升级与运行时配置回归全部通过。
+在本机临时目录干净安装后，45 项测试全部通过，无跳过项。DSH Web 离线用例需要显式设置 `BM_DSH_TEST_BINS`。
+
+### 会话读取开销
+
+首次加载分块读取 JSONL。后续检查文件身份、时间、长度和最多 512 字节的文件开头，追加时核对旧末尾并只解析新增的完整行。上下文和投递证据共享索引。解析后的历史保留分支与投递所需信息，已处理的普通消息正文可释放。
+
+下表只测 Supervisor。真实 Pi TUI 连接本机模拟模型，在种子会话追加 0、1024 或 4096 条各带 8192 字节数据的 `custom` 条目，每组启动就绪后等待 1.8 秒，再空闲采样 3.5 秒。CPU 按单核计算，逻辑读取量取自 `/proc/<pid>/io` 的 `rchar`，内存取自 `smaps_rollup`。
+
+| 会话大小 | CPU | 逻辑读取 MB/s | RSS MiB | PSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 6.6 KiB | 3.43% | 0.076 | 76.6 | 33.1 |
+| 8.13 MiB | 3.43% | 0.076 | 82.7 | 40.0 |
+| 32.50 MiB | 2.86% | 0.077 | 103.8 | 58.3 |
+
+修复前同样的 8.13 MiB 会话测得 18.57% CPU、119.43 MB/s 逻辑读取和 170.06 MiB RSS。短时采样只用于检查会话扫描开销。Pi 进程本身的内存仍随历史增长，整机长期收益待测。
 
 新增测试：
 
@@ -160,8 +174,29 @@ botmosire --data-dir DIR debug ask '汇报当前状态'
 - 取消：`botmosire harness cancel` 或 MCP `harness_cancel`。
 - 重启：`harness_lifecycle` / `botmosire harness restart REQUEST_ID` 返回操作 ID，待当前工具结果落盘与批次结束后重启宿主；`harness operation ID` 或 `harness_operation_status` 查询。
 - 模型：`botmosire harness model get|list|set|restore`；忙碌时拒绝切换。Pi 原生重试先执行，BM 的 DSH 健康/自动回退在 Pi 下返回能力限制。
-- 明确不支持：DSH preset、`config` 的 `dsh` 范围、`harness_model health/policy/resume`、`harness_upgrade` 在 Pi 下返回清晰错误。
+- 明确不支持：DSH preset、`config` 的 `dsh` 范围、`harness_model health/policy/resume` 在 Pi 下返回清晰错误。
 
-### 5. 升级与回退边界
+### 5. 提示词
 
-Pi 宿主自身不执行在线切换。升级步骤：先排空并用 `inbox delivery status`、`qq operation-status` 核查未知出站，停止 Supervisor，升级/替换 BotMosire 安装目录与 Pi 版本（保持 `--pi-session` 文件、专用 agentDir 与运行数据目录不变），再启动并核对 `processes.agent.ready`、原会话 ID、工具就绪与一次模拟入站。回退：停止实例，切回上一套 BotMosire 安装（及其 `dist/pi-extension.js`），必要时通过 Pi 自身配置恢复模型版本，沿用原数据目录与会话；不要同时启动第二个使用同一会话文件的实例。DSH 模式继续使用原有 DSH 升级流程；`scripts/upgrade.py`/`harness_upgrade` 在 Pi 数据目录下会拒绝执行。
+每轮启动时读取绑定工作区的 `systemprompt.md`，默认替换 Pi 的系统提示前缀。`AGENTS.md` 走 Pi 的工作区指令区段，与系统前缀独立。存在 `AGENTS.override.md` 时优先使用它。`status` 的 `processes.agent.prompt` 报告上一次装配的时间、文件路径与 SHA-256，不输出正文。
+
+可在运行目录 `pi-prompt.json` 设置 `promptFile`（显式路径优先，相对路径基于工作区，支持 `~/`）、`workspacePrompt`（默认 true）、`complete`（设为 false 时作为附加区段保留 Pi 默认提示）。未指定路径且工作区文件缺失、为空或链接到工作区外时，回退到 `$DSH_HOME/bma3/systemprompt.md`，默认 `~/.dsh/bma3/systemprompt.md`。无可用人设时沿用宿主提示。已读取的回退文件暂时不可用时，本进程沿用其最近一次有效值。
+
+### 6. 升级与回退
+
+沿用 README 的 systemd 用户服务配置。在私有运行目录的 `upgrade.json` 中增加 `"host":"pi"`，提供 `service`、`runtimeSettings` 和 `releaseRoot`。启动器每次从 `runtimeSettings` 指定的 JSON 中读取绝对路径 `release`、`node`，执行该版本的 `dist/cli.js`。`session` 填 Pi 原生 ID，不带 `pi:` 前缀。保留会话文件、工作区、agentDir、运行目录及 QQ 配置。发布包需含 `dist/pi-extension.js` 及 `scripts/upgrade.py`、`scripts/host_upgrade.py`、`scripts/pi_upgrade.py`。
+
+```bash
+botmosire --data-dir DIR upgrade check
+botmosire --data-dir DIR upgrade prepare TAG SHA256 --archive FILE
+botmosire --data-dir DIR upgrade runtime TAG
+botmosire --data-dir DIR upgrade status OPERATION_ID
+botmosire --data-dir DIR upgrade bridge TAG
+botmosire --data-dir DIR upgrade host-prepare 1.10.0 26.13.0
+botmosire --data-dir DIR upgrade host-switch PREPARE_ID
+botmosire --data-dir DIR upgrade host-rollback
+```
+
+Agent 通过 `bm_harness_upgrade` 传入同名 `action`。按回执逐步执行，`check` 仅查询。`prepare` 校验版本和摘要，省略 `--archive` 从 GitHub Release 取包。`runtime` 排空后重启服务并固定旧桥接。成功后 `bridge` 仅重启 Pi 并核对新桥接、原会话与来源 PID。失败自动恢复本阶段之前的选择，所以桥接回退后仍使用新 BM 运行时。
+
+`host-prepare` 通过 pnpm 安装指定 Pi 和 Node，并在独立目录中启动无 QQ 的预检实例。可用 `plugins` 指定已安装且以绝对目录注册的 Pi 包版本。收到 `PREPARED` 后使用其 `candidate` 进行 `host-switch`。`host-rollback` 恢复上次宿主选择。`ROLLED_BACK` 表示本次切换失败且旧选择已恢复，`RECOVERY_FAILED` 需要核查回执、服务日志和实际会话。

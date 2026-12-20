@@ -8,8 +8,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { Batch } from './inbox.js';
 import { lock, privateDirectory, writeJson } from './local.js';
-import { capturePiContextBatch, findPiBatchEvidence, loadPiSession, newestContextLine, piBindingKey,
-  readPiBatchEvidence, type PiBatchEvidence, type PiSessionInfo } from './pi-session.js';
+import { capturePiContextBatch, newestContextLine, piBindingKey, PiSessionIndex,
+  type PiBatchEvidence, type PiSessionInfo } from './pi-session.js';
 import { contextBatchFile, type ContextBatch } from './memory-format.js';
 import { operationIdPattern } from './dsh-operations.js';
 
@@ -32,6 +32,7 @@ export interface PiModelSelection { provider: string; model: string; reasoningEf
 
 export interface PiReport {
   generation: string;
+  bridgeVersion?: string;
   extensionGeneration?: string;
   connectionId?: string;
   sessionId: string;
@@ -57,6 +58,7 @@ export interface PiReport {
 }
 
 interface PiHello {
+  bridgeVersion?: string;
   type: 'hello';
   protocol: number;
   hostGeneration: string;
@@ -219,7 +221,9 @@ function recoveryNumber(batch: Batch): number {
 
 export class PiRuntime {
   readonly bindingKey: string;
-  readonly info: PiSessionInfo;
+  readonly info: Omit<PiSessionInfo, 'entries'>;
+  private readonly index: PiSessionIndex;
+  private readonly writerLock: string;
   readonly options: Required<PiOptions>;
   private readonly socketPath: string;
   private readonly tmuxSocket: string;
@@ -252,8 +256,10 @@ export class PiRuntime {
   private recoveryCount = 0;
   private recoveryError?: string;
   private contextThrough = 0;
-  private contextInfo?: PiSessionInfo;
+  private contextInitialized = false;
   private modelRequests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  private readonly originalBin: string;
+  private readonly originalExtension: string;
   private adoptChecked = false;
 
   constructor(private readonly dir: string, options: PiOptions, private readonly entry: string) {
@@ -264,10 +270,13 @@ export class PiRuntime {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`Pi session file not found: ${requested}`);
       throw error;
     }
-    this.info = loadPiSession(sessionPath);
+    this.index = new PiSessionIndex(sessionPath);
+    const { entries: _entries, ...header } = this.index.read();
+    this.info = header;
     this.bindingKey = piBindingKey(this.info.id);
     const env = cleanEnv();
-    const bin = which(options.bin, env);
+    this.originalBin = which(options.bin, env);
+    const bin = which(readOptional<{ bin: string }>(join(dir, 'pi-host.json'))?.bin ?? this.originalBin, env);
     const version = spawnSync(bin, ['--version'], { timeout: 5000, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
     if (version.error) throw new Error(`Could not run Pi: ${version.error.message}`);
     const text = `${version.stdout ?? ''}\n${version.stderr ?? ''}`;
@@ -282,7 +291,8 @@ export class PiRuntime {
     privateDirectory(dir);
     const agentDir = options.agentDir ? resolve(options.agentDir) : join(dir, 'pi-agent');
     privateDirectory(agentDir);
-    const extension = options.extension ? resolve(options.extension) : fileURLToPath(new URL('./pi-extension.js', import.meta.url));
+    this.originalExtension = options.extension ? resolve(options.extension) : fileURLToPath(new URL('./pi-extension.js', import.meta.url));
+    const extension = readOptional<{ path: string }>(join(dir, 'pi-extension.json'))?.path ?? this.originalExtension;
     const extInfo = statSync(extension, { throwIfNoEntry: false });
     if (!extInfo?.isFile()) throw new Error(`Pi BotMosire extension not found: ${extension}`);
     this.options = { sessionFile: sessionPath, bin, cwd, agentDir, extension };
@@ -292,8 +302,17 @@ export class PiRuntime {
     this.ownerFile = join(dir, 'pi-owner.json');
     privateDirectory(dirname(this.socketPath));
     const lockPath = join(dirname(this.info.path), `.${basename(this.info.path)}.botmosire.lock`);
+    this.writerLock = lockPath + '.writer';
     this.releaseLock = lock(lockPath);
     try {
+      // The supervisor lock serializes startup. The writer lock survives supervisor loss.
+      try { lock(this.writerLock)(); }
+      catch (error) {
+        const owner = readOptional<OwnerFile>(this.ownerFile);
+        if (!owner || owner.sessionFile !== sessionPath || owner.sessionId !== this.info.id ||
+            owner.tmuxSocket !== this.tmuxSocket || !alive(owner.serverPid, owner.serverStart) ||
+            this.tmuxServerPid() !== owner.serverPid) throw error;
+      }
       const existing = lstatSync(this.socketPath, { throwIfNoEntry: false });
       if (existing && !existing.isSocket()) throw new Error('Pi IPC path exists and is not a socket');
       if (existing?.isSocket()) rmSync(this.socketPath, { force: true });
@@ -388,7 +407,7 @@ export class PiRuntime {
   }
 
   evidence(batch: Batch): PiBatchEvidence {
-    return readPiBatchEvidence(this.info.path, batch.id, recoveryNumber(batch));
+    return this.index.evidence(batch.id, recoveryNumber(batch));
   }
 
   readPause(): PiPauseFile | undefined {
@@ -396,11 +415,16 @@ export class PiRuntime {
     if (!pause) return;
     if (!/^[a-f0-9-]{36}$/.test(pause.batchId) || !Number.isSafeInteger(pause.recovery) ||
         !Number.isSafeInteger(pause.at) || !pause.reason) throw new Error('Invalid Pi delivery pause');
+    if (pause.generation === null) {
+      // Legacy pauses recorded before the first handshake need a stable review token.
+      pause.generation = randomUUID();
+      writeJson(this.pausePath(), pause, true);
+    }
     return pause;
   }
 
   pause(value: Omit<PiPauseFile, 'at'>): void {
-    const pause: PiPauseFile = { ...value, at: Date.now() };
+    const pause: PiPauseFile = { ...value, generation: value.generation ?? randomUUID(), at: Date.now() };
     writeJson(this.pausePath(), pause, true);
   }
 
@@ -421,21 +445,17 @@ export class PiRuntime {
     }
   }
 
-  resumeDelivery(expected?: { batchId?: string; generation?: string; recovery?: number }) {
+  validateReview(expected?: { batchId?: string; generation?: string; recovery?: number }) {
     const pause = this.readPause();
-    if (!pause) return { state: 'active' as const, host: 'pi' as const, resumedBatch: null };
-    if (expected?.batchId !== undefined && expected.batchId !== pause.batchId) {
+    if (!pause) throw new Error('Pi delivery is not paused');
+    if (!expected?.batchId || expected.batchId !== pause.batchId) {
       throw new Error('Delivery pause belongs to a different Inbox batch; refresh status before resuming');
     }
-    if (expected?.recovery !== undefined && expected.recovery !== pause.recovery) {
-      throw new Error('Delivery pause belongs to a different recovery round');
-    }
-    if (expected?.generation !== undefined && pause.generation && expected.generation !== pause.generation) {
+    if (!expected.generation || expected.generation !== pause.generation) {
       throw new Error('Delivery pause belongs to a previous Pi generation; refresh status before resuming');
     }
-    this.clearPause();
-    return { state: 'active' as const, host: 'pi' as const, resumedBatch: pause.batchId,
-      pause: { reason: pause.reason, recovery: pause.recovery, generation: pause.generation } };
+    if (expected.recovery !== pause.recovery) throw new Error('Missing or different Pi recovery round');
+    return pause;
   }
 
   pendingMemoryContext(): { batch: ContextBatch; collected(): void } | undefined {
@@ -448,17 +468,18 @@ export class PiRuntime {
   private captureContext(): void {
     if (!this.report()?.ready && !this.connection) return;
     try {
-      const info = loadPiSession(this.info.path);
-      if (!this.contextInfo) {
-        this.contextInfo = info;
+      const info = this.index.read();
+      if (!this.contextInitialized) {
+        this.contextInitialized = true;
         this.contextThrough = Math.max(0, newestContextLine(info) - 200);
       }
+      if (newestContextLine(info) <= this.contextThrough) return;
       if (!existsSync(join(this.dir, contextBatchFile))) {
         const { batch, through } = capturePiContextBatch(info, this.bindingKey, this.contextThrough, 200);
-        this.contextThrough = through;
         if (batch.entries.length) writeJson(join(this.dir, contextBatchFile), batch);
+        this.contextThrough = through;
+        this.index.discardThrough(through);
       }
-      this.contextInfo = info;
     } catch (error) {
       this.recoveryError = describe(error);
     }
@@ -616,7 +637,7 @@ export class PiRuntime {
     }, true);
     const env = cleanEnv();
     const command = [
-      'exec', '/usr/bin/env',
+      'exec', 'flock', '-n', '-F', shellQuote(this.writerLock), '/usr/bin/env',
       'HOME=' + shellQuote(env.HOME ?? this.dir),
       'PI_CODING_AGENT_DIR=' + shellQuote(this.options.agentDir),
       'BOTMOSIRE_PI_CONFIG=' + shellQuote(this.configFile),
@@ -706,6 +727,7 @@ export class PiRuntime {
       connection.hello.hostGeneration === this.generation && connection.hello.sessionId === this.info.id;
     return {
       generation: this.generation,
+      bridgeVersion: connection?.hello.bridgeVersion,
       extensionGeneration: connection?.generation,
       connectionId: connection?.connectionId,
       sessionId: this.info.id,
@@ -743,7 +765,8 @@ export class PiRuntime {
       tmuxSocket: this.tmuxSocket,
       ready: report?.ready === true,
       report,
-      bridge: { path: this.options.extension, protocol: piProtocolVersion },
+      bridge: { path: this.options.extension, protocol: piProtocolVersion, version: report?.bridgeVersion },
+      prompt: readOptional(join(this.dir, 'pi-prompt-status.json')),
       lastExit: this.lastExit,
       lastViolation: this.lastViolation ?? null,
       recovery: { count: this.recoveryCount, active: !!this.adoption || this.restoring, error: this.recoveryError },
@@ -783,6 +806,15 @@ export class PiRuntime {
       this.modelRequests.set(id, { resolve: resolvePromise, reject, timer });
       this.writeLine(connection.socket, { type: 'request', id, action: 'model', value: request });
     });
+  }
+
+  async reloadSelection(): Promise<void> {
+    const extension = readOptional<{ path: string }>(join(this.dir, 'pi-extension.json'))?.path ?? this.originalExtension;
+    const bin = readOptional<{ bin: string }>(join(this.dir, 'pi-host.json'))?.bin ?? this.originalBin;
+    if (!statSync(extension).isFile()) throw new Error('Pi extension is unavailable');
+    this.options.bin = which(bin, cleanEnv());
+    this.options.extension = extension;
+    await this.restart();
   }
 
   async restart(): Promise<void> {

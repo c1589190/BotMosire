@@ -45,6 +45,8 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     provider.requests.length = 0;
     const onebotConfig = join(workspace.root, 'onebot.json');
     writeFileSync(onebotConfig, JSON.stringify({ url: onebot.url, account: '10001' }), { mode: 0o600 });
+    writeFileSync(join(workspace.cwd, 'systemprompt.md'), 'BM_CUSTOM_PERSONA');
+    writeFileSync(join(workspace.cwd, 'AGENTS.md'), 'BM_WORKSPACE_INSTRUCTIONS');
     supervisor = startSupervisor(workspace, ['--onebot-config', onebotConfig]);
     const initial = await waitStatus(workspace.runtime, s => s.processes?.agent?.ready &&
       s.onebot?.ready && s.inbox?.binding?.key === 'pi:pi-bridge', 'Pi bridge startup');
@@ -61,6 +63,10 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     assert.equal(queued.inbox.active.count, 1, 'second message must not enter the active batch');
     await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'both busy batches');
     assert.equal(provider.requests.length, 2);
+    const firstPrompt = JSON.stringify(provider.requests[0].body.messages.filter(m => m.role === 'system'));
+    assert.match(firstPrompt, /BM_CUSTOM_PERSONA/);
+    assert.equal(firstPrompt.match(/BM_WORKSPACE_INSTRUCTIONS/g)?.length, 1);
+    assert.doesNotMatch(firstPrompt, /You are a coding assistant running inside pi/);
     assert.doesNotMatch(JSON.stringify(provider.requests[0].body.messages), /second inbox message/);
     assert.match(JSON.stringify(provider.requests[1].body.messages), /second inbox message/);
     const customEntries = sessionEntries(workspace.sessionFile)
@@ -173,6 +179,17 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     provider.enqueue({ text: 'After restart' });
     cliSync(workspace.runtime, ['mock', 'publish', 'after-restart', 'After external restart']);
     await waitStatus(workspace.runtime, s => s.inbox?.completed === 9, 'delivery after restart');
+
+    const maintenance = randomUUID();
+    writeFileSync(join(workspace.runtime, 'maintenance.json'), JSON.stringify({ id: maintenance, until: Date.now() + 45000 }));
+    const drained = await waitStatus(workspace.runtime, s => s.maintenance?.draining === false, 'idle Pi maintenance');
+    assert.notEqual(cliSync(workspace.runtime, ['--reload-upgrade-bridge', randomUUID()]).status, 0);
+    cliJson(workspace.runtime, ['--reload-upgrade-bridge', maintenance], { timeout: 30000 });
+    const upgraded = await waitStatus(workspace.runtime, s => s.processes.agent.ready &&
+      s.processes.agent.generation !== drained.processes.agent.generation, 'upgrade Pi bridge');
+    assert.equal(upgraded.processes.source.pid, drained.processes.source.pid);
+    assert.equal(upgraded.processes.agent.report.bridgeVersion, upgraded.version);
+    assert.equal(upgraded.processes.agent.report.sessionId, workspace.sessionId);
   } finally {
     await stopChild(supervisor?.child);
     await onebot.close();

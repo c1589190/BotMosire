@@ -1,7 +1,7 @@
 import type { QqSignal } from './qq-events.js';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { debugSource, findDebug, type DebugRequest } from './debug.js';
+import { debugSource, findDebug, listDebug, type DebugRequest } from './debug.js';
 import { readPanel, confirmPanel, confirmScope, confirmSequences, type PanelRequest, type InboxSelection, type ScopeSelection } from './inbox-panel.js';
 import { defaultLowPriorityMs, lowDueAt, queuedLow, recordLowTurn } from './inbox-schedule.js';
 import { readHistory, readQuote, readQqMessage, searchBoard, type BoardQuery, type HistoryQuery } from './message-board.js';
@@ -288,6 +288,12 @@ export class Inbox {
     return { requestId, status: request.status, answeredAt: request.answeredAt };
   }
 
+  debugHistory(limit: number) {
+    return listDebug(this.db, limit).map(({ requestId, status, createdAt, question, answer }) => ({
+      requestId, status, createdAt, questionPreview: question.slice(0, 160), answerPreview: answer?.slice(0, 400) ?? null,
+    }));
+  }
+
   private debugRequest(requestId: string, now: number): DebugRequest {
     const request = findDebug(this.db, requestId, now);
     if (!request) throw new Error(`Unknown debug request: ${requestId}`);
@@ -552,9 +558,14 @@ export class Inbox {
     const event = this.ingest({
       source: `onebot:${account}`, id: `${kind}:${peer}:${record.messageId}`, text: record.text,
       direction: 'outbound', wake: false,
-      qq: { ...record.target, sender: account, messageId: record.messageId, mentioned: false,
+      qq: { ...record.target, origin: 'botmosire', sender: account, messageId: record.messageId, mentioned: false,
         segments: record.forwardId ? [{ type: 'forward', data: { id: record.forwardId } }] : record.parts ?? [{ type: 'text', data: { text: record.text } }] },
     });
+    // A gateway echo can arrive before the send result. Keep its sequence and provider segments.
+    if (event.duplicate) {
+      this.db.prepare(`UPDATE messages SET qq = json_set(qq, '$.origin', 'botmosire')
+        WHERE sequence = ? AND direction = 'outbound'`).run(event.sequence);
+    }
     this.db.prepare('UPDATE qq_outbound SET message_sequence = ? WHERE operation = ?').run(event.sequence, record.operation);
   }
 

@@ -103,10 +103,11 @@ test('Pi runtime binds, delivers, adopts after supervisor loss, recovers crashes
     // A second data directory cannot bind the same Pi session file.
     mkdirSync(workspace.runtime2, { recursive: true, mode: 0o700 });
     chmodSync(workspace.runtime2, 0o700);
-    const duplicate = cliSync(workspace.runtime2, ['run', '--pi-session', workspace.sessionFile,
+    const tryDuplicate = () => cliSync(workspace.runtime2, ['run', '--pi-session', workspace.sessionFile,
       '--pi-agent-dir', workspace.agentDir, '--pi-cwd', workspace.cwd, '--pi-bin', 'pi'], {
       env: workspace.env, cwd: workspace.root, timeout: 8000,
     });
+    const duplicate = tryDuplicate();
     assert.notEqual(duplicate.status, 0);
     assert.match(duplicate.stderr, /Runtime already owned/);
 
@@ -146,6 +147,9 @@ test('Pi runtime binds, delivers, adopts after supervisor loss, recovers crashes
     await stopChild(supervisor.child, 'SIGKILL');
     assert.ok(readStatus(workspace.runtime));
     assert.equal(spawnSync('kill', ['-0', String(firstPid)]).status, 0);
+    const orphanDuplicate = tryDuplicate();
+    assert.equal(orphanDuplicate.status, 1, orphanDuplicate.stderr);
+    assert.match(orphanDuplicate.stderr, /Runtime already owned/);
     supervisor = startSupervisor(workspace);
     const adopted = await waitStatus(workspace.runtime, s => s.pid === supervisor.child.pid &&
       s.processes?.agent?.ready, 'Supervisor adoption');

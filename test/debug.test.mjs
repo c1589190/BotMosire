@@ -138,6 +138,13 @@ test('operator debug questions reach the bound DSH session and persist replies',
     owner = launch(run).child;
     await statusWhen(s => s.instance !== initial.instance && s.processes.agent?.ready);
     assert.deepEqual(await call(['debug', 'get', prompt.requestId]), answered);
+    const history = await call(['--mcp-stdio'], {
+      jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'debug_history', arguments: { limit: 1 } },
+    });
+    const summaries = JSON.parse(history.result.content[0].text);
+    assert.equal(summaries.length, 1);
+    assert.equal(summaries[0].questionPreview, '请报告当前会话状态');
+    assert.equal(summaries[0].answerPreview, '原会话已恢复');
     assert.deepEqual((await call(['debug', 'list'])).map(request => request.status), ['ANSWERED', 'EXPIRED']);
     assert.equal(sessionMessages().length, 1);
   } finally {

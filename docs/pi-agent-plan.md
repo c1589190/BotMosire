@@ -67,11 +67,11 @@ P0 的交付物为可重复运行的探针和事件记录。优先解决单写�
 ## P3　工具和现有功能逐项接通
 
 - [x] **原生工具**。（`test/pi-bridge.test.mjs`、`test/pi-runtime.test.mjs`）核对 `src/mcp.ts` 的 `nativeToolName()`、`nativeTools()`、`executeTool()` 和 `src/dsh-plugin.ts` 的 `registerBridgeTools()`。Pi 扩展用 `pi.registerTool` 复用现有名称、参数校验与执行路径。验证 JSON Schema 转换、错误结果、取消信号、图片返回、插件热加载和卸载。检查 `bm_config` 前缀及工具重名。用真实模型请求或模拟 provider 捕获最终工具列表。
-- [x] **控制面**。（`test/pi-bridge.test.mjs`；DSH 专用项返回能力限制）逐项检查 `src/cli.ts`、`src/control.ts`、`src/mcp.ts`、`src/supervisor.ts` 的 `dsh-cancel`、`dsh-operation`、`dsh-model`、`dsh-preset-list`、`runtime-config` 和 `inbox_delivery` 相关路径。分别测试用户 CLI 和 Agent 工具。重启先返回操作凭据，待当前工具结果落盘后执行，防止自重启死锁。DSH 专用 preset、配置和升级操作在 Pi 下明确报告能力限制，直接调用也不能误执行。
+- [x] **控制面**。（`test/pi-bridge.test.mjs`；DSH 专用项返回能力限制）逐项检查 `src/cli.ts`、`src/control.ts`、`src/mcp.ts`、`src/supervisor.ts` 的 `dsh-cancel`、`dsh-operation`、`dsh-model`、`dsh-preset-list`、`runtime-config` 和 `inbox_delivery` 相关路径。分别测试用户 CLI 和 Agent 工具。重启先返回操作凭据，待当前工具结果落盘后执行，防止自重启死锁。DSH 专用 preset、配置在 Pi 下明确报告能力限制，直接调用也不能误执行。
 - [x] **调试与 QQ**。（`test/pi-bridge.test.mjs` 覆盖调试答复、取消与模拟 OneBot 幂等）移除 `src/supervisor.ts` 中 `debug ask` 对 DSH 的硬绑定，核对 `src/debug.ts`、`src/qq-debug.ts`、`src/qq-outbound.ts` 与 `src/inbox.ts` 的 `beginSend()`、`finishSend()`、`lookupSend()`。验证 `bm_debug_reply`、`bm_qq_send`、引用、图片和超时。TUI 普通输出不会自动发往 QQ。模拟 OneBot 确认同一操作不会因恢复再次发送。
 - [x] **模型控制**。（Pi 原生模型 get/list/set/restore 与忙碌/凭据限制；DSH 健康回退在 Pi 下明确不可用）对照 `src/dsh-model.ts`、`src/dsh-model-observer.ts`、`src/model-recovery.ts` 及 `recoverDshModel()`。明确 Pi 自带重试与 BM 切换模型的先后关系。验证 TUI 换模后的状态同步、凭据缺失、限流、失败切换、恢复轮次和工具副作用。无法安全切换时暂停并给出原因。
 - [x] **上下文与记忆**。（`test/pi-recovery.test.mjs` 单测覆盖条目映射/压缩/工具结果/脱敏/增量去重；人设与 billion-context 资源差异留待真实配置对比）跟踪 `syncMemoryContext()`、`src/dsh-context.ts` 的 `captureDshContext()` 和 `src/memory-context.ts`。定义 Pi 条目到记忆事件的稳定映射，验证压缩、重启、分支、工具结果及增量去重。单独验证所需人设、系统提示与 billion-context 扩展，记录启用前后的资源差异。
-- [x] **发布和回退**。（README 与 [Pi 宿主适配说明](pi-host.md#操作手册)；Pi 下升级脚本拒绝执行）检查 `package.json`、`tsconfig.json`、`scripts/upgrade.py` 和 `scripts/host_upgrade.py`。从实际安装产物加载扩展，验证在仓库外启动。README 补齐安装、会话准备、启动、连接、断开、恢复、升级边界和回退指令。切换真实来源前先排空并核查未知发送，避免两个实例同时消费同一账号。
+- [x] **发布和回退**。（README 与 [Pi 宿主适配说明](pi-host.md#操作手册)，Pi 使用 `scripts/pi_upgrade.py` 实现宿主预检和切换）检查 `package.json`、`tsconfig.json`、`scripts/upgrade.py` 和 `scripts/host_upgrade.py`。从实际安装产物加载扩展，验证在仓库外启动。README 补齐安装、会话准备、启动、连接、断开、恢复、升级边界和回退指令。切换真实来源前先排空并核查未知发送，避免两个实例同时消费同一账号。
 
 ## P4　测试与审核交接
 

@@ -95,6 +95,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
           const [requestId, question, timeout] = payload as [string, string, number];
           return inbox.askDebug(requestId, question, timeout);
         }
+        case 'debug-history': return inbox.debugHistory(Number(payload));
         case 'debug-reply': {
           const [requestId, text] = payload as [string, string];
           return inbox.replyDebug(requestId, text);

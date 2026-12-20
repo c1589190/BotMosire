@@ -136,7 +136,9 @@ export function confirmScope(db: DatabaseSync, selection: ScopeSelection) {
   const { sql, parameters } = scope(selection, selection.through);
   const result = db.prepare(`UPDATE messages SET handled_at = ? WHERE sequence IN (SELECT m.sequence ${sql})`)
     .run(new Date().toISOString(), ...parameters);
-  return { through: selection.through, acknowledgedCount: Number(result.changes) };
+  const remaining = scope(selection, Number.MAX_SAFE_INTEGER);
+  const remainingCount = Number(db.prepare(`SELECT COUNT(*) AS n ${remaining.sql}`).get(...remaining.parameters)?.n);
+  return { through: selection.through, acknowledgedCount: Number(result.changes), remainingCount };
 }
 
 export function confirmSequences(db: DatabaseSync, requested: number[]) {

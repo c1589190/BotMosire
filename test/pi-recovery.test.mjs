@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { Inbox } from '../dist/inbox.js';
-import { capturePiContextBatch, findPiBatchEvidence, parsePiSession } from '../dist/pi-session.js';
+import { capturePiContextBatch, findPiBatchEvidence, parsePiSession, PiSessionIndex } from '../dist/pi-session.js';
 import { cliJson, cliSync, missingPiDependency, setupPiWorkspace, startSupervisor, stopChild, waitStatus } from './fixtures/pi-env.mjs';
 import { startPiProvider } from './fixtures/pi-provider.mjs';
 
@@ -160,6 +160,39 @@ test('Pi session entries map to stable memory context events and redact secrets'
   }
 });
 
+test('Pi index reuses idle snapshots and handles split UTF-8 rows, replacement and truncation', () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-index-'));
+  try {
+    const path = join(root, 'session.jsonl');
+    const seed = JSON.stringify({ type: 'session', version: 3, id: 'sample', cwd: root }) + '\n' +
+      JSON.stringify({ type: 'message', id: 'first', message: { role: 'user', content: 'start' } }) + '\n';
+    writeFileSync(path, seed);
+    const index = new PiSessionIndex(path);
+    const first = index.read().entries[0];
+    const before = index.evidence('batch', 0);
+    assert.equal(index.evidence('batch', 0), before);
+    const row = Buffer.from(JSON.stringify({ type: 'custom_message', id: 'next', parentId: 'first',
+      customType: 'botmosire-inbox', details: { batchId: 'batch', recovery: 0 }, content: '消息' }) + '\n');
+    const split = row.indexOf('消') + 1;
+    appendFileSync(path, row.subarray(0, split));
+    assert.equal(index.evidence('batch', 0).present, false);
+    appendFileSync(path, row.subarray(split));
+    assert.equal(index.read().entries[0], first);
+    assert.equal(index.evidence('batch', 0).customEntry.entry.content, '消息');
+    index.discardThrough(3);
+    assert.equal(index.read().entries[1].entry.content, undefined);
+    assert.equal(index.evidence('batch', 0).onBranch, true);
+    writeFileSync(path + '.new', seed + row.toString().replace('batch"', 'other"'));
+    renameSync(path + '.new', path);
+    assert.equal(index.evidence('batch', 0).present, false);
+    assert.equal(index.evidence('other', 0).present, true);
+    writeFileSync(path, seed);
+    assert.equal(index.evidence('other', 0).present, false);
+    writeFileSync(path, seed.replace('sample', 'broken'));
+    assert.throws(() => index.read(), /binding changed/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('Pi recovery preserves a frozen batch before injection and finishes persisted terminal evidence',
   { skip: missingPiDependency(), timeout: 90000 }, async () => {
   const provider = await startPiProvider();
@@ -170,8 +203,8 @@ test('Pi recovery preserves a frozen batch before injection and finishes persist
     workspace = await setupPiWorkspace(provider.url, { sessionId: 'recover-before' });
     provider.requests.length = 0;
     const { batch } = createInboxBatch(workspace, { operation: 'before-injection' });
-    writeIntent(workspace, batch);
-    provider.enqueue({ text: 'delivered once' });
+    writeIntent(workspace, batch, uuid());
+    provider.enqueue({ text: 'delivered once', delayMs: 750 });
     supervisor = startSupervisor(workspace);
     const done = await waitStatus(workspace.runtime, s => s.inbox?.completed === 1, 'pre-injection recovery');
     assert.equal(done.inbox.lastFinished.id, batch.id);
@@ -246,11 +279,24 @@ test('Pi recovery pauses uncertain injection and accepted turns instead of repla
       JSON.stringify({ batchId: uuid(), generation: paused.inboxDelivery.pause.generation })]);
     assert.notEqual(stale.status, 0);
     assert.match(stale.stderr, /different Inbox batch/);
-    cliJson(workspace.runtime, ['inbox', 'delivery', 'resume', JSON.stringify({
-      batchId: unknown.batch.id, generation: paused.inboxDelivery.pause.generation, recovery: 0,
-    })]);
+    const expected = { batchId: unknown.batch.id, generation: paused.inboxDelivery.pause.generation, recovery: 0 };
+    for (const fields of [undefined, {}, { ...expected, recovery: undefined }, { ...expected, generation: undefined },
+      { ...expected, batchId: undefined }, { ...expected, recovery: 1 }]) {
+      const rejected = cliSync(workspace.runtime, ['inbox', 'delivery', 'resume', ...(fields ? [JSON.stringify(fields)] : [])]);
+      assert.equal(rejected.status, 1, JSON.stringify(fields));
+      assert.equal(cliJson(workspace.runtime, ['inbox', 'delivery', 'status']).pause.batchId, unknown.batch.id);
+    }
+    const pausePath = join(workspace.runtime, 'pi-pause.json');
+    const savedPause = readFileSync(pausePath);
+    cliJson(workspace.runtime, ['inbox', 'delivery', 'resume', JSON.stringify(expected)]);
     const reviewed = await waitStatus(workspace.runtime, s => s.inbox?.completed === 1, 'reviewed batch close');
     assert.equal(reviewed.inbox.lastFinished.outcome, 'reviewed');
+    // Restore the exact disk state after Inbox commit but before pause cleanup.
+    await stopChild(supervisor.child, 'SIGKILL');
+    writeFileSync(pausePath, savedPause);
+    supervisor = startSupervisor(workspace);
+    await waitStatus(workspace.runtime, s => s.inboxDelivery?.state === 'active' && !existsSync(pausePath), 'review cleanup');
+    assert.equal(provider.requests.length, 0);
     provider.enqueue({ text: 'next works' });
     cliSync(workspace.runtime, ['mock', 'publish', 'after-injection-resume', 'Next message']);
     await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'delivery after resume');
@@ -285,7 +331,7 @@ test('Pi recovery pauses uncertain injection and accepted turns instead of repla
     assert.notEqual(staleTurn.status, 0);
     assert.match(staleTurn.stderr, /previous Pi generation|different Inbox batch/);
     cliJson(workspace.runtime, ['inbox', 'delivery', 'resume', JSON.stringify({
-      batchId, generation: uncertain.inboxDelivery.pause.generation,
+      batchId, generation: uncertain.inboxDelivery.pause.generation, recovery: 0,
     })]);
     const closed = await waitStatus(workspace.runtime, s => s.inbox?.completed === 1, 'accepted batch review close');
     assert.equal(closed.inbox.lastFinished.outcome, 'reviewed');

@@ -59,6 +59,7 @@ class Supervisor {
   private readonly pi?: PiRuntime;
   private readonly piOperations?: PiOperations;
   private piBatch: Batch | null = null;
+  private reviewingPi = false;
   private piUncertainSince: number | null = null;
   private modelHealth?: ModelHealth;
   private modelSwitch?: Promise<void>;
@@ -148,7 +149,7 @@ class Supervisor {
             this.modelHealth.absorb(events.map(event => event.value));
             for (const event of events) event.accept();
           }
-          if (!this.stopping && this.dsh && !this.maintenance && Date.now() >= this.nextUpgradeCheck) {
+          if (!this.stopping && (this.dsh || this.pi) && !this.maintenance && Date.now() >= this.nextUpgradeCheck) {
             this.nextUpgradeCheck = Date.now() + 1000;
             await this.collectUpgradeResults().catch(error => { this.lastError = describe(error); });
           }
@@ -455,7 +456,16 @@ class Supervisor {
     const report = pi.report();
     let batch = this.piBatch ?? await inbox.call<Batch | null>('active');
     if (!this.piBatch && batch) this.piBatch = batch;
-    if (pi.readPause()) return;
+    const pause = pi.readPause();
+    if (pause) {
+      // A crash after Inbox committed the review may leave only its pause file behind.
+      const last = this.inboxStatus?.lastFinished;
+      if (!batch && !this.reviewingPi && last?.id === pause.batchId && last.outcome === 'reviewed') {
+        pi.clearPause();
+        this.needsOffer = true;
+      }
+      return;
+    }
     if (batch) {
       const evidence = pi.evidence(batch);
       if (evidence.present && !evidence.onBranch) {
@@ -563,8 +573,12 @@ class Supervisor {
       if (!report?.ready || report.busy) return;
       if (this.piOperations?.active() || this.maintenance) return;
       if (pi.deliveryStatus(report).state !== 'active') return;
-      if (!intent) pi.writeIntent(batch, { leafId: report.leafId ?? null, sessionLeaf: report.leafId ?? null });
-      else if (typeof intent.generation !== 'string' || !intent.generation) {
+      // Only an unaccepted batch without a session entry or injection marker can be re-offered.
+      if (batch.acceptedAt) {
+        this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', { reason: 'accepted-entry-missing' });
+        return;
+      }
+      if (intent?.generation !== report.generation) {
         pi.writeIntent(batch, { leafId: report.leafId ?? null, sessionLeaf: report.leafId ?? null });
       }
       pi.offer(batch);
@@ -668,6 +682,13 @@ class Supervisor {
       case 'upgrade-reload-bridge': {
         const report = this.dsh?.report();
         const inbox = await this.worker('inbox').call<ReturnType<Inbox['status']>>('status');
+        if (this.pi) {
+          if (readMaintenance(this.dir)?.id !== command[1] || this.pi.report()?.idle !== true || inbox.active ||
+              this.piOperations?.active() || this.mediaRequests.size) throw new Error('Pi reload requires an idle maintenance window');
+          await this.pi.reloadSelection();
+          this.needsOffer = true;
+          return { restarted: true };
+        }
         if (!this.dsh || readMaintenance(this.dir)?.id !== command[1] ||
             report?.ready !== true || report.busy || inbox.active || this.mediaRequests.size) {
           throw new Error('DSH bridge reload requires an idle maintenance window');
@@ -709,6 +730,8 @@ class Supervisor {
         this.needsOffer = true;
         return request;
       }
+      case 'debug-history':
+        return this.worker('inbox').call('debug-history', command[1]);
       case 'debug-reply':
         return this.worker('inbox').call('debug-reply', command.slice(1));
       case 'qq-recent':
@@ -726,19 +749,22 @@ class Supervisor {
       case 'inbox-delivery':
         if (this.pi) {
           if (command[1] === 'status') return this.pi.deliveryStatus();
-          const expected = command.length > 2 ? command[2] : undefined;
-          const resumed = this.pi.resumeDelivery(expected);
-          if (resumed.resumedBatch) {
+          if (this.reviewingPi) throw new Error('A Pi review is already in progress');
+          const pause = this.pi.validateReview(command[2]);
+          this.reviewingPi = true;
+          try {
             const inbox = this.worker('inbox');
             const active = await inbox.call<Batch | null>('active');
-            if (active && active.id === resumed.resumedBatch) {
-              if (!active.acceptedAt) await this.acceptBatch(inbox, active);
-              await this.finishRecordedBatch(inbox, active.id, 'reviewed');
-              if (this.piBatch?.id === active.id) this.finishPiBatch(this.pi, active);
+            if (!active || active.id !== pause.batchId || (active.recovery ?? 0) !== pause.recovery) {
+              throw new Error('Inbox batch changed during Pi review');
             }
-            this.needsOffer = true;
-          }
-          return resumed;
+            if (!active.acceptedAt) await this.acceptBatch(inbox, active);
+            await this.finishRecordedBatch(inbox, active.id, 'reviewed');
+            this.finishPiBatch(this.pi, active);
+            this.pi.clearPause();
+            return { state: 'active', host: 'pi', resumedBatch: active.id,
+              pause: { reason: pause.reason, generation: pause.generation, recovery: pause.recovery } };
+          } finally { this.reviewingPi = false; }
         }
         if (!this.dsh) return { state: 'active', recoveryAvailable: false };
         if (command[1] === 'status') return this.deliveryStatus();
@@ -1007,7 +1033,7 @@ class Supervisor {
       }
       const receipt = await this.ingest(event, inbox);
       accepted++;
-      if (!receipt.duplicate) {
+      if (!receipt.duplicate && event.direction !== 'outbound') {
         const signal = event.signal && { ...event.signal, flag: undefined };
         this.plugins.emit({ ...event, signal, sequence: receipt.sequence });
       }
@@ -1191,7 +1217,7 @@ class Supervisor {
       version,
       host: this.hostKind(),
       maintenance: this.maintenance && { id: this.maintenance.id, draining: !!this.inboxStatus?.active ||
-        this.dsh?.report()?.busy !== false || this.mediaRequests.size > 0 },
+        this.agentBusy() || !!this.piOperations?.active() || this.mediaRequests.size > 0 },
       instance: this.instance,
       state: this.stopping ? 'stopped' : 'running',
       pid: process.pid,
