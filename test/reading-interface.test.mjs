@@ -8,6 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { Inbox } from '../dist/inbox.js';
+import { validateCommand } from '../dist/control.js';
+import { executeTool } from '../dist/mcp.js';
 
 const cli = fileURLToPath(new URL('../dist/cli.js', import.meta.url));
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==';
@@ -368,5 +371,117 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
       await new Promise(resolve => server.close(resolve));
       rmSync(lab, { recursive: true, force: true });
     }
+  }
+});
+
+test('qq_search combines sender, segment types and time bounds before paging and compact previews keep metadata', async t => {
+  const base = Date.UTC(2026, 11, 21, 0, 0, 0);
+  t.mock.timers.enable({ apis: ['Date'], now: base });
+  const inbox = new Inbox(':memory:');
+  const message = (id, sender, sentAt, segments, text = `body-${id}`, extra = {}) => ({
+    source: 'onebot:111', id: `${extra.kind ?? 'group'}:${extra.peer ?? '333'}:${id}`,
+    text, wake: true,
+    qq: { account: '111', kind: extra.kind ?? 'group', peer: extra.peer ?? '333', sender, messageId: id,
+      segments: segments.map(type => ({ type, data: { text: `${type}-${id}` } })),
+      mentioned: false, ...(sentAt === undefined ? {} : { sentAt }) },
+  });
+  try {
+    inbox.ingest(message('1', '777', 1500, ['video']));
+    const unicode = `😀${'字'.repeat(119)}TAIL-SHOULD-NOT-APPEAR`;
+    const mixed = inbox.ingest(message('2', '222', 2000, ['text', 'image', 'video'], unicode)).sequence;
+    const boundary = inbox.ingest(message('3', '222', 3000, ['file'])).sequence;
+    inbox.ingest(message('4', '222', 1000, ['video'], 'older target video'));
+    inbox.ingest(message('5', '222', 1200, ['image', 'video'], 'older target image video'));
+    inbox.ingest(message('6', '222', 2000, ['image'], 'other room', { kind: 'private', peer: '999' }));
+    // Missing sentAt falls back to received_at (currently base + 4000).
+    t.mock.timers.setTime(base + 4000);
+    const missing = inbox.ingest(message('7', '222', undefined, ['image'], 'missing sent time')).sequence;
+    t.mock.timers.setTime(base + 5000);
+
+    const onlyVideo = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['video'], since: 1500, until: 3000, limit: 20 }, false);
+    assert.deepEqual(onlyVideo.messages.map(item => item.sequence), [mixed],
+      'other sender video and file at until boundary must not be returned');
+    assert.equal(onlyVideo.messages[0].sequence, mixed);
+
+    const anySegment = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['file', 'image'], limit: 20 }, false);
+    assert.deepEqual(anySegment.messages.map(item => item.sequence).sort((a, b) => a - b).length, 4);
+    assert.ok(anySegment.messages.some(item => item.sequence === mixed));
+    assert.ok(anySegment.messages.some(item => item.sequence === missing));
+    assert.ok(anySegment.messages.some(item => item.sequence === boundary));
+    const untilExclusive = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['file'], since: 1500, until: 3000, limit: 20 }, false);
+    assert.equal(untilExclusive.messages.length, 0, 'until boundary is exclusive');
+    const untilInclusivePast = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['file'], since: 1500, until: 3001, limit: 20 }, false);
+    assert.deepEqual(untilInclusivePast.messages.map(item => item.sequence), [boundary]);
+
+    const missingRange = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['image'], since: base + 4000, until: base + 4001, limit: 20 }, false);
+    assert.deepEqual(missingRange.messages.map(item => item.sequence), [missing]);
+    const missingExcluded = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['image'], since: base + 4000, until: base + 4000, limit: 20 }, false);
+    assert.equal(missingExcluded.messages.length, 0);
+
+    // Filters run before LIMIT and the sequence cursor, so pages neither duplicate nor skip matches.
+    const fullSequences = [];
+    let cursor;
+    for (let page = 0; page < 5; page++) {
+      const result = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+        segmentTypes: ['video', 'image'], before: cursor, limit: 2 }, false);
+      fullSequences.push(...result.messages.map(item => item.sequence));
+      if (!result.nextCursor) break;
+      cursor = result.nextCursor;
+    }
+    assert.equal(new Set(fullSequences).size, fullSequences.length);
+    assert.ok(fullSequences.includes(mixed));
+    assert.equal(fullSequences.includes(3), false);
+
+    const compactPage = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['text', 'image', 'video'], since: 1500, until: 3000, limit: 20, compact: true }, false);
+    assert.equal(compactPage.messages.length, 1);
+    const compactEntry = compactPage.messages[0];
+    assert.equal(compactEntry.sequence, mixed);
+    assert.equal(compactEntry.account, '111');
+    assert.equal(compactEntry.kind, 'group');
+    assert.equal(compactEntry.peer, '333');
+    assert.equal(compactEntry.sender, '222');
+    assert.equal(compactEntry.time, 2000);
+    assert.deepEqual(compactEntry.segmentTypes, ['text', 'image', 'video']);
+    assert.equal(Array.from(compactEntry.preview).length, 120);
+    assert.equal(compactEntry.preview.endsWith('😀' + '字'.repeat(119)), true);
+    assert.equal(JSON.stringify(compactEntry).includes('TAIL-SHOULD-NOT-APPEAR'), false);
+    assert.equal(JSON.stringify(compactEntry).includes('"segments"'), false);
+    assert.equal('qq' in compactEntry, false);
+    const missingCompact = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['image'], since: base + 4000, until: base + 4001, limit: 20, compact: true }, false).messages[0];
+    assert.equal(missingCompact.time, base + 4000);
+
+    const fullPage = inbox.search({ account: '111', kind: 'group', peer: '333', sender: '222',
+      segmentTypes: ['text', 'image', 'video'], since: 1500, until: 3000, limit: 20, compact: false }, false);
+    assert.equal(fullPage.messages[0].text, unicode);
+    assert.equal(fullPage.messages[0].qq.segments.length, 3);
+    assert.equal(inbox.qqMessage(mixed).text, unicode);
+    assert.equal(inbox.qqMessage(mixed).qq.segments.length, 3);
+
+    assert.throws(() => validateCommand(['qq-search', { segmentTypes: [] }]), /segmentTypes/);
+    assert.throws(() => validateCommand(['qq-search', { sender: '' }]), /sender/);
+    assert.throws(() => validateCommand(['qq-search', { since: 10, until: 10 }]), /since/);
+    assert.throws(() => validateCommand(['qq-search', { since: 11, until: 10 }]), /since/);
+    assert.throws(() => validateCommand(['qq-search', { compact: 'yes' }]), /compact/);
+    assert.throws(() => validateCommand(['qq-mentions', { sender: '222' }]), /does not accept/);
+    const dir = mkdtempSync(join(tmpdir(), 'bm-search-invalid-'));
+    try {
+      await assert.rejects(executeTool(dir, 'qq_search', { segmentTypes: [] }), /segmentTypes/);
+      await assert.rejects(executeTool(dir, 'qq_search', { sender: '' }), /sender/);
+      await assert.rejects(executeTool(dir, 'qq_search', { since: 5, until: 5 }), /since/);
+      await assert.rejects(executeTool(dir, 'qq_search', { bogus: true }), /Unknown tool or unexpected arguments/);
+      await assert.rejects(executeTool(dir, 'qq_mentions', { compact: true }), /Unknown tool or unexpected arguments/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    inbox.close();
   }
 });

@@ -7,7 +7,43 @@ import test from 'node:test';
 import { Inbox } from '../dist/inbox.js';
 import { capturePiContextBatch, findPiBatchEvidence, parsePiSession, PiSessionIndex } from '../dist/pi-session.js';
 import { cliJson, cliSync, missingPiDependency, setupPiWorkspace, startSupervisor, stopChild, waitStatus } from './fixtures/pi-env.mjs';
+import { WebSocketServer } from 'ws';
 import { startPiProvider } from './fixtures/pi-provider.mjs';
+
+
+async function startOneBot(account) {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  const calls = [];
+  server.on('connection', socket => {
+    socket.on('message', raw => {
+      const message = JSON.parse(raw);
+      calls.push(message);
+      socket.send(JSON.stringify({ echo: message.echo, status: 'ok', retcode: 0,
+        data: { message_id: 800 + calls.length, user_id: account } }));
+    });
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.once('listening', resolve); });
+  return {
+    url: `ws://127.0.0.1:${server.address().port}/`,
+    calls,
+    async close() {
+      for (const client of server.clients) client.terminate();
+      await new Promise(resolve => server.close(resolve));
+    },
+  };
+}
+
+function writeCancelMarker(workspace, batch, value = {}) {
+  const dir = join(workspace.runtime, 'pi-cancel-requests');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const requestedAt = value.requestedAt ?? Date.now() - 32_000;
+  const acceptedAt = value.acceptedAt ?? Date.now() - 31_000;
+  writeFileSync(join(dir, `${batch.id}-${batch.recovery ?? 0}.json`), JSON.stringify({
+    protocol: 1, host: 'pi', batchId: batch.id, recovery: batch.recovery ?? 0,
+    requestId: uuid(), hostGeneration: uuid(), extensionGeneration: uuid(), connectionId: uuid(),
+    progressSeq: 3, state: 'ACCEPTED', requestedAt, acceptedAt, ...value,
+  }) + '\n', { mode: 0o600 });
+}
 
 function uuid() { return randomUUID(); }
 function shortId() { return randomUUID().replaceAll('-', '').slice(0, 8); }
@@ -381,6 +417,178 @@ test('Pi terminal evidence covers retry success and exhausted retries without ad
     assert.equal(terminalEntries.length, 2);
     assert.equal(terminalEntries.at(-1).data.outcome, 'error');
     assert.equal(terminalEntries.at(-1).data.batchId, failed.inbox.lastFinished.id);
+  } finally {
+    await stopChild(supervisor?.child);
+    await provider.close();
+    workspace?.cleanup();
+  }
+});
+
+test('Pi observe mode alerts without cancelling and cancel mode aborts after a QQ send without replaying it',
+  { skip: missingPiDependency(), timeout: 90000 }, async () => {
+  const provider = await startPiProvider();
+  const onebot = await startOneBot(10001);
+  let workspace;
+  let supervisor;
+  try {
+    workspace = await setupPiWorkspace(provider.url, { sessionId: 'pi-cancel-send' });
+    const onebotConfig = join(workspace.root, 'onebot.json');
+    writeFileSync(onebotConfig, JSON.stringify({ url: onebot.url, account: '10001' }), { mode: 0o600 });
+    supervisor = startSupervisor(workspace, ['--onebot-config', onebotConfig]);
+    await waitStatus(workspace.runtime, s => s.processes?.agent?.ready && s.onebot?.ready &&
+      s.inbox?.binding?.key === 'pi:pi-cancel-send', 'cancel startup');
+    const initial = cliJson(workspace.runtime, ['config', 'get', 'inbox']);
+    const observing = cliJson(workspace.runtime, ['config', 'update', 'inbox',
+      '{"stallMode":"observe","stallWaitSeconds":1,"stallSilenceSeconds":1}', initial.revision]);
+
+    provider.enqueue({ delayMs: 4000, text: 'observe only' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'observe-batch', 'observe this turn']);
+    const observeActive = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.inbox.binding.key === 'pi:pi-cancel-send', 'observe active');
+    const observeBatch = observeActive.inbox.active.id;
+    cliSync(workspace.runtime, ['mock', 'publish', 'observe-queued', 'queued during observe']);
+    const observed = await waitStatus(workspace.runtime, s => s.inbox?.active?.id === observeBatch &&
+      s.responsiveness?.alert?.level === 'warn' && s.responsiveness.alert.reason === 'observe' &&
+      s.responsiveness.alert.waitExceeded, 'observe alert', 8000);
+    assert.equal(observed.inboxDelivery.state, 'active');
+    assert.equal(existsSync(join(workspace.runtime, 'pi-cancel-requests', `${observeBatch}-0.json`)), false,
+      'observe mode must not persist a cancel request');
+    assert.equal(existsSync(join(workspace.runtime, 'pi-pause.json')), false);
+    cliJson(workspace.runtime, ['harness', 'cancel']);
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 1 && s.inbox.lastFinished.outcome === 'aborted',
+      'manual cancel cleanup');
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'queued batch after manual cancel', 15000);
+
+    const cancelling = cliJson(workspace.runtime, ['config', 'update', 'inbox',
+      '{"stallMode":"cancel","stallWaitSeconds":1,"stallSilenceSeconds":1}', observing.revision]);
+    assert.equal(cancelling.settings.stallMode, 'cancel');
+    provider.enqueue({ toolCalls: [{ id: 'send-before-cancel', name: 'bm_qq_send',
+      args: { operation: 'cancel-send-op', kind: 'private', peer: '10002', text: 'sent before cancel' } }] });
+    provider.enqueue({ delayMs: 15000, text: 'this turn must be cancelled' });
+    provider.enqueue({ text: 'next batch after cancel' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'cancel-send-1', 'send then stall']);
+    const active = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.inbox.active.count === 1, 'cancel send active');
+    const cancelledBatch = active.inbox.active.id;
+    const pausePath = join(workspace.runtime, 'pi-pause.json');
+    writeFileSync(pausePath, JSON.stringify({ batchId: cancelledBatch, recovery: 0, generation: randomUUID(),
+      reason: 'BRANCH_CHANGED', at: Date.now() }), { mode: 0o600 });
+    cliSync(workspace.runtime, ['mock', 'publish', 'cancel-send-2', 'queued immediately ready']);
+    await waitStatus(workspace.runtime, s => s.inboxDelivery?.state === 'paused' &&
+      s.inbox?.oldestReadyAgeMs > 1500 && s.responsiveness?.agent?.silenceMs > 1500,
+      'paused delivery remains untouched past both cancellation thresholds', 8000);
+    assert.equal(existsSync(join(workspace.runtime, 'pi-cancel-requests', `${cancelledBatch}-0.json`)), false);
+    rmSync(pausePath);
+    await waitStatus(workspace.runtime, s => s.inbox?.lastFinished?.id === cancelledBatch &&
+      s.inbox.lastFinished.outcome === 'aborted', 'conditional cancel settlement', 12000);
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 4, 'next batch after conditional cancel', 15000);
+    assert.equal(onebot.calls.filter(call => call.action === 'send_private_msg').length, 1,
+      'a send before cancellation must be dispatched once');
+    assert.equal(cliJson(workspace.runtime, ['qq', 'operation-status', 'cancel-send-op']).status, 'SENT');
+    const entries = sessionTypes(workspace.sessionFile);
+    assert.equal(entries.filter(entry => entry.type === 'custom_message' &&
+      entry.details?.batchId === cancelledBatch).length, 1);
+    assert.equal(entries.filter(entry => entry.type === 'custom' && entry.customType === 'botmosire-turn' &&
+      entry.data?.batchId === cancelledBatch).length, 1);
+    assert.equal(existsSync(join(workspace.runtime, 'pi-pause.json')), false);
+    assert.equal(existsSync(join(workspace.runtime, 'pi-cancel-requests', `${cancelledBatch}-0.json`)), false);
+    const metrics = cliJson(workspace.runtime, ['metrics', '10']);
+    const summary = metrics.batches.find(batch => batch.id === cancelledBatch);
+    assert.ok(summary);
+    assert.equal(summary.outcome, 'aborted');
+    assert.ok(summary.firstSendMs !== null && summary.firstSendMs >= 0);
+    assert.ok(summary.tools.some(tool => tool.name === 'bm_qq_send' && tool.calls === 1));
+    assert.ok(summary.maxSilenceMs !== null && summary.maxSilenceMs >= 500);
+
+    // A response that finishes near the cancel decision still settles exactly once and schedules the next batch.
+    const raceConfig = cliJson(workspace.runtime, ['config', 'update', 'inbox',
+      '{"stallMode":"cancel","stallWaitSeconds":0,"stallSilenceSeconds":0}', cancelling.revision]);
+    assert.equal(raceConfig.settings.stallWaitSeconds, 0);
+    provider.enqueue({ delayMs: 450, text: 'race answer' });
+    provider.enqueue({ text: 'race next answer' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'race-1', 'race turn']);
+    const raceActive = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.inbox.active.count === 1, 'race active');
+    const raceBatch = raceActive.inbox.active.id;
+    await new Promise(resolve => setTimeout(resolve, 350));
+    cliSync(workspace.runtime, ['mock', 'publish', 'race-2', 'race queued immediate']);
+    await waitStatus(workspace.runtime, s => s.inbox?.lastFinished?.id === raceBatch, 'race settled', 12000);
+    const raceFinished = await waitStatus(workspace.runtime, s => s.inbox?.lastFinished?.id === raceBatch,
+      'race outcome');
+    assert.ok(['completed', 'aborted'].includes(raceFinished.inbox.lastFinished.outcome));
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 6, 'race next batch', 15000);
+    const raceEntries = sessionTypes(workspace.sessionFile);
+    assert.equal(raceEntries.filter(entry => entry.type === 'custom' && entry.customType === 'botmosire-turn' &&
+      entry.data?.batchId === raceBatch).length, 1, 'terminal evidence must be appended once');
+    assert.equal(raceEntries.filter(entry => entry.type === 'custom_message' &&
+      entry.details?.batchId === raceBatch).length, 1, 'race batch must not be re-injected');
+  } finally {
+    await stopChild(supervisor?.child);
+    await onebot.close();
+    await provider.close();
+    workspace?.cleanup();
+  }
+});
+
+test('Pi cancel recovery checks terminal evidence after restart and exposes a recovery hint when terminal evidence is missing',
+  { skip: missingPiDependency(), timeout: 90000 }, async () => {
+  const provider = await startPiProvider();
+  let workspace;
+  let supervisor;
+  try {
+    // Restart with a persisted cancel marker and existing terminal evidence: settle once from evidence.
+    workspace = await setupPiWorkspace(provider.url, { sessionId: 'pi-cancel-restart' });
+    provider.requests.length = 0;
+    const persisted = createInboxBatch(workspace, { accept: true, operation: 'restart-terminal' });
+    appendInboxEntry(workspace.sessionFile, persisted.batch.id, 0, { terminal: true, outcome: 'completed' });
+    writeCancelMarker(workspace, persisted.batch);
+    supervisor = startSupervisor(workspace);
+    const settled = await waitStatus(workspace.runtime, s => s.inbox?.completed === 1, 'restart terminal settle');
+    assert.equal(settled.inbox.lastFinished.id, persisted.batch.id);
+    assert.equal(settled.inbox.lastFinished.outcome, 'completed');
+    assert.equal(provider.requests.length, 0, 'terminal evidence must not re-inject');
+    assert.equal(existsSync(join(workspace.runtime, 'pi-pause.json')), false);
+    assert.equal(existsSync(join(workspace.runtime, 'pi-cancel-requests', `${persisted.batch.id}-0.json`)), false);
+    assert.equal(sessionTypes(workspace.sessionFile).filter(entry => entry.type === 'custom_message' &&
+      entry.details?.batchId === persisted.batch.id).length, 1);
+    provider.enqueue({ text: 'after restart terminal' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'after-restart-terminal', 'next after persisted terminal']);
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'next batch after restart');
+    await stopChild(supervisor.child);
+    supervisor = undefined;
+    workspace.cleanup();
+    workspace = undefined;
+
+    // Missing terminal evidence past 30 seconds pauses with a queryable pending recovery hint.
+    workspace = await setupPiWorkspace(provider.url, { sessionId: 'pi-cancel-missing' });
+    provider.requests.length = 0;
+    const missing = createInboxBatch(workspace, { accept: true, operation: 'missing-terminal' });
+    appendInboxEntry(workspace.sessionFile, missing.batch.id, 0, { terminal: false });
+    writeCancelMarker(workspace, missing.batch);
+    supervisor = startSupervisor(workspace);
+    const paused = await waitStatus(workspace.runtime, s => s.inboxDelivery?.state === 'paused' &&
+      s.responsiveness?.recovery?.pending === true &&
+      s.responsiveness.recovery.batchId === missing.batch.id, 'cancel recovery pause');
+    assert.match(paused.responsiveness.recovery.hint, /inbox delivery resume/);
+    assert.match(paused.responsiveness.recovery.hint, new RegExp(missing.batch.id));
+    assert.equal(paused.inboxDelivery.pause.batchId, missing.batch.id);
+    const delivery = cliJson(workspace.runtime, ['inbox', 'delivery', 'status']);
+    assert.equal(delivery.state, 'paused');
+    assert.equal(delivery.pendingRecovery.batchId, missing.batch.id);
+    assert.match(delivery.pendingRecovery.hint, /inbox delivery resume/);
+    assert.equal(provider.requests.length, 0);
+    assert.equal(sessionTypes(workspace.sessionFile).filter(entry => entry.type === 'custom_message' &&
+      entry.details?.batchId === missing.batch.id).length, 1);
+    const expected = { batchId: missing.batch.id, generation: paused.inboxDelivery.pause.generation, recovery: 0 };
+    cliJson(workspace.runtime, ['inbox', 'delivery', 'resume', JSON.stringify(expected)]);
+    const reviewed = await waitStatus(workspace.runtime, s => s.inbox?.completed === 1 &&
+      s.inboxDelivery?.state === 'active', 'cancel recovery reviewed');
+    assert.equal(reviewed.inbox.lastFinished.outcome, 'reviewed');
+    provider.enqueue({ text: 'after reviewed cancel' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'after-missing-review', 'next after reviewed cancel']);
+    await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'next batch after review');
+    assert.equal(sessionTypes(workspace.sessionFile).filter(entry => entry.type === 'custom_message' &&
+      entry.details?.batchId === missing.batch.id).length, 1, 'reviewed batch is never re-injected');
   } finally {
     await stopChild(supervisor?.child);
     await provider.close();

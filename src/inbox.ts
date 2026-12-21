@@ -55,6 +55,19 @@ export interface SessionBinding {
   path?: string;
 }
 
+const readyJoin = 'FROM messages m LEFT JOIN debug_requests d ON d.sequence = m.sequence';
+const readyWhere = `m.batch_id IS NULL AND m.handled_at IS NULL AND m.notify = 1 AND m.priority = 'immediate'
+  AND m.ready_at <= ? AND (m.source <> 'debug' OR (d.request_id IS NOT NULL AND d.expires_at > ? AND d.answer IS NULL))`;
+const readyAtExpression = `CASE WHEN m.ready_at > 0 THEN m.ready_at WHEN m.received_at > 0 THEN m.received_at ELSE NULL END`;
+
+export type BatchKind = 'qq' | 'debug' | 'system';
+
+function batchKindFrom(sources: readonly string[]): BatchKind {
+  if (sources.some(source => source === debugSource)) return 'debug';
+  if (sources.some(source => source.startsWith('onebot:'))) return 'qq';
+  return 'system';
+}
+
 function bindingFor(sessionId: string, binding?: SessionBinding): Required<Pick<SessionBinding, 'host'>> & SessionBinding {
   if (binding) return { ...binding, nativeId: binding.nativeId ?? (binding.host === 'pi' ? sessionId.replace(/^pi:/, '') : sessionId) };
   if (sessionId.startsWith('pi:')) return { host: 'pi', nativeId: sessionId.slice(3) };
@@ -310,15 +323,15 @@ export class Inbox {
       }
       const id = randomUUID();
       const now = Date.now();
-      const question = this.db.prepare(`SELECT m.sequence FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
-        WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL ORDER BY m.sequence LIMIT 1`).get(now);
-      const ordinary = `SELECT sequence FROM messages WHERE batch_id IS NULL AND handled_at IS NULL AND source <> ? AND notify = 1
-        AND priority = 'immediate' AND ready_at <= ?
-        ORDER BY sequence LIMIT 20`;
-      if (question || this.db.prepare(ordinary).get(debugSource, now)) {
+      const question = this.db.prepare(`SELECT m.sequence ${readyJoin} WHERE ${readyWhere} AND m.source = ?
+        ORDER BY m.sequence LIMIT 1`).get(now, now, debugSource);
+      const ordinary = `SELECT m.sequence ${readyJoin} WHERE ${readyWhere} AND m.source <> ?
+        ORDER BY m.sequence LIMIT 20`;
+      if (question || this.db.prepare(ordinary).get(now, now, debugSource)) {
         this.db.prepare('INSERT INTO batches (id, binding) VALUES (?, 1)').run(id);
         if (question) this.db.prepare('UPDATE messages SET batch_id = ? WHERE sequence = ?').run(id, question.sequence);
-        else this.db.prepare(`UPDATE messages SET batch_id = ? WHERE sequence IN (${ordinary})`).run(id, debugSource, now);
+        else this.db.prepare(`UPDATE messages SET batch_id = ? WHERE sequence IN (SELECT m.sequence ${readyJoin}
+          WHERE ${readyWhere} AND m.source <> ? ORDER BY m.sequence LIMIT 20)`).run(id, now, now, debugSource);
       } else if (allowLow && (lowDueAt(this.db, this.lowIntervalMs) ?? Infinity) <= now) {
         this.db.prepare("INSERT INTO batches (id, binding, priority) VALUES (?, 1, 'low')").run(id);
         this.db.prepare(`UPDATE messages SET batch_id = ? WHERE ${queuedLow} AND ready_at <= ?`).run(id, now);
@@ -426,24 +439,41 @@ export class Inbox {
   }
 
   status() {
+    const now = Date.now();
     const row = this.db.prepare(`
       SELECT (SELECT COUNT(*) FROM messages) AS messages,
         (SELECT COUNT(*) FROM messages WHERE batch_id IS NULL AND handled_at IS NULL AND notify = 1 AND source <> ?) +
         (SELECT COUNT(*) FROM debug_requests d JOIN messages m ON m.sequence = d.sequence
-          WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL) AS queued
-    `).get(debugSource, Date.now());
-    const active = this.db.prepare(`SELECT b.id, s.session_id AS sessionId, b.accepted_at AS acceptedAt,
-      (SELECT COUNT(*) FROM messages WHERE batch_id = b.id) AS count
+          WHERE m.batch_id IS NULL AND d.expires_at > ? AND d.answer IS NULL) AS queued,
+        (SELECT COUNT(*) FROM messages WHERE ${queuedLow}) AS lowQueued
+    `).get(debugSource, now);
+    const ready = this.db.prepare(`SELECT COUNT(*) AS count, MIN(${readyAtExpression}) AS oldestReadyAt
+      ${readyJoin} WHERE ${readyWhere}`).get(now, now);
+    const immediateReadyCount = Number(ready?.count ?? 0);
+    const oldestReadyAt = typeof ready?.oldestReadyAt === 'number' ? ready.oldestReadyAt : null;
+    const oldestReadyAgeMs = oldestReadyAt === null ? null : Math.max(0, now - oldestReadyAt);
+    const activeRow = this.db.prepare(`SELECT b.id, s.session_id AS sessionId, b.accepted_at AS acceptedAt,
+      b.priority, (SELECT COUNT(*) FROM messages WHERE batch_id = b.id) AS count
       FROM batches b JOIN binding s ON s.slot = b.binding WHERE b.finished_at IS NULL`).get();
-    const now = Date.now();
+    let active: null | Record<string, unknown> = null;
+    if (activeRow) {
+      const id = String(activeRow.id);
+      const stats = this.batchStats(id);
+      active = {
+        id, sessionId: String(activeRow.sessionId), acceptedAt: activeRow.acceptedAt,
+        count: Number(activeRow.count), priority: String(activeRow.priority ?? 'immediate'),
+        kind: stats.kind, oldestReceivedAt: stats.oldestReceivedAt, oldestReadyAt: stats.oldestReadyAt,
+        queuedMs: stats.queuedMs,
+        waitingMs: stats.acceptedAt === null && stats.oldestReceivedAt !== null ? Math.max(0, now - stats.oldestReceivedAt) : null,
+      };
+    }
     const nextLowAt = lowDueAt(this.db, this.lowIntervalMs);
-    const immediateReady = !!this.db.prepare(`SELECT 1 FROM messages m LEFT JOIN debug_requests d ON d.sequence = m.sequence
-      WHERE m.batch_id IS NULL AND m.handled_at IS NULL AND m.notify = 1 AND m.priority = 'immediate' AND m.ready_at <= ?
-        AND (d.request_id IS NULL OR (d.expires_at > ? AND d.answer IS NULL)) LIMIT 1`).get(now, now);
+    const immediateReady = immediateReadyCount > 0;
     const binding = this.db.prepare('SELECT session_id, host, native_id, session_path FROM binding WHERE slot = 1').get();
     return {
       messages: Number(row?.messages),
       queued: Number(row?.queued),
+      lowQueued: Number(row?.lowQueued ?? 0),
       binding: binding ? { key: String(binding.session_id), host: String(binding.host ?? this.binding.host),
         nativeId: typeof binding.native_id === 'string' ? binding.native_id : this.binding.nativeId ?? null,
         path: typeof binding.session_path === 'string' ? binding.session_path : null } : null,
@@ -454,9 +484,46 @@ export class Inbox {
         model_review AS evidence, (SELECT COUNT(*) FROM messages m WHERE m.batch_id = b.id AND m.handled_at IS NULL) AS outstanding
         FROM batches b WHERE b.outcome = 'model-review' ORDER BY b.rowid DESC LIMIT 20`).all()
         .map(row => ({ ...row, evidence: JSON.parse(String(row.evidence)) })),
-      immediateReady, nextLowAt, lowPriorityIntervalMs: this.lowIntervalMs,
-      active: active ?? null,
+      immediateReady, immediateReadyCount, oldestReadyAt, oldestReadyAgeMs,
+      nextLowAt, lowPriorityIntervalMs: this.lowIntervalMs,
+      active,
     };
+  }
+
+  batchStats(id: string) {
+    const row = this.db.prepare('SELECT id, accepted_at, finished_at, priority, outcome FROM batches WHERE id = ?').get(id);
+    if (!row) throw new Error('Unknown batch');
+    const sources = this.db.prepare('SELECT DISTINCT source FROM messages WHERE batch_id = ? LIMIT 200')
+      .all(id).map(item => String(item.source));
+    const times = this.db.prepare(`SELECT MIN(received_at) AS oldestReceivedAt, MIN(${readyAtExpression}) AS oldestReadyAt,
+      COUNT(*) AS count FROM messages m WHERE m.batch_id = ?`).get(id);
+    const acceptedAt = typeof row.accepted_at === 'string' ? Date.parse(row.accepted_at) : null;
+    const finishedAt = typeof row.finished_at === 'string' ? Date.parse(row.finished_at) : null;
+    const oldestReceivedAt = typeof times?.oldestReceivedAt === 'number' && times.oldestReceivedAt > 0 ? times.oldestReceivedAt : null;
+    const oldestReadyAt = typeof times?.oldestReadyAt === 'number' && times.oldestReadyAt > 0 ? times.oldestReadyAt : null;
+    return {
+      id: String(row.id),
+      acceptedAt: acceptedAt !== null && Number.isFinite(acceptedAt) ? acceptedAt : null,
+      finishedAt: finishedAt !== null && Number.isFinite(finishedAt) ? finishedAt : null,
+      priority: row.priority === 'low' ? 'low' as const : 'immediate' as const,
+      kind: batchKindFrom(sources),
+      count: Number(times?.count ?? 0),
+      oldestReceivedAt,
+      oldestReadyAt,
+      queuedMs: acceptedAt !== null && Number.isFinite(acceptedAt) && oldestReceivedAt !== null ?
+        Math.max(0, acceptedAt - oldestReceivedAt) : null,
+      outcome: typeof row.outcome === 'string' ? row.outcome : null,
+    };
+  }
+
+  firstSendFor(operations: string[]): number | null {
+    if (!operations.length) return null;
+    const selected = [...new Set(operations)].filter(operation => /^[a-zA-Z0-9_.:-]{1,100}$/.test(operation)).slice(0, 256);
+    if (!selected.length) return null;
+    const row = this.db.prepare(`SELECT MIN(COALESCE(attempted_at, finished_at)) AS at FROM qq_outbound
+      WHERE status IN ('SENT', 'APPLIED', 'RECALLED', 'UNKNOWN')
+        AND operation IN (SELECT value FROM json_each(?))`).get(JSON.stringify(selected));
+    return typeof row?.at === 'number' && Number.isFinite(row.at) ? row.at : null;
   }
 
   private message(row: Record<string, unknown>): SourceEvent {

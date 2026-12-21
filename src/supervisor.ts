@@ -11,7 +11,7 @@ import { WorkerProcess } from './child.js';
 import { requestPattern, validateCommand, type Command, type Reply } from './control.js';
 import { DshRuntime, type DshOptions, type DshReport } from './dsh.js';
 import { DshOperations } from './dsh-operations.js';
-import { PiOperations, PiRuntime, type PiOptions, type PiReport } from './pi.js';
+import { PiOperations, PiRuntime, type PiCancelRequestFile, type PiOptions, type PiReport } from './pi.js';
 import type { Batch, Inbox, Outbound, SourceEvent } from './inbox.js';
 import { defaultLowPriorityMs } from './inbox-schedule.js';
 import type { BoardMessage } from './message-board.js';
@@ -19,15 +19,21 @@ import { readOneBotAccounts, type OneBot, type OneBotConfig, type QqTarget, type
 import { describeOneBot, patchOneBot } from './onebot-reload.js';
 import { lock, privateDirectory, writeJson } from './local.js';
 import {
-  configFields, dshLaunchSettings, inboxSettings, readConfig, saveConfig,
+  configFields, defaultInboxSettings, dshLaunchSettings, inboxSettings, readConfig, saveConfig,
   type ConfigRequest, type ConfigScope, type DshLaunchSettings, type InboxSettings, type SavedConfig,
 } from './runtime-config.js';
+import {
+  cancelConfirmTimeoutMs, cancelRecoveryDue, evaluateStall, formatRecoveryHint, isProgressSilencePhase,
+  recentBatchLimit, type BatchSummary, type ConditionalCancelRequest, type PendingRecovery,
+  type PiProgressSnapshot, type ResponsivenessStatus, type StallMode,
+} from './responsiveness.js';
 import { readMaintenance, type Maintenance } from './upgrade.js';
 import { version } from './version.js';
 import { Plugins } from './plugins.js';
 import { pluginPublication, type PluginSpec } from './plugin-api.js';
 import { qqToolCommand } from './mcp.js';
 import { RuntimeMetrics } from './runtime-metrics.js';
+import { observePiTerminal } from './pi-model-recovery.js';
 import { ModelHealth, modelKey, modelRecoveryProtocol, sameSelection } from './model-recovery.js';
 import type { ModelSelection } from './dsh-model.js';
 import { roles, type Role } from './worker.js';
@@ -119,7 +125,8 @@ class Supervisor {
       this.sourceStartup = this.onebotConfig ? readOneBotAccounts(this.onebotConfig) : [];
       this.dshOperations?.recoverInterrupted();
       this.piOperations?.recoverInterrupted();
-      if (this.dshOptions) this.modelHealth = new ModelHealth(this.dir, this.dshOptions.sessionId);
+      if (this.pi) this.modelHealth = new ModelHealth(this.dir, this.pi.bindingKey);
+      else if (this.dshOptions) this.modelHealth = new ModelHealth(this.dir, this.dshOptions.sessionId);
       const launch = readConfig<DshLaunchSettings | null>(this.dir, 'dsh')?.settings;
       if (launch) this.dsh?.setLaunchSettings(launch);
       process.once('SIGTERM', stop);
@@ -157,6 +164,7 @@ class Supervisor {
           if (!this.stopping && (this.dsh || this.pi)) await this.syncMemoryContext();
           const inbox = this.workers.get('inbox');
           this.inboxStatus = inbox?.ready ? await inbox.call<ReturnType<Inbox['status']>>('status') : null;
+          if (!this.stopping) this.monitorPiStall();
           const lowDue = this.inboxStatus?.nextLowAt;
           if (this.inboxStatus?.immediateReady || (typeof lowDue === 'number' && lowDue <= Date.now() &&
               (!this.dsh && !this.pi || this.agentBusy() === false))) this.needsOffer = true;
@@ -450,6 +458,64 @@ class Supervisor {
     this.needsOffer = true;
   }
 
+  private async recoverPiModel(pi: PiRuntime, inbox: WorkerProcess, batch: Batch | null,
+    terminal?: Record<string, unknown>): Promise<boolean> {
+    const health = this.modelHealth!;
+    if (batch && terminal) observePiTerminal(health, batch, terminal);
+    const incident = health.incident;
+    if (!incident || incident.phase === 'recovered') return false;
+    const report = pi.report();
+    const current = report?.model?.next;
+    if (this.maintenance || this.modelSwitch || !current || !report?.ready || !report.idle || !report.modelRecovery) return true;
+    if (batch && terminal && (terminal.safeToRetry !== true || batch.recovery || batch.debug ||
+        !Array.isArray(terminal.tools) || terminal.tools.length)) {
+      await inbox.call('model-review', { id: batch.id, turn: incident.turn, reason: incident.failure.kind,
+        tools: terminal.tools });
+      this.finishPiBatch(pi, batch);
+      return true;
+    }
+    if (incident.phase === 'paused' && !incident.resumeRequested) return true;
+    if (incident.resumeRequested || (incident.candidate && sameSelection(current, incident.candidate))) {
+      if (batch && batch.id === incident.batchId && !batch.recovery) {
+        if (!await inbox.call<boolean>('prepare-model-recovery', { id: batch.id, incident: incident.id })) return true;
+        pi.clearBatchFiles(batch);
+        pi.clearOffer();
+        this.piBatch = await inbox.call<Batch | null>('active');
+      }
+      incident.phase = 'recovered';
+      delete incident.resumeRequested;
+      health.applied(current);
+      this.needsOffer = true;
+      return true;
+    }
+    if (incident.candidateConfirmed) {
+      incident.phase = 'paused';
+      incident.controlError = 'selection-changed';
+      health.save();
+      return true;
+    }
+    const candidate = health.policy.enabled && !health.policy.pinned && (incident.candidate ?? health.candidate('pi'));
+    if (!candidate || !sameSelection(current, incident.failed)) {
+      incident.phase = 'paused';
+      health.save();
+      return true;
+    }
+    incident.phase = 'switching';
+    incident.candidate = candidate;
+    if (!incident.tried.includes(modelKey(candidate))) incident.tried.push(modelKey(candidate));
+    health.save();
+    this.modelSwitch = pi.modelCommand({ action: 'fallback', selection: candidate, expected: current })
+      .then(value => {
+        if (!sameSelection((value as { next?: ModelSelection }).next, candidate)) throw new Error('Unconfirmed Pi model');
+        incident.candidateConfirmed = true;
+      }).catch(() => {
+        incident.controlError = 'unavailable';
+        delete incident.candidate;
+      }).finally(() => { this.modelSwitch = undefined; health.save(); })
+      .catch(error => { this.lastError = describe(error); });
+    return true;
+  }
+
   private async dispatchPi(pi: PiRuntime): Promise<void> {
     const inbox = this.workers.get('inbox');
     if (!inbox?.ready) return;
@@ -466,6 +532,24 @@ class Supervisor {
       }
       return;
     }
+    const health = this.modelHealth!;
+    const current = report?.model?.next;
+    if (report?.ready && current && !this.modelSwitch) {
+      if (!health.preferred) health.select(current, current);
+      else if (!sameSelection(health.current, current)) health.applied(current);
+      if (report.idle && report.model?.pending && !this.maintenance && !this.piOperations?.active()) {
+        this.modelSwitch = pi.modelCommand({ action: 'activate', expected: current })
+          .then(value => {
+            const next = (value as { next: ModelSelection }).next;
+            health.select(next, next);
+          }).catch(error => { this.lastError = describe(error); }).finally(() => { this.modelSwitch = undefined; });
+        return;
+      }
+    }
+    if (this.modelSwitch) return;
+    // Pair the committed recovery round with its original incident across restarts.
+    if ((!batch || (batch.recovery && batch.recoveryOwner === health.incident?.id)) &&
+        await this.recoverPiModel(pi, inbox, batch)) return;
     if (batch) {
       const evidence = pi.evidence(batch);
       if (evidence.present && !evidence.onBranch) {
@@ -485,7 +569,12 @@ class Supervisor {
         }
         if (!this.current) this.current = { id: batch.id, generation: report?.generation ?? 'pi' };
         if (persisted) {
-          await this.finishRecordedBatch(inbox, batch.id, this.piOutcome(persisted.outcome));
+          if (await this.recoverPiModel(pi, inbox, batch, persisted)) return;
+          await this.finishRecordedBatch(inbox, batch.id, this.piOutcome(persisted.outcome), {
+            progress: pi.report()?.progress ?? null,
+            tools: Array.isArray(persisted.tools) ? persisted.tools : [],
+            recovery: batch.recovery ?? 0,
+          });
           this.finishPiBatch(pi, batch);
           return;
         }
@@ -497,6 +586,7 @@ class Supervisor {
             outcome, aborted: data.aborted === true,
             customEntryId: evidence.customEntry.entry.id ?? null,
             terminalEntryId: evidence.terminal.entry.id ?? null,
+            attempts: data.attempts, settledAt: data.settledAt, safeToRetry: data.safeToRetry === true,
             terminalLine: evidence.terminal.line,
             branchLeafId: evidence.leafId ?? null,
             turns: typeof data.turns === 'number' ? data.turns : null,
@@ -505,7 +595,12 @@ class Supervisor {
             hostGeneration: typeof data.hostGeneration === 'string' ? data.hostGeneration : null,
             recordedAt: Date.now(),
           });
-          await this.finishRecordedBatch(inbox, batch.id, outcome);
+          if (await this.recoverPiModel(pi, inbox, batch, data)) return;
+          await this.finishRecordedBatch(inbox, batch.id, outcome, {
+            progress: pi.report()?.progress ?? null,
+            tools: Array.isArray(data.tools) ? data.tools : [],
+            recovery: batch.recovery ?? 0,
+          });
           this.finishPiBatch(pi, batch);
           return;
         }
@@ -573,8 +668,9 @@ class Supervisor {
       if (!report?.ready || report.busy) return;
       if (this.piOperations?.active() || this.maintenance) return;
       if (pi.deliveryStatus(report).state !== 'active') return;
-      // Only an unaccepted batch without a session entry or injection marker can be re-offered.
-      if (batch.acceptedAt) {
+      // Round one inherits acceptance. Only its committed recovery owner authorizes a new injection.
+      if (batch.acceptedAt && !(batch.recovery === 1 && batch.recoveryOwner &&
+          batch.recoveryOwner === health.incident?.id && health.incident.phase === 'recovered')) {
         this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', { reason: 'accepted-entry-missing' });
         return;
       }
@@ -603,9 +699,268 @@ class Supervisor {
     this.metrics.record(batch.low ? 'lowQueue' : 'queue', queued);
   }
 
-  private async finishRecordedBatch(inbox: WorkerProcess, id: string, outcome: string) {
+  private async finishRecordedBatch(inbox: WorkerProcess, id: string, outcome: string,
+    details?: { progress?: PiProgressSnapshot | null; tools?: unknown[]; recovery?: number }) {
     const elapsed = await inbox.call<number | null>('finish', { id, outcome });
     this.metrics.record('turn', elapsed);
+    try {
+      const stats = await inbox.call<{
+        kind: 'qq' | 'debug' | 'system'; priority: 'immediate' | 'low'; acceptedAt: number | null;
+        finishedAt: number | null; queuedMs: number | null; outcome: string | null;
+      }>('batch-stats', id);
+      const operations = Array.isArray(details?.tools) ? details!.tools.flatMap(item => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+        const operation = (item as { operation?: unknown }).operation;
+        return typeof operation === 'string' ? [operation] : [];
+      }) : [];
+      const firstSendAt = operations.length ?
+        await inbox.call<number | null>('first-send', operations) : null;
+      const progress = details?.progress && details.progress.batchId === id ? details.progress : null;
+      const summary: BatchSummary = {
+        id, kind: stats.kind, priority: stats.priority, acceptedAt: stats.acceptedAt,
+        finishedAt: stats.finishedAt ?? Date.now(), queuedMs: stats.queuedMs, turnMs: elapsed,
+        maxSilenceMs: progress?.maxSilenceMs ?? null, tools: progress?.tools ?? [],
+        outcome: /^[a-z][a-z0-9-]{0,39}$/.test(outcome) ? outcome : 'unknown',
+        firstSendMs: firstSendAt !== null && stats.acceptedAt !== null ?
+          Math.max(0, firstSendAt - stats.acceptedAt) : null,
+        ...(details?.recovery ? { recovery: details.recovery } : {}),
+      };
+      this.metrics.recordBatch(summary);
+    } catch (error) {
+      this.lastError = describe(error);
+    }
+  }
+
+  private piProgressForBatch(pi: PiRuntime, batch: Batch | null,
+    now = Date.now()): ResponsivenessStatus['agent'] {
+    const report = pi.report(now);
+    if (!report || !report.ready) {
+      return { status: 'unknown', reason: report?.progressStatus === 'stale' ? 'stale-bridge' : 'bridge-disconnected' };
+    }
+    if (report.progressStatus !== 'available' || !report.progress) {
+      return { status: 'unknown', reason: report.progressStatus === 'unsupported' ? 'unsupported-bridge' :
+        report.progressStatus ?? 'no-progress-events' };
+    }
+    const progress = report.progress;
+    if (!batch || progress.batchId !== batch.id || progress.recovery !== (batch.recovery ?? 0)) {
+      return { status: 'unknown', reason: batch ? 'batch-mismatch' : 'no-active-batch' };
+    }
+    const silenceMs = isProgressSilencePhase(progress.phase) ? Math.max(0, now - progress.lastProgressAt) : 0;
+    return {
+      status: 'available', batchId: progress.batchId, recovery: progress.recovery, phase: progress.phase,
+      progressSeq: progress.progressSeq, startedAt: progress.startedAt, lastProgressAt: progress.lastProgressAt,
+      firstDeltaAt: progress.firstDeltaAt, lastDeltaAt: progress.lastDeltaAt,
+      lastToolStartedAt: progress.lastToolStartedAt, lastToolEndedAt: progress.lastToolEndedAt, retryAt: progress.retryAt,
+      activeTools: progress.activeTools, toolNames: progress.activeToolNames, tools: progress.tools,
+      silenceMs, maxSilenceMs: progress.maxSilenceMs, progressAgeMs: report.heartbeatAgeMs ?? null,
+      endedAt: progress.endedAt,
+    };
+  }
+
+  private monitorPiStall(now = Date.now()): void {
+    const pi = this.pi;
+    const batch = this.piBatch;
+    if (!pi || !batch) return;
+    let marker: PiCancelRequestFile | undefined;
+    try { marker = pi.readCancelRequest(batch); }
+    catch (error) { this.lastError = describe(error); return; }
+    if (marker) {
+      if (marker.state === 'REQUESTED') {
+        const result = pi.readCancelResult(marker.requestId);
+        if (result) {
+          pi.clearCancelResult(marker.requestId);
+          if (result.accepted) {
+            marker.state = 'ACCEPTED';
+            marker.acceptedAt = result.at;
+            delete marker.rejectedAt;
+            delete marker.reason;
+          } else {
+            marker.state = 'REJECTED';
+            marker.rejectedAt = result.at;
+            marker.reason = result.reason ?? 'rejected';
+          }
+          pi.writeCancelRequest(batch, marker);
+        } else if (now - marker.requestedAt >= cancelConfirmTimeoutMs) {
+          marker.state = 'PENDING_RECOVERY';
+          marker.reason = 'cancel-result-missing';
+          pi.writeCancelRequest(batch, marker);
+          this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', {
+            reason: 'cancel-result-missing', cancelRequestId: marker.requestId,
+            requestedAt: marker.requestedAt, progressSeq: marker.progressSeq,
+          });
+          return;
+        }
+      }
+      if (marker.state === 'ACCEPTED' && cancelRecoveryDue(marker.acceptedAt, now)) {
+        marker.state = 'PENDING_RECOVERY';
+        marker.reason = 'cancel-terminal-missing';
+        pi.writeCancelRequest(batch, marker);
+        this.pausePi(pi, batch, 'TERMINAL_UNKNOWN', {
+          reason: 'cancel-terminal-missing', cancelRequestId: marker.requestId,
+          requestedAt: marker.requestedAt, acceptedAt: marker.acceptedAt ?? null,
+          progressSeq: marker.progressSeq,
+        });
+      }
+      return;
+    }
+    if (this.maintenance || this.piOperations?.active() || this.reviewingPi) return;
+    const policy = this.effectiveInboxSettings();
+    if (policy.stallMode !== 'cancel') return;
+    const agent = this.piProgressForBatch(pi, batch, now);
+    if (agent.status !== 'available') return;
+    const report = pi.report(now);
+    if (!report?.ready || report.busy !== true || !report.generation ||
+        !report.extensionGeneration || !report.connectionId) return;
+    if (pi.deliveryStatus(report).state !== 'active') return;
+    if (report.capabilities?.progress !== 1 || report.capabilities?.cancel !== 'conditional') return;
+    const progress = report.progress;
+    if (!progress || progress.batchId !== batch.id || progress.recovery !== (batch.recovery ?? 0)) return;
+    const evaluation = evaluateStall({
+      now, mode: policy.stallMode, waitSeconds: policy.stallWaitSeconds, silenceSeconds: policy.stallSilenceSeconds,
+      immediateReadyCount: this.inboxStatus?.immediateReadyCount ?? 0,
+      oldestReadyAgeMs: this.inboxStatus?.oldestReadyAgeMs ?? null,
+      progressKnown: true, phase: progress.phase, activeTools: progress.activeTools,
+      silenceMs: agent.silenceMs ?? null, requested: false,
+    });
+    if (!evaluation.eligible) return;
+    const request: ConditionalCancelRequest = {
+      id: randomUUID(), hostGeneration: report.generation,
+      extensionGeneration: report.extensionGeneration, connectionId: report.connectionId,
+      batchId: batch.id, recovery: batch.recovery ?? 0, progressSeq: progress.progressSeq,
+    };
+    const file: PiCancelRequestFile = {
+      protocol: 1, host: 'pi', batchId: batch.id, recovery: batch.recovery ?? 0,
+      requestId: request.id, hostGeneration: request.hostGeneration,
+      extensionGeneration: request.extensionGeneration, connectionId: request.connectionId,
+      progressSeq: request.progressSeq, state: 'REQUESTED', requestedAt: now,
+    };
+    try {
+      pi.writeCancelRequest(batch, file);
+      pi.conditionalCancel(request);
+    } catch (error) {
+      file.state = 'REJECTED';
+      file.rejectedAt = Date.now();
+      file.reason = 'send-failed';
+      try { pi.writeCancelRequest(batch, file); } catch { /* Best effort. */ }
+      this.lastError = describe(error);
+    }
+  }
+
+  private responsivenessStatus(now = Date.now()): ResponsivenessStatus {
+    const policy = this.effectiveInboxSettings();
+    const inbox = this.inboxStatus;
+    const active = inbox?.active as null | {
+      id: string; acceptedAt: string | null; count: number; priority?: string; kind?: 'qq' | 'debug' | 'system';
+      oldestReceivedAt?: number | null; oldestReadyAt?: number | null; queuedMs?: number | null; waitingMs?: number | null;
+    };
+    let activeBatch: ResponsivenessStatus['activeBatch'] = null;
+    if (active) {
+      const acceptedMs = typeof active.acceptedAt === 'string' ? Date.parse(active.acceptedAt) : NaN;
+      activeBatch = {
+        id: active.id, recovery: this.piBatch?.id === active.id ? this.piBatch.recovery ?? 0 : 0,
+        kind: active.kind ?? (active.priority === 'low' ? 'qq' : 'system'),
+        priority: active.priority === 'low' ? 'low' : 'immediate',
+        acceptedAt: active.acceptedAt, queuedMs: active.queuedMs ?? null,
+        waitingMs: active.waitingMs ?? null, oldestReceivedAt: active.oldestReceivedAt ?? null,
+        oldestReadyAt: active.oldestReadyAt ?? null,
+        elapsedMs: Number.isFinite(acceptedMs) ? Math.max(0, now - acceptedMs) : null,
+      };
+    }
+    const agent: ResponsivenessStatus['agent'] = this.pi ?
+      this.piProgressForBatch(this.pi, this.piBatch, now) : { status: 'unknown', reason: 'host-not-supported' };
+    let marker: PiCancelRequestFile | undefined;
+    if (this.pi && this.piBatch) {
+      try { marker = this.pi.readCancelRequest(this.piBatch); }
+      catch (error) { this.lastError = describe(error); }
+    }
+    let pause;
+    if (this.pi) {
+      try { pause = this.pi.readPause(); }
+      catch (error) { this.lastError = describe(error); }
+    }
+    const evaluation = evaluateStall({
+      now, mode: policy.stallMode, waitSeconds: policy.stallWaitSeconds, silenceSeconds: policy.stallSilenceSeconds,
+      immediateReadyCount: inbox?.immediateReadyCount ?? 0, oldestReadyAgeMs: inbox?.oldestReadyAgeMs ?? null,
+      progressKnown: agent.status === 'available', phase: agent.phase ?? null,
+      activeTools: agent.activeTools ?? 0, silenceMs: agent.silenceMs ?? null, requested: !!marker,
+    });
+    let recovery: ResponsivenessStatus['recovery'] = null;
+    const pauseReason = pause && pause.evidence && typeof (pause.evidence as { reason?: unknown }).reason === 'string' ?
+      String((pause.evidence as { reason?: unknown }).reason) : undefined;
+    if (pause && (marker?.state === 'PENDING_RECOVERY' || marker?.state === 'ACCEPTED' ||
+        marker?.state === 'REQUESTED' || (pauseReason && pauseReason.includes('cancel')))) {
+      recovery = {
+        pending: true, batchId: pause.batchId, recovery: pause.recovery,
+        requestedAt: marker?.requestedAt ?? pause.at, acceptedAt: marker?.acceptedAt ?? null,
+        reason: pauseReason ?? pause.reason,
+        hint: formatRecoveryHint(pause.batchId, pause.recovery, pause.generation),
+      };
+    }
+    let level: ResponsivenessStatus['alert']['level'] = 'none';
+    let reason: string | undefined;
+    let since: number | null | undefined;
+    if (recovery) {
+      level = 'pending-recovery'; reason = recovery.reason; since = recovery.acceptedAt ?? recovery.requestedAt;
+    } else if (marker?.state === 'REJECTED') {
+      level = 'cancel-rejected'; reason = marker.reason; since = marker.rejectedAt ?? marker.requestedAt;
+    } else if (marker && (marker.state === 'REQUESTED' || marker.state === 'ACCEPTED' || marker.state === 'PENDING_RECOVERY')) {
+      level = 'cancel-requested'; reason = marker.state === 'ACCEPTED' ? 'awaiting-terminal' : 'requested';
+      since = marker.acceptedAt ?? marker.requestedAt;
+    } else if (evaluation.alert) {
+      level = 'warn'; reason = evaluation.reason;
+    }
+    return {
+      policy: { mode: policy.stallMode as StallMode, waitSeconds: policy.stallWaitSeconds, silenceSeconds: policy.stallSilenceSeconds },
+      inbox: {
+        immediateReady: (inbox?.immediateReadyCount ?? 0) > 0,
+        immediateReadyCount: inbox?.immediateReadyCount ?? 0,
+        oldestReadyAt: inbox?.oldestReadyAt ?? null, oldestReadyAgeMs: inbox?.oldestReadyAgeMs ?? null,
+        lowQueued: inbox?.lowQueued ?? 0, queued: inbox?.queued ?? 0,
+      },
+      activeBatch, agent,
+      alert: {
+        level, ...(reason ? { reason } : {}), waitExceeded: evaluation.waitExceeded,
+        silenceExceeded: evaluation.silenceExceeded, mode: policy.stallMode as StallMode,
+        requested: !!marker, ...(since !== undefined ? { since } : {}),
+      },
+      recovery,
+      recentBatches: this.metrics.recentBatches(recentBatchLimit),
+    };
+  }
+
+  private piDeliveryStatus() {
+    const pi = this.pi!;
+    const base = pi.deliveryStatus();
+    const incident = this.modelHealth?.incident;
+    if (base.state === 'active' && incident && incident.phase !== 'recovered') {
+      return { ...base, state: 'paused' as const, reason: 'model-recovery', incident };
+    }
+    let marker: PiCancelRequestFile | undefined;
+    let pause;
+    try {
+      marker = this.piBatch ? pi.readCancelRequest(this.piBatch) : undefined;
+      pause = pi.readPause();
+    } catch { /* Status reports the base pause state. */ }
+    const pauseReason = pause && pause.evidence && typeof (pause.evidence as { reason?: unknown }).reason === 'string' ?
+      String((pause.evidence as { reason?: unknown }).reason) : undefined;
+    const pending = marker && (marker.state === 'ACCEPTED' || marker.state === 'PENDING_RECOVERY' || marker.state === 'REQUESTED') &&
+      (pause || marker.state === 'PENDING_RECOVERY' ||
+        (marker.state === 'ACCEPTED' && cancelRecoveryDue(marker.acceptedAt, Date.now())) ||
+        (marker.state === 'REQUESTED' && Date.now() - marker.requestedAt >= cancelConfirmTimeoutMs));
+    if (!pending && !(pause && pauseReason && pauseReason.includes('cancel'))) return base;
+    const batchId = pause?.batchId ?? marker?.batchId ?? this.piBatch?.id;
+    const recoveryRound = pause?.recovery ?? marker?.recovery ?? this.piBatch?.recovery ?? 0;
+    if (!batchId) return base;
+    const reason = pauseReason ?? marker?.reason ?? (marker?.state === 'ACCEPTED' ? 'awaiting-terminal' : 'cancel-requested');
+    return {
+      ...base,
+      pendingRecovery: {
+        batchId, recovery: recoveryRound,
+        requestedAt: marker?.requestedAt ?? pause?.at ?? Date.now(),
+        acceptedAt: marker?.acceptedAt ?? null, reason,
+        hint: formatRecoveryHint(batchId, recoveryRound, pause?.generation ?? marker?.hostGeneration),
+      },
+    };
   }
 
   private async ingest(event: SourceEvent, inbox = this.worker('inbox')) {
@@ -623,11 +978,21 @@ class Supervisor {
       case 'runtime-config': return this.configure(command[1]);
       case 'model-recovery': {
         const health = this.modelHealth;
-        if (this.pi) throw new Error('Model health failover is DSH-specific and unavailable with the Pi host; Pi retries natively');
-        if (!health) throw new Error('DSH Web is not configured');
+        if (!health) throw new Error('No managed Agent host is configured');
         const request = command[1];
-        if (request.action === 'policy') health.updatePolicy(request.patch);
-        if (request.action === 'resume') {
+        if (request.action === 'policy') {
+          if (this.pi && (request.patch.retries !== undefined || request.patch.retryMs !== undefined)) {
+            throw new Error('Configure native Pi retry limits in Pi settings.json');
+          }
+          health.updatePolicy(request.patch);
+        }
+        if (request.action === 'resume' && this.pi) {
+          const report = this.pi.report();
+          if (!report?.ready || !report.idle || !report.model?.next || !report.modelRecovery || this.maintenance ||
+              this.modelSwitch || this.pi.deliveryStatus().state !== 'active') throw new Error('Pi is not ready to resume');
+          health.resume(report.model.next, 'pi');
+          this.needsOffer = true;
+        } else if (request.action === 'resume') {
           const report = this.dsh?.report();
           if (!report?.ready || !report.model?.next || !report.modelRecovery || this.maintenance ||
               this.dsh?.deliveryStatus(report).state !== 'active') throw new Error('The DSH session is not ready to resume');
@@ -642,7 +1007,11 @@ class Supervisor {
           if (request.action === 'set' || request.action === 'restore') {
             if (this.piOperations?.active()) throw new Error('A Pi restart is in progress');
           }
-          return await this.pi.modelCommand(request as unknown as Record<string, unknown>);
+          if (this.modelSwitch || this.maintenance) throw new Error('A model switch or maintenance is in progress');
+          const result = await this.pi.modelCommand(request as unknown as Record<string, unknown>);
+          const receipt = result as { saved?: boolean; desired?: ModelSelection; next?: ModelSelection };
+          if (receipt.saved && receipt.desired) this.modelHealth?.select(receipt.desired, receipt.next);
+          return result;
         }
         if (!this.dsh) throw new Error('DSH Web is not configured');
         if (readMaintenance(this.dir)) throw new Error('Another maintenance operation is in progress');
@@ -748,7 +1117,7 @@ class Supervisor {
         return this.worker('inbox').call('quote', command.slice(1));
       case 'inbox-delivery':
         if (this.pi) {
-          if (command[1] === 'status') return this.pi.deliveryStatus();
+          if (command[1] === 'status') return this.piDeliveryStatus();
           if (this.reviewingPi) throw new Error('A Pi review is already in progress');
           const pause = this.pi.validateReview(command[2]);
           this.reviewingPi = true;
@@ -759,7 +1128,9 @@ class Supervisor {
               throw new Error('Inbox batch changed during Pi review');
             }
             if (!active.acceptedAt) await this.acceptBatch(inbox, active);
-            await this.finishRecordedBatch(inbox, active.id, 'reviewed');
+            await this.finishRecordedBatch(inbox, active.id, 'reviewed', {
+              progress: this.pi.report()?.progress ?? null, tools: [], recovery: active.recovery ?? 0,
+            });
             this.finishPiBatch(this.pi, active);
             this.pi.clearPause();
             return { state: 'active', host: 'pi', resumedBatch: active.id,
@@ -922,9 +1293,21 @@ class Supervisor {
     }
   }
 
+  private effectiveInboxSettings(): InboxSettings {
+    const saved = this.inboxConfig?.settings;
+    const baselineLow = this.lowIntervalMs === null ? null : Math.round(this.lowIntervalMs / 1000);
+    return {
+      lowPriorityIntervalSeconds: saved?.lowPriorityIntervalSeconds !== undefined ?
+        saved.lowPriorityIntervalSeconds : baselineLow,
+      stallMode: saved?.stallMode ?? defaultInboxSettings.stallMode,
+      stallWaitSeconds: saved?.stallWaitSeconds ?? defaultInboxSettings.stallWaitSeconds,
+      stallSilenceSeconds: saved?.stallSilenceSeconds ?? defaultInboxSettings.stallSilenceSeconds,
+    };
+  }
+
   private get effectiveLowInterval(): number | null {
-    const settings = this.inboxConfig?.settings;
-    return settings ? (settings.lowPriorityIntervalSeconds === null ? null : settings.lowPriorityIntervalSeconds * 1000) : this.lowIntervalMs;
+    const seconds = this.effectiveInboxSettings().lowPriorityIntervalSeconds;
+    return seconds === null ? null : seconds * 1000;
   }
 
   private get effectiveSources(): OneBotConfig[] { return this.sourceConfig?.settings ?? this.sourceStartup; }
@@ -950,7 +1333,7 @@ class Supervisor {
     const revision = current?.revision ?? 'startup';
     const snapshot = (applying: boolean) => inbox ? {
       scope, revision: this.inboxConfig?.revision ?? 'startup',
-      settings: { lowPriorityIntervalSeconds: this.effectiveLowInterval === null ? null : this.effectiveLowInterval / 1000 }, applying,
+      settings: this.effectiveInboxSettings(), applying,
     } : {
       scope, revision: this.sourceConfig?.revision ?? 'startup', settings: describeOneBot(this.effectiveSources), applying,
     };
@@ -963,7 +1346,8 @@ class Supervisor {
     try {
       if (inbox) {
         const worker = this.worker('inbox');
-        const next = { revision: nextRevision, settings: patch ? inboxSettings(patch) : null };
+        const next = { revision: nextRevision,
+          settings: patch ? inboxSettings(patch, this.effectiveInboxSettings()) : null };
         saveConfig(this.dir, scope, next);
         this.inboxConfig = next;
         const confirmed = await this.applyPersisted(worker, 'low-priority-interval', this.effectiveLowInterval);
@@ -1062,9 +1446,10 @@ class Supervisor {
     const text = renderQqDebug({ version, uptimeSeconds: process.uptime(), dsh: this.dsh?.status(),
       pi: this.pi?.status(),
       sourceReady: selected?.ready === true, queued: this.inboxStatus?.queued,
-      paused: (this.pi ? this.pi.deliveryStatus().state === 'paused' : this.dsh?.deliveryStatus().state === 'paused') ||
+      paused: (this.pi ? this.piDeliveryStatus().state === 'paused' : this.dsh?.deliveryStatus().state === 'paused') ||
         this.modelHealth?.incident?.phase === 'paused',
-      modelIncident: this.modelHealth?.incident, metrics: this.metrics.current() });
+      modelIncident: this.modelHealth?.incident, metrics: this.metrics.current(),
+      responsiveness: this.responsivenessStatus() });
     await this.sendQq(operation, target, text, undefined, { debug: true });
   }
 
@@ -1197,7 +1582,7 @@ class Supervisor {
   }
 
   private deliveryStatus() {
-    if (this.pi) return this.pi.deliveryStatus();
+    if (this.pi) return this.piDeliveryStatus();
     const native = this.dsh?.deliveryStatus();
     const incident = this.modelHealth?.incident;
     if (native?.state === 'active' && incident?.phase === 'paused') {
@@ -1228,6 +1613,7 @@ class Supervisor {
       agentRun: this.current,
       inbox: this.inboxStatus,
       inboxDelivery: this.deliveryStatus(),
+      responsiveness: this.responsivenessStatus(),
       modelRecovery: this.modelHealth?.status(),
       onebot: this.sourceStatus,
       onebotConfigured: this.sourceEnabled,

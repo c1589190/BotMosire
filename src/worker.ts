@@ -77,6 +77,8 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
           return inbox.finish(result.id, result.outcome);
         }
         case 'status': return inbox.status();
+        case 'batch-stats': return inbox.batchStats(String(payload));
+        case 'first-send': return inbox.firstSendFor(Array.isArray(payload) ? payload.map(String) : []);
         case 'search':
         case 'mentions': return inbox.search(payload as BoardQuery, action === 'mentions');
         case 'request': return inbox.request(Number(payload));

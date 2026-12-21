@@ -147,3 +147,104 @@ test('runtime configuration hot-applies Inbox and OneBot, verifies new logins, a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('inbox responsiveness configuration loads old settings, validates fields, hot-applies, and resets defaults', { timeout: 25000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'botmosire-inbox-config-'));
+  writeFileSync(join(dir, 'runtime-inbox.json'), JSON.stringify({
+    revision: 'old-revision', settings: { lowPriorityIntervalSeconds: 1800 },
+  }), { mode: 0o600 });
+  const owner = spawn(process.execPath, [cli, '--data-dir', dir, 'run', '--manual-agent'], { stdio: 'ignore' });
+  const status = () => JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8'));
+  const call = async (...command) => {
+    const { stdout } = await execute(process.execPath, [cli, '--data-dir', dir, ...command], { timeout: 12000 });
+    return JSON.parse(stdout);
+  };
+  async function wait(condition) {
+    for (let i = 0; i < 120; i++) {
+      try {
+        const value = condition();
+        if (value) return value;
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      await delay(50);
+    }
+    assert.fail('Runtime did not become ready');
+  }
+  async function mcpResult(request) {
+    const child = spawn(process.execPath, [cli, '--data-dir', dir, '--mcp-stdio']);
+    const lines = createInterface({ input: child.stdout });
+    const output = once(lines, 'line', { signal: AbortSignal.timeout(8000) });
+    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'bm_config', arguments: request } }) + '\n');
+    try {
+      const [line] = await output;
+      return JSON.parse(line).result;
+    } finally {
+      lines.close();
+      child.kill();
+    }
+  }
+  async function stop() {
+    if (owner.exitCode !== null || owner.signalCode !== null) return;
+    const done = once(owner, 'exit', { signal: AbortSignal.timeout(5000) });
+    owner.kill('SIGTERM');
+    await done;
+  }
+  try {
+    await wait(() => status().state === 'running' && status().inbox?.binding && status().responsiveness);
+    const loaded = await call('config', 'get', 'inbox');
+    assert.equal(loaded.revision, 'old-revision');
+    assert.deepEqual(loaded.settings, {
+      lowPriorityIntervalSeconds: 1800, stallMode: 'cancel', stallWaitSeconds: 60, stallSilenceSeconds: 180,
+    });
+    assert.equal(status().inbox.lowPriorityIntervalMs, 1800000);
+    assert.deepEqual(status().responsiveness.policy, { mode: 'cancel', waitSeconds: 60, silenceSeconds: 180 });
+    const described = await call('config', 'describe', 'inbox');
+    assert.match(described.fields.stallMode, /observe/);
+    assert.match(described.fields.stallWaitSeconds, /threshold/);
+    assert.match(described.fields.stallSilenceSeconds, /threshold/);
+
+    const updated = await call('config', 'update', 'inbox',
+      '{"stallMode":"cancel","stallWaitSeconds":5,"stallSilenceSeconds":7}', loaded.revision);
+    assert.equal(updated.settings.lowPriorityIntervalSeconds, 1800);
+    assert.equal(updated.settings.stallMode, 'cancel');
+    assert.equal(updated.settings.stallWaitSeconds, 5);
+    assert.equal(updated.settings.stallSilenceSeconds, 7);
+    await wait(() => status().responsiveness.policy.mode === 'cancel' &&
+      status().responsiveness.policy.waitSeconds === 5 && status().responsiveness.policy.silenceSeconds === 7);
+    assert.equal(status().inbox.lowPriorityIntervalMs, 1800000);
+
+    const partial = await mcpResult({ action: 'update', scope: 'inbox', expectedRevision: updated.revision,
+      patch: { lowPriorityIntervalSeconds: null } });
+    assert.equal(partial.isError, undefined, partial.content?.[0]?.text);
+    const partialValue = JSON.parse(partial.content[0].text);
+    assert.equal(partialValue.settings.lowPriorityIntervalSeconds, null);
+    assert.equal(partialValue.settings.stallMode, 'cancel');
+    assert.equal(partialValue.settings.stallWaitSeconds, 5);
+    await wait(() => status().inbox.lowPriorityIntervalMs === null && status().responsiveness.policy.mode === 'cancel');
+
+    const badMode = await mcpResult({ action: 'update', scope: 'inbox', expectedRevision: partialValue.revision,
+      patch: { stallMode: 'force' } });
+    assert.equal(badMode.isError, true);
+    assert.match(badMode.content[0].text, /Invalid stall mode/);
+    await assert.rejects(call('config', 'update', 'inbox', '{"stallWaitSeconds":-1}', partialValue.revision),
+      /Invalid stall wait/);
+    await assert.rejects(call('config', 'update', 'inbox', '{"stallSilenceSeconds":1.5}', partialValue.revision),
+      /Invalid stall silence/);
+    await assert.rejects(call('config', 'update', 'inbox', '{"unknown":1}', partialValue.revision),
+      /Unknown configuration field/);
+    assert.equal((await call('config', 'get', 'inbox')).revision, partialValue.revision);
+
+    const reset = await call('config', 'reset', 'inbox', partialValue.revision);
+    assert.equal(reset.settings.lowPriorityIntervalSeconds, 7200);
+    assert.equal(reset.settings.stallMode, 'cancel');
+    assert.equal(reset.settings.stallWaitSeconds, 60);
+    assert.equal(reset.settings.stallSilenceSeconds, 180);
+    await wait(() => status().inbox.lowPriorityIntervalMs === 7200000 &&
+      status().responsiveness.policy.mode === 'cancel' && status().responsiveness.policy.waitSeconds === 60);
+  } finally {
+    await stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

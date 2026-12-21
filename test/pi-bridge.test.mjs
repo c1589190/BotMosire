@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { WebSocketServer } from 'ws';
 import { cliJson, cliSync, missingPiDependency, setupPiWorkspace, startSupervisor, stopChild, waitFor, waitStatus } from './fixtures/pi-env.mjs';
 import { startPiProvider } from './fixtures/pi-provider.mjs';
+import { sanitizeProgressSnapshot } from '../dist/responsiveness.js';
 
 function sessionEntries(path) {
   return readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -27,6 +28,9 @@ async function startOneBot(account) {
   return {
     url: `ws://127.0.0.1:${server.address().port}/`,
     calls,
+    emit(frame) {
+      for (const client of server.clients) client.send(JSON.stringify(frame));
+    },
     async close() {
       for (const client of server.clients) client.terminate();
       await new Promise(resolve => server.close(resolve));
@@ -151,9 +155,9 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     const missing = cliSync(workspace.runtime, ['harness', 'model', 'set', '{"provider":"mock","model":"missing"}']);
     assert.notEqual(missing.status, 0);
     assert.match(missing.stderr, /unavailable/);
-    const health = cliSync(workspace.runtime, ['harness', 'model', 'health']);
-    assert.notEqual(health.status, 0);
-    assert.match(health.stderr, /unavailable with the Pi host/);
+    const health = cliJson(workspace.runtime, ['harness', 'model', 'health']);
+    assert.equal(health.observationAvailable, true);
+    assert.ok(health.routes.some(route => route.attempts > 0));
     const presets = cliSync(workspace.runtime, ['harness', 'preset', 'list']);
     assert.notEqual(presets.status, 0);
     assert.match(presets.stderr, /unavailable with the Pi host/);
@@ -190,6 +194,162 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     assert.equal(upgraded.processes.source.pid, drained.processes.source.pid);
     assert.equal(upgraded.processes.agent.report.bridgeVersion, upgraded.version);
     assert.equal(upgraded.processes.agent.report.sessionId, workspace.sessionId);
+  } finally {
+    await stopChild(supervisor?.child);
+    await onebot.close();
+    await provider.close();
+    workspace?.cleanup();
+  }
+});
+
+test('Pi bridge reports progress snapshots, heartbeat-only silence, parallel tools, reconnect, and stale generation filtering',
+  { skip: missingPiDependency(), timeout: 120000 }, async () => {
+  const provider = await startPiProvider();
+  const onebot = await startOneBot(10001);
+  let workspace;
+  let supervisor;
+  const completed = async count => await waitStatus(workspace.runtime,
+    s => s.inbox?.completed === count, `completed ${count}`, 20000);
+  try {
+    workspace = await setupPiWorkspace(provider.url, { sessionId: 'pi-progress' });
+    const onebotConfig = join(workspace.root, 'onebot.json');
+    writeFileSync(onebotConfig, JSON.stringify({ url: onebot.url, account: '10001' }), { mode: 0o600 });
+    supervisor = startSupervisor(workspace, ['--onebot-config', onebotConfig]);
+    const initial = await waitStatus(workspace.runtime, s => s.host === 'pi' && s.processes?.agent?.ready &&
+      s.onebot?.ready && s.inbox?.binding?.key === 'pi:pi-progress', 'progress startup');
+    cliSync(workspace.runtime, ['config', 'update', 'debug', '{"trustedUsers":["10002"]}']);
+    assert.equal(initial.processes.agent.report.capabilities.progress, 1);
+    assert.equal(initial.processes.agent.report.capabilities.cancel, 'conditional');
+    assert.equal(initial.processes.agent.report.progressStatus, 'missing');
+    assert.equal(initial.responsiveness.agent.status, 'unknown');
+    assert.equal(initial.responsiveness.inbox.immediateReadyCount, 0);
+
+    // Continuous deltas keep progress moving and advance progressSeq; content stays out of summaries.
+    provider.enqueue({ parts: [
+      { text: 'one-' }, { delayMs: 220, text: 'two-' }, { delayMs: 220, text: 'three-' },
+      { delayMs: 220, text: 'four-' }, { delayMs: 220, text: 'five-' }, { delayMs: 220, text: 'six' },
+    ] });
+    cliSync(workspace.runtime, ['mock', 'publish', 'progress-stream', 'secret-private-body token-xyz']);
+    const streamStart = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.responsiveness?.agent?.status === 'available' && s.responsiveness.agent.phase === 'generating' &&
+      s.responsiveness.agent.progressSeq >= 2, 'streaming progress');
+    const sequence = streamStart.responsiveness.agent.progressSeq;
+    const lastProgress = streamStart.responsiveness.agent.lastProgressAt;
+    const lastDelta = streamStart.responsiveness.agent.lastDeltaAt;
+    await waitStatus(workspace.runtime, s => s.inbox?.active?.id === streamStart.inbox.active.id &&
+      s.responsiveness?.agent?.status === 'available' && s.responsiveness.agent.progressSeq > sequence, 'more deltas');
+    const advanced = await waitStatus(workspace.runtime, s => s.inbox?.active?.id === streamStart.inbox.active.id &&
+      s.responsiveness?.agent?.status === 'available' && s.responsiveness.agent.lastDeltaAt >= lastDelta &&
+      s.responsiveness.agent.lastProgressAt >= lastProgress &&
+      (s.responsiveness.agent.lastDeltaAt ?? 0) > (lastDelta ?? 0), 'last delta advanced');
+    assert.ok(advanced.responsiveness.agent.firstDeltaAt <= advanced.responsiveness.agent.lastDeltaAt);
+    await completed(1);
+    const finished = await waitStatus(workspace.runtime, s => s.responsiveness?.recentBatches?.length >= 1,
+      'first batch summary');
+    const summary = finished.responsiveness.recentBatches.at(-1);
+    assert.equal(summary.outcome, 'completed');
+    assert.equal(summary.kind, 'system');
+    assert.equal(summary.firstSendMs, null);
+    assert.ok(summary.queuedMs !== null && summary.turnMs !== null && summary.maxSilenceMs !== null);
+    const summaryText = JSON.stringify(finished.responsiveness);
+    assert.equal(summaryText.includes('secret-private-body'), false);
+    assert.equal(summaryText.includes('token-xyz'), false);
+    assert.equal(summaryText.includes('one-two'), false);
+
+    // Heartbeat-only connections keep the agent alive but do not refresh generation progress.
+    provider.enqueue({ delayMs: 2200, text: 'delayed answer' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'progress-heartbeat', 'heartbeat wait']);
+    const heartbeatStart = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.responsiveness?.agent?.status === 'available' && s.responsiveness.agent.phase === 'generating',
+      'heartbeat start');
+    const heartbeatSeq = heartbeatStart.responsiveness.agent.progressSeq;
+    const heartbeatProgressAt = heartbeatStart.responsiveness.agent.lastProgressAt;
+    const reportTime = heartbeatStart.processes.agent.report.time;
+    const heartbeatSilence = heartbeatStart.responsiveness.agent.silenceMs;
+    const heartbeatLater = await waitStatus(workspace.runtime, s => s.inbox?.active?.id === heartbeatStart.inbox.active.id &&
+      s.processes.agent.report.time > reportTime + 500 && s.responsiveness?.agent?.status === 'available',
+      'heartbeat only', 12000);
+    assert.equal(heartbeatLater.responsiveness.agent.progressSeq, heartbeatSeq,
+      'heartbeat alone must not advance progress sequence');
+    assert.equal(heartbeatLater.responsiveness.agent.lastProgressAt, heartbeatProgressAt);
+    assert.ok(heartbeatLater.responsiveness.agent.silenceMs > heartbeatSilence);
+    const cliStatus = cliJson(workspace.runtime, ['status']);
+    assert.equal(cliStatus.responsiveness.agent.status, 'available');
+    assert.equal(cliStatus.responsiveness.agent.phase, 'generating');
+    onebot.emit({ post_type: 'message', message_type: 'private', self_id: 10001, user_id: 10002,
+      message_id: 9001, message: '/debug' });
+    const debugCall = await waitFor(() => onebot.calls.find(call => call.action === 'send_private_msg' &&
+      call.params?.user_id === 10002), 'busy QQ debug reply', 4000);
+    const debugText = debugCall.params.message[0].data.text;
+    assert.match(debugText, /Inbox 队列 · 即时就绪/);
+    assert.match(debugText, /当前阶段 · generating/);
+    assert.match(debugText, /进展序号/);
+    assert.equal(debugText.includes('secret-private-body'), false);
+    assert.equal(debugText.includes('token-xyz'), false);
+    assert.ok(workspace && (await waitStatus(workspace.runtime, s => s.inbox?.active?.id === heartbeatStart.inbox.active.id ||
+      s.inbox?.completed >= 2)) !== null);
+    await completed(2);
+
+    // Parallel tools are counted by call ID set and retain per-name timing without arguments.
+    const pluginFile = join(workspace.root, 'parallel.mjs');
+    writeFileSync(pluginFile, `
+      export function activate(ctx) {
+        return ctx.tools.register({
+          name: 'slow', description: 'Slow parallel fixture tool',
+          inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+        }, async ({ id }) => { await new Promise(resolve => setTimeout(resolve, 1100)); return { id }; });
+      }
+    `, { mode: 0o600 });
+    cliSync(workspace.runtime, ['plugins', 'load', JSON.stringify({ id: 'parallel', entry: pluginFile })]);
+    await waitStatus(workspace.runtime, s => s.processes?.agent?.report?.tools?.includes('bm_plugin_parallel_slow'),
+      'parallel plugin tool');
+    provider.enqueue({ toolCalls: [
+      { id: 'parallel-1', name: 'bm_plugin_parallel_slow', args: { id: 'arg-secret-one' } },
+      { id: 'parallel-2', name: 'bm_plugin_parallel_slow', args: { id: 'arg-secret-two' } },
+    ] });
+    provider.enqueue({ text: 'parallel done' });
+    cliSync(workspace.runtime, ['mock', 'publish', 'progress-parallel', 'parallel tools']);
+    const parallel = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.responsiveness?.agent?.status === 'available' && s.responsiveness.agent.phase === 'tool' &&
+      s.responsiveness.agent.activeTools === 2, 'parallel tools active');
+    assert.ok(parallel.responsiveness.agent.toolNames.includes('bm_plugin_parallel_slow'));
+    assert.equal(JSON.stringify(parallel.responsiveness).includes('arg-secret'), false);
+    await completed(3);
+    const parallelDone = await waitStatus(workspace.runtime, s => s.responsiveness?.recentBatches?.length >= 3,
+      'parallel batch summary');
+    const parallelTool = parallelDone.responsiveness.recentBatches.at(-1).tools
+      .find(tool => tool.name === 'bm_plugin_parallel_slow');
+    assert.ok(parallelTool);
+    assert.equal(parallelTool.calls, 2);
+    assert.ok(parallelTool.totalMs >= 1000 && parallelTool.maxMs >= 500);
+
+    // Supervisor loss followed by adoption reconnects the existing extension with its progress snapshot.
+    provider.enqueue({ parts: [{ text: 'reconnect-start-' }, { delayMs: 7000, text: 'reconnect-end' }] });
+    cliSync(workspace.runtime, ['mock', 'publish', 'progress-reconnect', 'reconnect while busy']);
+    const before = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt &&
+      s.responsiveness?.agent?.status === 'available' && s.responsiveness.agent.progressSeq >= 3,
+      'reconnect progress start');
+    const beforeInstance = before.instance;
+    const beforeBatch = before.inbox.active.id;
+    const beforeStartedAt = before.responsiveness.agent.startedAt;
+    const beforeSeq = before.responsiveness.agent.progressSeq;
+    await stopChild(supervisor.child, 'SIGKILL');
+    supervisor = undefined;
+    supervisor = startSupervisor(workspace);
+    const adopted = await waitStatus(workspace.runtime, s => s.instance !== beforeInstance &&
+      s.processes?.agent?.ready && s.processes.agent.report.busy &&
+      s.inbox?.active?.id === beforeBatch && s.responsiveness?.agent?.status === 'available' &&
+      s.responsiveness.agent.progressSeq >= beforeSeq, 'reconnected progress snapshot', 30000);
+    assert.equal(adopted.responsiveness.agent.startedAt, beforeStartedAt);
+    await completed(4);
+
+    // Old generation snapshots are rejected by the bridge parser.
+    const report = adopted.processes.agent.report;
+    assert.ok(report.progress);
+    assert.equal(sanitizeProgressSnapshot({ ...report.progress, hostGeneration: 'old-host' },
+      { hostGeneration: report.generation, generation: report.extensionGeneration }), undefined);
+    assert.equal(sanitizeProgressSnapshot({ ...report.progress, generation: 'old-extension' },
+      { hostGeneration: report.generation, generation: report.extensionGeneration }), undefined);
   } finally {
     await stopChild(supervisor?.child);
     await onebot.close();

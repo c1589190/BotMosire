@@ -18,7 +18,7 @@
 
 - `src/pi-session.ts`：解析 Pi 会话头/条目/树，校验持久化前提，按 `batchId` 与 `recovery` 查找注入条目及终态条目，映射到记忆上下文事件（行号作为稳定 seq，支持压缩条目、工具结果、脱敏与增量去重）。
 - `src/pi.ts`：`PiRuntime` 管理私有数据目录、私有 tmux socket/服务、BotMosire IPC socket、`pi-owner.json`、Pi/扩展进程身份（PID + `/proc` starttime + 后代/归属校验）、心跳租约、意图/注入标记/终态证据、暂停/恢复、接管与有序回收；`PiOperations` 提供排队重启操作。
-- `src/pi-extension.ts`：加载在 Pi 内，注册全部 `bm_*` 原生工具（复用 `executeTool`/`nativeTools`，支持插件工具热加载/卸载、取消信号、图片附件返回），连接私有 IPC，执行会话保护、批次注入、工具操作提取与终态证据写盘；支持模型查询/切换请求。
+- `src/pi-extension.ts`：加载在 Pi 内，注册全部 `bm_*` 原生工具（复用 `executeTool`/`nativeTools`，支持插件工具热加载/卸载、取消信号、图片附件返回），连接私有 IPC，执行会话保护、批次注入、工具操作提取与终态证据写盘；按代次和批次聚合生成进展快照（生成开始、首次/末次非空增量、工具起止、可见重试、并行工具调用 ID 计数），仅上报时间、阶段、进展序号和工具名；支持模型查询/切换请求和带代次/批次/进展序号的条件取消。
 - `src/supervisor.ts`：显式宿主选择（mock/DSH/Pi）；Pi 模式只启动 Inbox、来源和一个 Pi 宿主，不执行 DSH 升级检查；`dispatchPi()` 负责冻结、意图、注入协调、接受/终态核对、幂等完成与暂停；`inbox delivery`、`harness cancel`、`harness restart`、模型控制与状态/指标统一走现有 CLI/MCP 管理接口。
 - `src/inbox.ts` / `src/worker.ts` / `src/child.ts`：绑定表记录 `host`、`native_id`、`session_path`；Pi 使用 `pi:<id>` 绑定键并保持既有 DSH/mock 键兼容；更换宿主、会话 ID 或会话文件会被拒绝；同一会话文件跨数据目录由 flock 锁互斥。
 
@@ -26,7 +26,7 @@
 
 ## P2 故障恢复核对
 
-状态文件位于数据目录：`pi-intents/`（投递意图）、`pi-injecting/`（扩展在调用 `sendMessage` 前持久化的注入标记）、`pi-evidence/`（终态证据）、`pi-pause.json`（投递暂停）。
+状态文件位于数据目录：`pi-intents/`（投递意图）、`pi-injecting/`（扩展在调用 `sendMessage` 前持久化的注入标记）、`pi-evidence/`（终态证据）、`pi-cancel-requests/`（条件取消请求标记，按批次与恢复轮次保存）、`pi-pause.json`（投递暂停）。
 
 | 故障位置 | 实现行为 | 覆盖测试 |
 | --- | --- | --- |
@@ -35,9 +35,36 @@
 | 会话已写入、Inbox 未接受 | 从会话条目识别接受，补记 `accept()`；已有终态则直接完成，不重复注入。 | `test/pi-recovery.test.mjs` “Pi recovery preserves…” |
 | 接受后进程死亡、工具可能已执行 | 终态缺失时暂停 `TERMINAL_UNKNOWN`；保留原批次与工具记录供人工核查，不推断成功、不自动重发。 | `test/pi-recovery.test.mjs` “Pi recovery pauses…” |
 | 终态已记录、Inbox 未完成 | 先持久化 `pi-evidence/`，再幂等 `finish()`；重启后只补记完成，不重复注入。 | `test/pi-recovery.test.mjs` “Pi recovery preserves…” |
-| 旧连接迟到 / 旧恢复轮次 / 人工回合 | IPC 只接受当前 socket 与宿主代次；证据按 `batchId + recovery` 精确匹配；人工回合没有 bot 批次消费记录时不产生对当前批次的终态。 | `test/pi-recovery.test.mjs` 单元测试 + 代次/恢复轮次验证 |
+| 旧连接迟到 / 旧恢复轮次 / 人工回合 | IPC 只接受当前 socket 与宿主代次；证据按 `batchId + recovery` 精确匹配；人工回合没有 bot 批次消费记录时不产生对当前批次的终态。条件取消只接受匹配当前宿主/扩展代次、连接、批次、恢复轮次和进展序号的请求，工具/重试/压缩/人工/未知阶段拒绝。 | `test/pi-recovery.test.mjs` 单元测试 + 代次/恢复轮次验证 |
+| 条件取消已受理但终态丢失 | 请求标记先持久化；等待匹配的 `botmosire-turn` 终态并幂等结算一次。超过 30 秒无终态证据时进入 `TERMINAL_UNKNOWN` 待恢复提示，保留原批次，不重复注入或取消。 | `test/pi-recovery.test.mjs` “Pi observe mode alerts…” / “Pi cancel recovery checks…” |
 
 `botmosire --data-dir DIR inbox delivery status` 显示暂停批次、原因与代次。核查外部操作后，从当前 `pause` 复制全部三个字段执行 `inbox delivery resume '{"batchId":"...","generation":"...","recovery":0}'`。缺少或不匹配的字段会被拒绝。尚未握手时，`generation` 使用持久化的校验令牌。该命令会关闭此批次，标记为 `reviewed`，不会重发。若 Inbox 提交后进程退出，重启会核对最近完成的批次并清除残留暂停。`inbox_delivery` MCP 工具使用同一入口。
+
+## 响应性诊断与停滞恢复
+
+`status`、`bm_harness_status` 和可信 QQ `/debug` 的 `responsiveness` 汇总队列与回合进展：即时就绪数量与最老就绪等待、低优先级积压、当前批次类型（`qq`/`debug`/`system`）与切换时的入批等待、当前阶段/进展序号/静默时间/并行工具数、工具耗时和最近批次摘要。指标 `batches` 最多保留 200 条摘要，包含排队、回合耗时、最大生成静默间隔、工具耗时、结算结果和可关联时的首发耗时，不包含消息正文、工具参数或凭据。心跳只说明连接存活，不会刷新生成进展。
+
+阶段含义：`starting`/`generating` 为模型生成或等待增量，`tool` 为工具执行（并行调用按 ID 集合计数），`retrying` 为可见重试/退避，`compacting` 为压缩，`human` 为人工回合或待处理人工输入，`settled` 为已终态。桥接版本缺少进展能力、连接失联、数据陈旧、当前没有活动批次或批次不匹配时，状态显示进展未知及原因，不使用丢失的数据自动取消。可信 QQ `/debug` 的摘要只展示时间、阶段、序号和工具名等元数据，不展示私聊正文或工具内容。
+
+`inbox` 默认启用停滞条件取消。
+
+| 字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `stallMode` | `cancel` | `cancel` 请求条件取消。`observe` 只告警。 |
+| `stallWaitSeconds` | `60` | 有即时消息就绪时，最老就绪等待达到该秒数触发告警/取消资格。 |
+| `stallSilenceSeconds` | `180` | 受管 Pi 批次在可生成阶段连续无进展达到该秒数，且等待阈值已满足时具备取消资格。 |
+
+启用 `cancel` 后，Supervisor 在发送前复核配置、待投递即时队列、连接、活动批次、代次和进展序号，按批次持久化请求后再发送条件取消；扩展在调用 `abort()` 前再次核对当前状态。旧桥接仅观察，不会降级为无条件 `cancel()`。持续输出的慢回合只告警；工具执行、重试退避、压缩、人工输入和无法判明的阶段均排除。取消请求可能被扩展因代次/批次变化、生成已推进、工具运行中或人工输入而拒绝，此时当前工作继续，同一批次不再重复请求。
+
+取消受理只代表请求已收到：继续等待匹配的 `botmosire-turn` 终态，按实际结果幂等结算一次并释放队列调度下一批，不重放原批次或已发送的 QQ 操作。若取消后 30 秒仍无终态证据，`status` 和 `inbox delivery status` 显示待恢复批次与提示并暂停投递，原批次保留且不并行注入或重复取消。先核查该批次在 Pi 会话 JSONL 的注入/终态条目、`pi-evidence/` 和 `qq operation-status` 记录，再用暂停中的 `batchId`、`generation` 和 `recovery` 执行恢复；恢复命令把批次标记为 `reviewed`，不会重发。要停止新的自动取消请求，随时切回观察模式：
+
+```bash
+botmosire --data-dir DIR config get inbox
+botmosire --data-dir DIR config update inbox '{"stallMode":"observe"}'
+botmosire --data-dir DIR config reset inbox
+botmosire --data-dir DIR inbox delivery status
+botmosire --data-dir DIR inbox delivery resume '{"batchId":"...","generation":"...","recovery":0}'
+```
 
 ## 能力对照
 
@@ -47,14 +74,14 @@
 | 单写入者与接管 | 支持 | 会话文件旁分别由 Supervisor 和 Pi 持有启动锁与写锁。Supervisor 被强杀后，存活的 Pi 继续持有写锁，其他数据目录无法启动第二个写入者。原目录验证 `pi-owner.json`、tmux server PID/starttime/cmdline、扩展握手与心跳后接管同一 Pi；否则先有序回收旧实例再启动。 |
 | 私有 tmux 与连接 | 支持 | 私有 `pi-tmux.sock`、`-f /dev/null`、参数 shell 单引号转义；`botmosire pi attach` 只连接实例自己的服务，不触碰个人 tmux。 |
 | 会话保护 | 支持 | `session_before_switch/fork/tree` 默认取消并提示恢复办法；`session_tree`/绑定变化报告违规；`/reload` 正常替换扩展；`/quit` 被视为宿主退出并重启，主动停止使用 Supervisor 信号。 |
-| Inbox 投递与恢复 | 支持 | 批量冻结、高低优先级、低优先级摘要、过期调试请求沿用既有 Inbox 规则；Pi 证据独立实现；暂停/恢复校验预期批次与代次。 |
+| Inbox 投递与恢复 | 支持 | 批量冻结、高低优先级、低优先级摘要、过期调试请求沿用既有 Inbox 规则；Pi 证据独立实现；暂停/恢复校验预期批次与代次；默认启用条件取消。 |
 | 原生工具 | 支持 | `bm_*` 名称/参数校验/执行复用 `src/mcp.ts`，插件工具热加载/卸载，错误结果与取消信号，图片工具附图片内容；实际请求工具列表已在模拟 provider 捕获验证。 |
 | 调试与 QQ | 支持 | `debug ask/reply`、`bm_debug_reply`、`bm_qq_send/reply/*`、引用/图片/超时与 Inbox 出站台账（操作 ID 幂等）复用；TUI 普通输出不会自动发 QQ。 |
 | 控制面 | 部分 | `harness cancel`、`harness_lifecycle restart`（返回操作 ID，待当前工具结果落盘后重启）、`harness operation`、`harness model get/list/set/restore`、`inbox_delivery` 支持。`bm_config` 的 inbox/onebot/debug 范围可用。 |
-| DSH 专用能力边界 | 明确拒绝 | `harness_preset`/`dsh-preset-list`、`config` 的 `dsh` 范围、`harness_model health/policy/resume` 在 Pi 下明确报告能力限制，不误执行。 |
-| 模型控制与恢复 | 有限支持 | 查询/切换/恢复走 Pi 原生模型注册表，忙碌切换拒绝；Pi 自身重试先于任何 BM 模型操作。BM 的 DSH 模型健康/自动回退未在 Pi 启用；不可安全切换时给出明确原因。 |
+| DSH 专用能力边界 | 明确拒绝 | `harness_preset`/`dsh-preset-list`、`config` 的 `dsh` 范围在 Pi 下明确报告能力限制，不误执行。 |
+| 模型控制与恢复 | 支持 | Pi 原生注册表和重试，忙碌时排队切换。BM 统计 Inbox 回合健康，支持按策略切换及一次安全续接。 |
 | 上下文与记忆 | 支持 | Pi 会话条目按行号稳定映射到 `memory_context` 上下文副本；支持 user/assistant/tool/custom_message/compaction，重启与增量扫描去重，敏感信息脱敏。 |
-| 指标 | 支持 | `metrics` 包含 supervisor/inbox/source/agent 分组；agent 以 tmux server 为根统计 Pi+工具子进程+tmux 服务；状态展示忙闲、暂停原因、绑定、代次和重启次数。 |
+| 指标 | 支持 | `metrics` 包含 supervisor/inbox/source/agent 分组及最多 200 个批次摘要；agent 以 tmux server 为根统计 Pi+工具子进程+tmux 服务；状态展示忙闲、暂停原因、绑定、代次、重启次数和响应性诊断。 |
 | 发布/升级/回退 | 支持 | CLI 与 `bm_harness_upgrade` 共用分阶段发布、维护窗口、候选预检、回执与失败回退。Pi 宿主支持 1.10.x。 |
 
 ## 能力边界与未完成项
@@ -75,7 +102,20 @@ npm run build
 BM_DSH_TEST_BINS="$(command -v dsh)" npm test
 ```
 
-在本机临时目录干净安装后，45 项测试全部通过，无跳过项。DSH Web 离线用例需要显式设置 `BM_DSH_TEST_BINS`。
+本机当前运行 `npm test` 共 60 项测试：59 项通过，1 项现有 DSH Web 离线用例因未设置 `BM_DSH_TEST_BINS` 跳过。设置 `BM_DSH_TEST_BINS="$(command -v dsh)"` 后运行该用例；其余回归无跳过。
+
+### 消息检索基准
+
+`test/reading-benchmark.test.mjs` 用五万条合成消息对照旧参数查询和组合查询（`sender` + `segmentTypes` + `[since, until)`），同时从第二个连接持续执行组合查询并测量并发入队延迟，记录完整与精简结果字节数。本机当前一次运行记录（测试会重新测量并输出到诊断）：
+
+| 指标 | 结果 |
+| --- | ---: |
+| 旧参数查询中位数 | 0.15 ms |
+| 组合查询中位数 | 0.29 ms |
+| 并发入队 P95 / 最大 | 10.58 ms / 21.88 ms |
+| 完整结果 / 精简结果字节 | 29,833 B / 12,653 B（42.4%） |
+
+旧参数返回结构与内容保持兼容；精简模式返回相同的序号和游标，省略原始消息段。当前数据量下查询与并发入队没有明显堵塞，暂未新增检索专用索引。
 
 ### 会话读取开销
 
@@ -94,8 +134,10 @@ BM_DSH_TEST_BINS="$(command -v dsh)" npm test
 新增测试：
 
 - `test/pi-runtime.test.mjs`：CLI 参数与诊断；绑定；单实例/跨数据目录互斥；原生工具请求；投递；强杀 Supervisor 后接管；Pi 崩溃重启；正常停机释放锁。
-- `test/pi-bridge.test.mjs`：忙闲调度；调试问答；取消；插件工具热加载/卸载；模拟 OneBot 出站幂等；模型控制与 DSH 能力限制；工具内自请重启及操作回执。
-- `test/pi-recovery.test.mjs`：会话证据/恢复轮次/分支单测；上下文映射与脱敏单测；P2 故障表各行的恢复/暂停/人工恢复；限流重试成功与耗尽。
+- `test/pi-bridge.test.mjs`：忙闲调度；调试问答；取消；插件工具热加载/卸载；模拟 OneBot 出站幂等；模型控制与 DSH 能力限制；工具内自请重启及操作回执；进展快照、仅心跳、并行工具、重连、旧代次过滤、忙碌时可信 QQ `/debug`。
+- `test/pi-recovery.test.mjs`：会话证据/恢复轮次/分支单测；上下文映射与脱敏单测；P2 故障表各行的恢复/暂停/人工恢复；限流重试成功与耗尽；观察模式告警、先发送再取消、取消与完成竞争、重启核对终态和待恢复提示。
+- `test/responsiveness.test.mjs`：固定时钟下 Inbox 就绪/批次耗时分类；配置字段；200 条批次摘要上限；虚拟时钟 735 秒持续输出/完全静默/观察模式告警；条件取消校验和未知阶段简报。
+- `test/reading-interface.test.mjs`：组合筛选、时间边界、缺失发送时间、分页去重、Unicode 精简预览和详情回查。`test/reading-benchmark.test.mjs`：五万条合成消息的旧/组合查询、并发入队 P95 与完整/精简字节对比。
 - `test/pi-tui.test.mjs`：真实 Pi/私有 tmux/模拟 provider；`pi attach` 与 detach、`/new` 保护、`/reload`、`/quit` 重启。
 - 缺少 `pi`（非 1.10.x）或 `tmux` 时，真实 Pi 测试以明确原因跳过；其余单元/CLI 测试仍运行。现有 DSH 与 mock 回归保持通过。
 
@@ -166,15 +208,23 @@ botmosire --data-dir DIR inbox delivery resume '{"batchId":"...","generation":".
 botmosire --data-dir DIR debug ask '汇报当前状态'
 ```
 
-后台自动投递失败/不确定时会在 `pi-pause.json` 记录暂停并由 `status` 展示；先按提示核查原批次会话条目与 `pi-evidence/`、`qq operation-status` 记录，再用正确批次/代次恢复。过期或不匹配的恢复命令会被拒绝。不要手工删除会话文件；需要重新绑定绑定会话时，请新建数据目录并使用新的专用会话文件。
+后台自动投递失败/不确定时会在 `pi-pause.json` 记录暂停并由 `status` 展示。进展未知时（旧桥接、失联、数据陈旧或无匹配批次）先看 `status.responsiveness.agent.reason`，确认是否缺少进展事件；这不影响队列数据查询。条件取消已受理但 30 秒无终态证据也会进入待恢复提示，状态会给出批次 ID、恢复提示和 `pendingRecovery`。先按提示核查原批次会话条目、`pi-evidence/` 与 `qq operation-status` 记录，再用正确批次/代次恢复。过期或不匹配的恢复命令会被拒绝。不要手工删除会话文件；需要重新绑定绑定会话时，请新建数据目录并使用新的专用会话文件。默认启用条件取消，可随时切回观察模式。
+
+```bash
+botmosire --data-dir DIR config update inbox '{"stallMode":"cancel","stallWaitSeconds":60,"stallSilenceSeconds":180}'
+botmosire --data-dir DIR config update inbox '{"stallMode":"observe"}'
+```
 
 ### 4. 控制、模型与工具
 
 - 工具：Pi 模型会看到 `bm_*` 原生工具，与 DSH/MCP 共用参数校验与注册表；插件工具通过 `plugins load/reload/unload` 热更新。
 - 取消：`botmosire harness cancel` 或 MCP `harness_cancel`。
 - 重启：`harness_lifecycle` / `botmosire harness restart REQUEST_ID` 返回操作 ID，待当前工具结果落盘与批次结束后重启宿主；`harness operation ID` 或 `harness_operation_status` 查询。
-- 模型：`botmosire harness model get|list|set|restore`；忙碌时拒绝切换。Pi 原生重试先执行，BM 的 DSH 健康/自动回退在 Pi 下返回能力限制。
-- 明确不支持：DSH preset、`config` 的 `dsh` 范围、`harness_model health/policy/resume` 在 Pi 下返回清晰错误。
+- `botmosire harness model get|list|set|restore` 使用 Pi 原生注册表。忙碌时 `set` 和 `restore` 默认将选择按会话保存到 `pi-model-pending.json`，空闲后在下一次 Inbox 注入前应用。`get` 返回 `next`、`lastUsed` 和 `pending`。`apply: "immediate"` 要求空闲。排队模型失效时检查 `status` 的 `lastError`。
+- `botmosire harness model health` 查看最近 24 小时已结算的 Inbox 回合和扩展可见的请求结果。`observationAvailable` 反映桥接能力。Agent 可用 `bm_harness_model` 的 `health`、`policy` 和 `resume`。Pi 自身先重试，次数和退避在 `settings.json` 中配置，Pi 的策略接口不接受 `retries` 和 `retryMs`。
+- 自动回退默认关闭。先让备用模型成功完成 Inbox 回合，再执行 `botmosire harness model policy '{"enabled":true}'`。BM 按 `candidates` 顺序优先选择近期成功且未冷却的配置。默认同一 provider 共享网关和凭据，限流或服务故障可能同时排除该 provider 的所有模型。`routes` 可指定实际共享范围和版本别名，不要填写凭据。
+- 内容拒绝不会触发切换。可恢复故障没有可用候选或设置 `pinned:true` 时，投递暂停，收消息继续。修复故障或用 `set` 选好模型后执行 `botmosire harness model resume`。仅终态证明没有执行工具的普通失败批次可续接一次。工具执行、调试批次和再次失败的续接进入 `inbox.modelReview`，不会自动重发。终态缺失仍按投递暂停流程处理。
+- DSH preset 和 `config` 的 `dsh` 范围只适用于 DSH。
 
 ### 5. 提示词
 

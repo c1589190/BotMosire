@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { writeJson } from './local.js';
+import { recentBatchLimit, sanitizeBatchSummary, type BatchSummary } from './responsiveness.js';
 
 const sampleMs = 5000;
 const sampleLimit = 120;
@@ -52,6 +53,7 @@ function clockTicks(): number | undefined {
 export class RuntimeMetrics {
   private readonly ticksPerSecond = clockTicks();
   private readonly window: MetricsSample[] = [];
+  private readonly batches: BatchSummary[] = [];
   private previous = new Map<number, Proc>();
   private previousAt = 0;
   private nextAt = 0;
@@ -71,8 +73,12 @@ export class RuntimeMetrics {
 
   initialize() {
     try {
-      const saved = JSON.parse(readFileSync(join(this.dir, 'metrics.json'), 'utf8')) as { runs?: number; samples?: MetricsSample[] };
+      const saved = JSON.parse(readFileSync(join(this.dir, 'metrics.json'), 'utf8')) as {
+        runs?: number; samples?: MetricsSample[]; batches?: unknown[];
+      };
       if (Array.isArray(saved.samples)) this.window.push(...saved.samples.slice(-sampleLimit));
+      if (Array.isArray(saved.batches)) this.batches.push(...saved.batches.slice(-recentBatchLimit)
+        .flatMap(item => { const clean = sanitizeBatchSummary(item); return clean ? [clean] : []; }));
       if (Number.isSafeInteger(saved.runs) && saved.runs! > 0) this.runs = saved.runs! + 1;
       else if (this.window.length) this.runs = 2;
     } catch (error) {
@@ -86,7 +92,19 @@ export class RuntimeMetrics {
     return latest?.instance === this.instance ? latest : null;
   }
 
-  private save() { writeJson(join(this.dir, 'metrics.json'), { runs: this.runs, samples: this.window }); }
+  private save() { writeJson(join(this.dir, 'metrics.json'), { runs: this.runs, samples: this.window, batches: this.batches }); }
+
+  recordBatch(summary: BatchSummary): void {
+    const clean = sanitizeBatchSummary(summary);
+    if (!clean) return;
+    this.batches.push(clean);
+    while (this.batches.length > recentBatchLimit) this.batches.shift();
+    this.save();
+  }
+
+  recentBatches(limit = recentBatchLimit): BatchSummary[] {
+    return limit > 0 ? this.batches.slice(-limit) : [];
+  }
 
   tick(roots: Record<string, number | null>, restarts: Record<string, number>, queued?: number) {
     const at = Date.now();
@@ -158,10 +176,17 @@ export class RuntimeMetrics {
 
 export function readMetrics(dir: string, limit = 12) {
   try {
-    const { samples } = JSON.parse(readFileSync(join(dir, 'metrics.json'), 'utf8')) as { samples: MetricsSample[] };
-    return { sample: samples.at(-1) ?? null, recent: samples.slice(-limit) };
+    const { samples, batches } = JSON.parse(readFileSync(join(dir, 'metrics.json'), 'utf8')) as {
+      samples: MetricsSample[]; batches?: unknown[];
+    };
+    return {
+      sample: samples.at(-1) ?? null,
+      recent: samples.slice(-limit),
+      batches: Array.isArray(batches) ? batches.slice(-recentBatchLimit)
+        .flatMap(item => { const clean = sanitizeBatchSummary(item); return clean ? [clean] : []; }) : [],
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return { sample: null, recent: [] };
+    return { sample: null, recent: [], batches: [] };
   }
 }

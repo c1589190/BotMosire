@@ -282,13 +282,6 @@ async function main(args: string[]): Promise<void> {
     const [, command, subcommand, preset, requestId] = args;
     let result: unknown;
     if (command === 'model' && subcommand === 'health' && args.length === 3) {
-      try {
-        const status = readStatus(dir) as { host?: string };
-        if (status.host === 'pi') throw new Error('Model health failover is DSH-specific and unavailable with the Pi host; Pi retries natively');
-      } catch (error) {
-        if (error instanceof Error && error.message.includes('unavailable with the Pi host')) throw error;
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
       result = readModelHealth(dir);
     } else if (command === 'operation' && args.length === 3) {
       try { result = readDshOperation(dir, subcommand); }

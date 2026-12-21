@@ -86,7 +86,16 @@ botmosire --data-dir DIR harness model get
 botmosire --data-dir DIR harness restart REQUEST_ID
 ```
 
-`bm_*` 工具、`debug ask/reply`、`inbox_panel/ack`、QQ 发送与引用/图片工具、插件热加载、记忆上下文同步和指标继续使用同一管理接口。DSH 专用的 preset、模型健康回退和 `dsh` 配置范围在 Pi 下明确报告能力限制。Pi 使用自身重试和模型注册表。Pi 的系统提示词、工作区指令、`harness_upgrade` 与宿主回退见 [Pi 操作手册](docs/pi-host.md#操作手册)。
+`bm_*` 工具、`debug ask/reply`、`inbox_panel/ack`、QQ 发送与引用/图片工具、插件热加载、记忆上下文同步和指标继续使用同一管理接口。Pi 支持忙碌时排队切换模型、健康查询和可选的自动回退。DSH 专用的 preset 和 `dsh` 配置范围仍受限。Pi 的系统提示词、工作区指令、`harness_upgrade` 与宿主回退见 [Pi 操作手册](docs/pi-host.md#操作手册)。
+
+`status`、`bm_harness_status` 和可信 QQ `/debug` 的简报包含 `responsiveness`：即时就绪数量与最老等待、低优先级积压、当前批次类型/入批等待、当前阶段/进展序号/静默时间、工具耗时和最近批次摘要。Pi 扩展按代次和批次上报生成开始、首次/末次非空增量、工具起止和可见重试；心跳只表示连接存活，不刷新进展。旧桥接缺少进展能力、桥接失联或数据陈旧时显示未知并保留队列数据，不据此自动取消。
+
+Pi 默认启用停滞条件取消。`inbox` 配置新增 `stallMode`（默认 `cancel`，设为 `observe` 后只告警）、`stallWaitSeconds`（默认 60，即时就绪等待阈值）和 `stallSilenceSeconds`（默认 180，生成连续静默阈值）。只有即时消息仍就绪且达到双阈值，才会按当前代次、批次和进展序号向扩展请求一次条件取消；工具执行、重试退避、压缩、人工输入和无法判明的阶段均排除。取消受理后等待匹配的 `botmosire-turn` 终态并按实际结果幂等结算，30 秒仍无终态证据则进入待恢复提示（保留原批次，不重复注入或取消）。核查会话条目、`pi-evidence/` 和 `qq operation-status` 后，用当前暂停的批次、代次和恢复轮次执行 `inbox delivery resume`。随时可退回观察模式：
+
+```bash
+botmosire --data-dir DIR config update inbox '{"stallMode":"observe"}'
+botmosire --data-dir DIR inbox delivery status
+```
 
 ## 向 Bot 提问调试
 
@@ -104,7 +113,7 @@ npm run botmosire -- --data-dir .botmosire/web-runtime debug list --limit 10
 
 ## 性能监控与 QQ 状态命令
 
-`botmosire status` 和 DSH 工具 `bm_harness_status` 带有最新监控快照。`botmosire metrics [SAMPLES]` 和 `bm_metrics` 可读取短期趋势。Linux 上每约五秒采一轮，保留最近 120 个样本。进程分为 BM、Inbox、来源和 Agent，采样覆盖各组的子进程。RSS 按进程相加，可能包含共享页。CPU 百分比以单核 100% 为单位。用 `timings` 查看落盘、排队、Agent 回合和 OneBot 出站耗时。低优先级排队单独统计。异机 LLBot 的连接状态从 OneBot 读取。
+`botmosire status` 和 DSH 工具 `bm_harness_status` 带有最新监控快照与 `responsiveness` 诊断。`botmosire metrics [SAMPLES]` 和 `bm_metrics` 可读取短期趋势和最近最多 200 个批次摘要（`batches`）。Linux 上每约五秒采一轮，保留最近 120 个样本。进程分为 BM、Inbox、来源和 Agent，采样覆盖各组的子进程。RSS 按进程相加，可能包含共享页。CPU 百分比以单核 100% 为单位。用 `timings` 查看落盘、排队、Agent 回合和 OneBot 出站耗时。低优先级排队单独统计。批次摘要记录排队、回合耗时、最大生成静默间隔、工具耗时和结算结果；只有能可靠关联批次的发送操作才记录首发耗时，无发送时为空，且不包含消息正文、工具参数或凭据。异机 LLBot 的连接状态从 OneBot 读取。
 
 给自己的 QQ 账号授予私聊 `/debug` 查询权限后，向 Bot 发送这条命令即可读取简报。DSH 停机也能查询。Agent 可通过 `bm_config` 的 `debug` 范围管理名单，CLI 使用同一配置。多个登录账号可分别使用 `{ "account": "10001", "user": "10002" }`。恢复默认设置会清空可信名单。
 
@@ -231,7 +240,7 @@ node dist/cli.js --data-dir .botmosire/web-runtime qq quote SEQUENCE 3
 
 同账号的 `message_sent` 或自发 `message` 只进入历史和搜索，私聊需要提供 `target_id` 或 `peer_id`。`qq.origin` 的 `onebot` 表示网关观察到的出站，`botmosire` 表示已与本地成功发送记录关联。发送回执与回显按账号、会话和消息 ID 去重。网关未上报的消息可用 `qq_remote_history` 按需导入。旧记录可能没有来源字段。
 
-`qq_mentions` 按账号、会话或时间回查点名，包含已结束 Inbox 批次中的记录。`qq_search` 支持按关键词和批次查消息。`qq_remote_history` 读取提供者历史，传入 `import: true` 会保存本地副本。重复导入会去重，历史回补不会触发 Inbox 投递。
+`qq_mentions` 按账号、会话或时间回查点名，包含已结束 Inbox 批次中的记录。`qq_search` 支持按会话、关键词、批次、发送者 `sender`、消息段类型 `segmentTypes`（列表内任一匹配）和时间上限 `until` 查消息；`since`/`until` 使用毫秒区间 `[since, until)`，缺失发送时间时使用接收时间，所有条件在按序号分页前生效。例如 `qq search '{"account":"111","kind":"group","peer":"333","sender":"222","segmentTypes":["video"],"limit":10}'` 定位某人最近的视频。传 `compact: true` 返回最多 120 个 Unicode 码点的正文预览、会话、发送者、时间、段类型和序号，省略原始消息段；用 `qq_message_get` 按序号回查完整内容，省略新参数时保持原返回契约。`qq_remote_history` 读取提供者历史，传入 `import: true` 会保存本地副本。重复导入会去重，历史回补不会触发 Inbox 投递。
 
 `qq_events` 按本地序号列出 OneBot 通知和请求。对收到的好友或群请求，Agent 可用 `qq_request_decide` 按序号审批或拒绝。`qq_manage` 列出支持的账号、好友、群公告和群管理动作。
 
@@ -321,7 +330,7 @@ botmosire --data-dir DIR config reset inbox
 botmosire --data-dir DIR config update dsh '{"port":3081}'
 ```
 
-Inbox 用新间隔重算未投递的低优先级消息。间隔设为 `null` 时，积压仍在面板里。已生效的策略由运行目录持久保存。DSH 的 `home`、`profile` 和 `port` 由托管重启应用。请求先返回操作 ID，随后可用 `harness_operation_status` 或 `harness operation` 查询恢复结果。
+Inbox 范围还支持 `stallMode`（`observe` 或 `cancel`）、`stallWaitSeconds` 和 `stallSilenceSeconds`；更新可只提交要改的字段，旧版本保存的只含 `lowPriorityIntervalSeconds` 的配置会按默认值补齐。重置恢复启动参数基线并回到 `cancel`、60 秒等待和 180 秒静默阈值。阈值含义、未知阶段识别、待恢复处置和退回观察模式的步骤见 [Pi 操作手册](docs/pi-host.md#响应性诊断与停滞恢复)。Inbox 用新间隔重算未投递的低优先级消息。间隔设为 `null` 时，积压仍在面板里。已生效的策略由运行目录持久保存。DSH 的 `home`、`profile` 和 `port` 由托管重启应用。请求先返回操作 ID，随后可用 `harness_operation_status` 或 `harness operation` 查询恢复结果。
 
 OneBot 更新传入 `accounts` 列表。对保留的账号只填账号 ID 和要改的字段，其余沿用现值。只有一个现有账号且只提交一项时，也可省略账号 ID。改变 `peers`、`readOnly` 或 `settleMs` 时沿用连接，改变连接信息时先验证候选登录。空列表停用 OneBot。查询只展示连接来源及是否已配置凭据。给带凭据的 CLI 配置文件设为仅所有者可读，并用 `config update onebot @FILE` 提交。
 
@@ -347,7 +356,11 @@ botmosire --data-dir DIR harness model policy '{"pinned":false,"retries":2,"retr
 botmosire --data-dir DIR harness model resume
 ```
 
-Agent 在 DSH 使用 `bm_harness_model` 的 `health`、`policy` 或 `resume`。更新策略时把字段放在 `patch`。默认启用自动回退。模型健康按实际路由、模型、档位和配置版本计数，报告最近 24 小时内每项配置最多 100 次请求尝试和 100 个回合。明确的无效凭据和签名不兼容在首错后中止。可重试错误默认额外尝试两次，并从首次失败起限时 45 秒。可恢复故障的默认冷却为 10 分钟。`enabled:false` 关闭自动恢复，`pinned:true` 保留失败预算和暂停行为并固定模型。
+Agent 在 Pi 和 DSH 都能使用 `bm_harness_model` 的 `health`、`policy` 或 `resume`。更新策略时把字段放在 `patch`。
+
+Pi 的 `set` 和 `restore` 在忙碌时默认排队，指定 `immediate` 会被拒绝。Pi 默认只记录 Inbox 模型健康。使用 `harness model policy '{"enabled":true}'` 启用自动回退。重试次数和退避由 Pi 的 `settings.json` 管理。详见 [Pi 模型与恢复](docs/pi-host.md#4-控制模型与工具)。
+
+DSH 默认启用自动回退。模型健康按实际路由、模型、档位和配置版本计数，报告最近 24 小时内每项配置最多 100 次请求尝试和 100 个回合。明确的无效凭据和签名不兼容在首错后中止。可重试错误默认额外尝试两次，并从首次失败起限时 45 秒。可恢复故障的默认冷却为 10 分钟。`enabled:false` 关闭自动恢复，`pinned:true` 保留失败预算和暂停行为并固定模型。
 
 回退优先使用近期在原会话完成过回合的配置。`candidates` 可排序，元素为 `{provider,model,reasoningEffort?}`。可信 QQ `/debug` 展示回退原因。默认按 DSH profile 及凭据变化区分统计版本。不同提供者共享中转网关或凭据时，可在 `routes` 中按 provider 配置 `{route,revision,gateway,credential}`，各值为非密文标识。共享网关或凭据使用相同标识。更换密钥时递增 `revision`，并更新 `credential` 标识，密钥仍只配置在 DSH。
 

@@ -1,14 +1,22 @@
 import { lstatSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { writeJson } from './local.js';
+import { defaultStallSilenceSeconds, defaultStallWaitSeconds, type InboxStallSettings, type StallMode } from './responsiveness.js';
 
 export const configScopes = ['inbox', 'onebot', 'dsh', 'debug'] as const;
 const maxConfigBytes = 512 * 1024;
 export type ConfigScope = typeof configScopes[number];
 export type ConfigObject = Record<string, unknown>;
 export interface SavedConfig<T> { revision: string; settings: T }
-export interface InboxSettings { lowPriorityIntervalSeconds: number | null }
+export interface InboxSettings extends InboxStallSettings { lowPriorityIntervalSeconds: number | null }
 export interface DshLaunchSettings { home: string; profile: string; port: number }
+
+export const defaultInboxSettings: InboxSettings = {
+  lowPriorityIntervalSeconds: 7200,
+  stallMode: 'cancel',
+  stallWaitSeconds: defaultStallWaitSeconds,
+  stallSilenceSeconds: defaultStallSilenceSeconds,
+};
 export interface ConfigRequest {
   action: 'get' | 'describe' | 'update' | 'reset';
   scope: ConfigScope;
@@ -27,7 +35,12 @@ export function configKeys(value: ConfigObject, allowed: readonly string[]): voi
 
 export const configFields = {
   debug: { trustedUsers: 'Live list of QQ user IDs or {account,user} pairs allowed to request private /debug status' },
-  inbox: { lowPriorityIntervalSeconds: 'live; null disables automatic low-priority delivery' },
+  inbox: {
+    lowPriorityIntervalSeconds: 'live; null disables automatic low-priority delivery',
+    stallMode: "live; 'observe' (alert only) or 'cancel' (default, request one conditional cancel for a stalled managed Pi batch)",
+    stallWaitSeconds: 'live; immediate Inbox wait threshold in seconds before alert and cancel eligibility',
+    stallSilenceSeconds: 'live; managed Pi generation silence threshold in seconds before cancel eligibility',
+  },
   onebot: { accounts: 'replace the account list; an empty list disables OneBot',
     peers: 'live; null allows all peers', readOnly: 'live', settleMs: 'live for subsequently received messages',
     account: 'verified reconnection', url: 'verified reconnection', token: 'write-only; verified reconnection' },
@@ -47,12 +60,41 @@ export function configRequest(value: unknown): ConfigRequest {
   return { action, scope: scope as ConfigScope, patch: validated, expectedRevision };
 }
 
-export function inboxSettings(input: ConfigObject): InboxSettings {
-  configKeys(input, ['lowPriorityIntervalSeconds']);
-  const value = input.lowPriorityIntervalSeconds;
-  if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) ||
-      value < 0 || !Number.isSafeInteger(Date.now() + value * 1000))) throw new Error('Invalid low-priority interval');
-  return { lowPriorityIntervalSeconds: value };
+export function inboxSettings(input: ConfigObject, base: Partial<InboxSettings> = {}): InboxSettings {
+  configKeys(input, ['lowPriorityIntervalSeconds', 'stallMode', 'stallWaitSeconds', 'stallSilenceSeconds']);
+  const fallback: InboxSettings = {
+    lowPriorityIntervalSeconds: base.lowPriorityIntervalSeconds === undefined ? defaultInboxSettings.lowPriorityIntervalSeconds :
+      base.lowPriorityIntervalSeconds,
+    stallMode: base.stallMode ?? defaultInboxSettings.stallMode,
+    stallWaitSeconds: base.stallWaitSeconds ?? defaultInboxSettings.stallWaitSeconds,
+    stallSilenceSeconds: base.stallSilenceSeconds ?? defaultInboxSettings.stallSilenceSeconds,
+  };
+  let lowPriorityIntervalSeconds = fallback.lowPriorityIntervalSeconds;
+  if (Object.hasOwn(input, 'lowPriorityIntervalSeconds')) {
+    const value = input.lowPriorityIntervalSeconds;
+    if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) ||
+        value < 0 || !Number.isSafeInteger(Date.now() + value * 1000))) throw new Error('Invalid low-priority interval');
+    lowPriorityIntervalSeconds = value;
+  }
+  let stallMode: StallMode = fallback.stallMode;
+  if (Object.hasOwn(input, 'stallMode')) {
+    if (input.stallMode !== 'observe' && input.stallMode !== 'cancel') throw new Error('Invalid stall mode');
+    stallMode = input.stallMode;
+  }
+  const threshold = (field: 'stallWaitSeconds' | 'stallSilenceSeconds', label: string): number => {
+    if (!Object.hasOwn(input, field)) return fallback[field];
+    const value = input[field];
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 86400) {
+      throw new Error(`Invalid ${label}`);
+    }
+    return value;
+  };
+  return {
+    lowPriorityIntervalSeconds,
+    stallMode,
+    stallWaitSeconds: threshold('stallWaitSeconds', 'stall wait threshold'),
+    stallSilenceSeconds: threshold('stallSilenceSeconds', 'stall silence threshold'),
+  };
 }
 
 export function dshLaunchSettings(input: ConfigObject): DshLaunchSettings {

@@ -61,8 +61,38 @@ export interface BoardQuery {
   batchId?: string;
   before?: number;
   since?: number;
+  until?: number;
+  sender?: string;
+  segmentTypes?: string[];
   limit: number;
   term?: string;
+  compact?: boolean;
+}
+
+const previewLength = 120;
+
+function compactMessage(row: Record<string, SQLOutputValue>) {
+  const qq = JSON.parse(String(row.qq)) as QqMessage;
+  const preview = Array.from(String(row.body)).slice(0, previewLength).join('');
+  const sentAt = typeof qq.sentAt === 'number' && Number.isFinite(qq.sentAt) ? qq.sentAt : null;
+  const receivedAt = Number(row.received_at);
+  const time = sentAt ?? (Number.isFinite(receivedAt) && receivedAt > 0 ? receivedAt : null);
+  return {
+    sequence: Number(row.sequence),
+    direction: row.direction === 'outbound' ? 'outbound' as const : 'inbound' as const,
+    account: qq.account,
+    kind: qq.kind,
+    peer: qq.peer,
+    sender: qq.sender,
+    time,
+    segmentTypes: Array.isArray(qq.segments) ? qq.segments.map(segment => segment.type) : [],
+    preview,
+    batchId: row.batch_id,
+    acceptedAt: row.accepted_at,
+    finishedAt: row.finished_at,
+    acknowledgedAt: row.handled_at,
+    outcome: row.outcome,
+  };
 }
 
 export function searchBoard(db: DatabaseSync, query: BoardQuery, mentionsOnly = false) {
@@ -71,12 +101,18 @@ export function searchBoard(db: DatabaseSync, query: BoardQuery, mentionsOnly = 
   for (const [column, value] of [["json_extract(m.qq, '$.account')", query.account],
     ["json_extract(m.qq, '$.kind')", query.kind], ["json_extract(m.qq, '$.peer')", query.peer],
     ["json_extract(m.qq, '$.messageId')", query.messageId],
+    ["json_extract(m.qq, '$.sender')", query.sender],
     ['m.batch_id', query.batchId]] as const) {
     if (value === undefined) continue;
     filters.push(column + ' = ?');
     parameters.push(value);
   }
   if (mentionsOnly) filters.push("json_extract(m.qq, '$.mentioned') = 1");
+  if (query.segmentTypes?.length) {
+    filters.push(`EXISTS (SELECT 1 FROM json_each(m.qq, '$.segments') AS segment
+      WHERE json_extract(segment.value, '$.type') IN (${query.segmentTypes.map(() => '?').join(', ')}))`);
+    parameters.push(...query.segmentTypes);
+  }
   if (query.term !== undefined) {
     filters.push('instr(lower(m.body), lower(?)) > 0');
     parameters.push(query.term);
@@ -89,10 +125,14 @@ export function searchBoard(db: DatabaseSync, query: BoardQuery, mentionsOnly = 
     filters.push("COALESCE(json_extract(m.qq, '$.sentAt'), m.received_at) >= ?");
     parameters.push(query.since);
   }
+  if (query.until !== undefined) {
+    filters.push("COALESCE(json_extract(m.qq, '$.sentAt'), m.received_at) < ?");
+    parameters.push(query.until);
+  }
   const rows = db.prepare(`SELECT m.sequence, m.direction, m.body, m.qq, m.batch_id, m.handled_at,
-    b.accepted_at, b.finished_at, b.outcome FROM messages m LEFT JOIN batches b ON m.batch_id = b.id
+    m.received_at, b.accepted_at, b.finished_at, b.outcome FROM messages m LEFT JOIN batches b ON m.batch_id = b.id
     WHERE ${filters.join(' AND ')} ORDER BY m.sequence DESC LIMIT ?`).all(...parameters, query.limit + 1);
-  const messages = rows.slice(0, query.limit).map(row => ({
+  const messages = rows.slice(0, query.limit).map(row => query.compact ? compactMessage(row) : ({
     ...message(row), batchId: row.batch_id, acceptedAt: row.accepted_at, finishedAt: row.finished_at,
     acknowledgedAt: row.handled_at, outcome: row.outcome,
   }));

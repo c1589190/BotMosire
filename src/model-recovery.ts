@@ -10,7 +10,7 @@ const period = 86_400_000;
 const samples = 100;
 
 export type FailureKind = 'authentication' | 'history' | 'rate-limit' | 'transient' | 'content' | 'other';
-export interface ModelFailure { kind: FailureKind; status?: number; retryAfterMs?: number }
+export interface ModelFailure { kind: FailureKind; contentStage?: 'input' | 'output'; status?: number; retryAfterMs?: number }
 export interface ModelRoute { route: string; revision: string; gateway: string; credential: string }
 export interface EffectiveModel extends ModelSelection, ModelRoute {}
 export interface ModelPolicy {
@@ -98,8 +98,9 @@ export function readOptional<T>(path: string): T | undefined {
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 }
 
-export function readModelPolicy(dir: string): ModelPolicy {
-  return readOptional<ModelPolicy>(modelPolicyPath(dir)) ?? defaultModelPolicy;
+export function readModelPolicy(dir: string, session?: string): ModelPolicy {
+  return readOptional<ModelPolicy>(modelPolicyPath(dir)) ??
+    (session?.startsWith('pi:') ? { ...defaultModelPolicy, enabled: false } : defaultModelPolicy);
 }
 
 export function effectiveModel(selection: ModelSelection, policy: ModelPolicy, profileRevision: string): EffectiveModel | undefined {
@@ -137,15 +138,18 @@ export function classifyFailure(failure: { code?: string; status?: number; messa
     failure.providerRetryAfterMs > 0 ? Math.min(failure.providerRetryAfterMs, 30 * period) : undefined;
   const code = failure.code ?? '';
   let kind: FailureKind = 'other';
-  if (/^Content Exists Risk(?:\s*\(request_id:[^)]+\))?$/i.test(message.trim()) ||
+  if (/^(?:Content Exists Risk(?:\s*\(request_id:[^)]+\))?|(?:Input|Output) data may contain inappropriate content\.?)$/i.test(message.trim()) ||
       /CONTENT_FILTER|CONTENT_POLICY|SAFETY_BLOCK/.test(code)) kind = 'content';
   else if (/\b(?:thought_signature|thoughtSignature)\b/i.test(message) && /missing|required|invalid|not valid/i.test(message)) {
     kind = 'history';
   } else if (status === 401 || /^(?:UNAUTHENTICATED|INVALID_API_KEY|INVALID_CREDENTIAL|INVALID_TOKEN|AUTH|AUTHENTICATION_ERROR)$/.test(code) ||
       /^\s*(?:invalid (?:token|api[ _-]?key)|incorrect api key)\b/i.test(message)) kind = 'authentication';
-  else if (status === 429 || /RATE_LIMIT|TOO_MANY_REQUESTS|RESOURCE_EXHAUSTED/.test(code)) kind = 'rate-limit';
-  else if ((status !== undefined && status >= 500) || status === 408 || /TIMEOUT|NETWORK|CONNECTION|TRANSPORT|EMPTY_RESPONSE|OVERLOADED|UNAVAILABLE|SERVER/.test(code)) {
+  else if (status === 429 || /\brate limit(?:ed| exceeded)?\b|too many requests/i.test(message) || /RATE_LIMIT|TOO_MANY_REQUESTS|RESOURCE_EXHAUSTED/.test(code)) kind = 'rate-limit';
+  else if (/^(?:overloaded|request timed out|connection error|fetch failed|service unavailable)\b/i.test(message) || (status !== undefined && status >= 500) || status === 408 || /TIMEOUT|NETWORK|CONNECTION|TRANSPORT|EMPTY_RESPONSE|OVERLOADED|UNAVAILABLE|SERVER/.test(code)) {
     kind = 'transient';
+  }
+  if (kind === 'content' && /^(?:Input |Output |Content Exists Risk)/i.test(message.trim())) {
+    return { kind, status, retryAfterMs, contentStage: /^Output /i.test(message.trim()) ? 'output' : 'input' };
   }
   return { kind, status, retryAfterMs };
 }
@@ -205,7 +209,7 @@ export class ModelHealth {
   policy: ModelPolicy;
 
   constructor(private readonly dir: string, private readonly session: string) {
-    this.policy = readModelPolicy(dir);
+    this.policy = readModelPolicy(dir, session);
     const saved = readOptional<HealthState>(modelHealthPath(dir));
     this.data = saved?.version === modelRecoveryProtocol && saved.session === session ? saved : {
       version: modelRecoveryProtocol, session, routes: {}, miscellaneous: [], cooldowns: [],
@@ -364,7 +368,9 @@ function summarize(data: HealthState | undefined, policy: ModelPolicy, now: numb
 }
 
 export function readModelHealth(dir: string) {
-  const summary = summarize(readOptional<HealthState>(modelHealthPath(dir)), readModelPolicy(dir), Date.now());
+  const data = readOptional<HealthState>(modelHealthPath(dir));
+  const policy = readModelPolicy(dir, data?.session);
+  const summary = summarize(data, policy, Date.now());
   const runtime = readOptional<{ processes?: { agent?: { report?: {
     model?: { next?: ModelSelection; pending?: ModelSelection; lastUsed?: ModelSelection };
     modelRecovery?: { protocol: number }; time?: number;

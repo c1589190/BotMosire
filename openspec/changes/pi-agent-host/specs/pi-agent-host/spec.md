@@ -96,9 +96,21 @@ The Pi extension SHALL reuse BotMosire's shared tool dispatch and management int
 - **WHEN** operators or the Agent call debug ask/reply, cancel, lifecycle restart, model get/list/set/restore, Inbox delivery status/resume, or QQ send/reply tools
 - **THEN** Pi SHALL use the existing Inbox ledger, return operation IDs for deferred restart, preserve single-send operation idempotency, and reject unsafe busy model changes with a reason
 
+#### Scenario: Deferred Pi selection
+
+- **WHEN** an operator or Agent sets or restores a model while Pi is busy
+- **THEN** BM SHALL persist the selection for the bound session and apply it when idle before the next Inbox injection, or reject an explicitly immediate change
+
+#### Scenario: Model health and recovery after native retries
+
+- **WHEN** Pi settles an Inbox batch after a model error
+- **THEN** BM SHALL expose deduplicated health through CLI and Agent tools and only initiate failover for eligible failures when enabled
+- **AND** BM SHALL exclude content refusals and cancellations, pause for explicit resume without an eligible candidate, and allow at most one continuation with positive evidence that no tool started
+- **AND** BM SHALL retain failed tool batches for review without replay during recovery
+
 #### Scenario: DSH-only operations on Pi
 
-- **WHEN** DSH presets, DSH launch configuration, or DSH model health/failover policy are invoked directly through CLI, MCP, or Pi tools
+- **WHEN** DSH presets or DSH launch configuration are invoked directly through CLI, MCP, or Pi tools
 - **THEN** BotMosire SHALL report a clear capability limitation and SHALL NOT execute a DSH-specific action
 
 ### Requirement: Pi persona and managed upgrades

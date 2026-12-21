@@ -60,7 +60,20 @@ export async function startPiProvider() {
       }
       res.write(sseChunk(id, model, {}, 'tool_calls'));
     } else if (response.parts) {
-      for (const part of response.parts) res.write(sseChunk(id, model, { content: part }));
+      for (const part of response.parts) {
+        if (part && typeof part === 'object') {
+          if (part.delayMs) {
+            await new Promise(resolve => {
+              const timer = setTimeout(resolve, part.delayMs);
+              res.once('close', () => { clearTimeout(timer); resolve(); });
+            });
+          }
+          if (res.destroyed) return;
+          res.write(sseChunk(id, model, { content: part.text ?? '' }));
+        } else {
+          res.write(sseChunk(id, model, { content: part }));
+        }
+      }
       res.write(sseChunk(id, model, {}, 'stop'));
     } else {
       res.write(sseChunk(id, model, { content: response.text ?? 'OK' }));

@@ -3,10 +3,13 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, 
 import { randomUUID } from 'node:crypto';
 import { connect, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
+import { classifyFailure, type ModelFailure } from './model-recovery.js';
+import type { ModelSelection } from './dsh-model.js';
 import { piPersona } from './pi-prompt.js';
 import { version } from './version.js';
 import { executeTool, nativeTools } from './mcp.js';
 import { readPluginCatalog } from './plugins.js';
+import { validateConditionalCancel, type PiProgressSnapshot, type ProgressPhase, type ToolSummary } from './responsiveness.js';
 
 interface BridgeConfig {
   protocol: number;
@@ -43,6 +46,26 @@ interface Offer {
   low?: { count: number; through: number; conversations: unknown[] };
   debug?: { requestId: string; expiresAt: number };
 }
+
+interface ProgressState {
+  hostGeneration: string;
+  generation: string;
+  batchId: string;
+  recovery: number;
+  phase: ProgressPhase;
+  startedAt: number;
+  lastProgressAt: number;
+  firstDeltaAt: number | null;
+  lastDeltaAt: number | null;
+  lastToolStartedAt: number | null;
+  lastToolEndedAt: number | null;
+  retryAt: number | null;
+  progressSeq: number;
+  maxSilenceMs: number;
+  endedAt: number | null;
+}
+
+const bridgeCapabilities = { progress: 1, cancel: 'conditional' } as const;
 
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -141,13 +164,29 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   const pluginDefinitions = new Map<string, { rawName: string; nativeName: string; definition: Record<string, unknown>; serialized: string }>();
   const injectedKeys = new Set<string>();
   const appendedTerminals = new Set<string>();
+  const pendingPath = join(dir, 'pi-model-pending.json');
+  function pendingModel() {
+    const saved = readJson<{sessionId: string; desired: ModelSelection}>(pendingPath);
+    return saved?.sessionId === config.sessionId ? saved.desired : undefined;
+  }
+  let changingModel = false;
+  let lastUsed: ModelSelection | null = null;
+  let attempts: Array<{ at: number; selection: ModelSelection; failure?: ModelFailure }> = [];
+  let responseStatus: number | undefined;
+  let toolStarted = false;
   let runBatches = new Set<string>();
   let runTools: Array<{ name: string; operation?: string; isError?: boolean }> = [];
   let turnCount = 0;
   let lastTurnOutcome: string | undefined;
   let settleOutcome: string | undefined;
-  let currentToolCalls = new Map<string, { name: string; operation?: string }>();
+  let currentToolCalls = new Map<string, { name: string; operation?: string; startedAt: number }>();
   let lastState = { busy: false, idle: true };
+  let activeBatch: { batchId: string; recovery: number } | null = null;
+  let progress: ProgressState | null = null;
+  let toolStats = new Map<string, { calls: number; totalMs: number; maxMs: number }>();
+  let humanTurn = false;
+  let humanPending = false;
+  let lastCancelAcceptedKey: string | undefined;
 
   const connected = () => !!socket && !socket.destroyed && welcomed;
 
@@ -158,7 +197,45 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   }
 
   function sendEvent(event: string, data: Record<string, unknown> = {}): void {
-    send({ type: 'event', event, generation, connectionId, pid: process.pid, ...data });
+    send({ type: 'event', event, generation, connectionId, hostGeneration: config.hostGeneration, pid: process.pid, ...data });
+  }
+
+  function toolSummary(): ToolSummary[] {
+    return [...toolStats.entries()].slice(0, 64).map(([name, stat]) => ({ name, ...stat }));
+  }
+
+  function progressSnapshot(now = Date.now()): PiProgressSnapshot | null {
+    if (!progress) return null;
+    const silenceMs = progress.phase === 'generating' ?
+      Math.max(0, now - progress.lastProgressAt) : 0;
+    return {
+      version: 1, hostGeneration: progress.hostGeneration, generation: progress.generation,
+      batchId: progress.batchId, recovery: progress.recovery, phase: progress.phase,
+      startedAt: progress.startedAt, lastProgressAt: progress.lastProgressAt,
+      firstDeltaAt: progress.firstDeltaAt, lastDeltaAt: progress.lastDeltaAt,
+      lastToolStartedAt: progress.lastToolStartedAt, lastToolEndedAt: progress.lastToolEndedAt,
+      retryAt: progress.retryAt, progressSeq: progress.progressSeq,
+      activeTools: currentToolCalls.size,
+      activeToolNames: [...new Set([...currentToolCalls.values()].map(call => call.name))].slice(0, 100),
+      tools: toolSummary(), maxSilenceMs: progress.maxSilenceMs, silenceMs,
+      endedAt: progress.endedAt,
+    };
+  }
+
+  function recordProgress(now: number, nextPhase?: ProgressPhase): void {
+    if (!progress) return;
+    if (progress.phase === 'generating' && now >= progress.lastProgressAt) {
+      progress.maxSilenceMs = Math.max(progress.maxSilenceMs, now - progress.lastProgressAt);
+    }
+    progress.lastProgressAt = Math.max(progress.lastProgressAt, now);
+    progress.progressSeq++;
+    if (nextPhase) progress.phase = nextPhase;
+  }
+
+  function markRetry(now = Date.now()): void {
+    if (!progress || progress.phase === 'settled') return;
+    progress.retryAt = now;
+    recordProgress(now, 'retrying');
   }
 
   function reportState(extra: Record<string, unknown> = {}): void {
@@ -168,7 +245,9 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     send({ type: 'heartbeat', time: Date.now(), idle, busy: !idle, promptActive: promptDepth > 0,
       toolsReady: toolReady, tools: [...activeTools], model: modelSelection(ctxRef),
       leafId: ctxRef.sessionManager?.getLeafId?.() ?? null, modelControl: true,
-      error: boundError, ...extra });
+      error: boundError, generation, connectionId, hostGeneration: config.hostGeneration,
+      modelRecovery: 1, lastUsed, pendingModel: pendingModel() ?? null,
+      capabilities: bridgeCapabilities, progress: progressSnapshot(), ...extra });
   }
 
   function startHeartbeat(): void {
@@ -205,6 +284,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
         busy: !!ctxRef && !ctxRef.isIdle?.(), promptActive: promptDepth > 0,
         toolsReady: toolReady, tools: [...activeTools], model: modelSelection(ctxRef),
         leafId: ctxRef?.sessionManager?.getLeafId?.() ?? null, modelControl: true, error: boundError,
+        capabilities: bridgeCapabilities, progress: progressSnapshot(),
       }) + '\n');
     });
     current.on('data', chunk => {
@@ -260,6 +340,36 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
       }
       return;
     }
+    if (message.type === 'conditional-cancel') {
+      const request = message.request;
+      const validation = validateConditionalCancel(request, {
+        hostGeneration: config.hostGeneration, extensionGeneration: generation, connectionId,
+        activeBatch, snapshot: progressSnapshot(), humanActive: humanTurn, humanPending,
+        promptActive: promptDepth > 0, idle: !ctxRef || ctxRef.isIdle?.() !== false,
+        alreadyAccepted: !!request && typeof request === 'object' &&
+          lastCancelAcceptedKey === `${String((request as any).batchId)}:${Number((request as any).recovery ?? 0)}`,
+      });
+      const data = {
+        requestId: request && typeof request === 'object' ? String((request as any).id ?? '') : '',
+        batchId: request && typeof request === 'object' ? String((request as any).batchId ?? '') : '',
+        recovery: request && typeof request === 'object' ? Number((request as any).recovery ?? 0) : 0,
+        progressSeq: request && typeof request === 'object' ? Number((request as any).progressSeq ?? -1) : -1,
+      };
+      if (!validation.accepted) {
+        sendEvent('cancel-result', { ...data, accepted: false, reason: validation.reason });
+        return;
+      }
+      lastCancelAcceptedKey = `${data.batchId}:${data.recovery}`;
+      sendEvent('cancel-result', { ...data, accepted: true });
+      if (ctxRef && typeof ctxRef.abort === 'function') {
+        try { ctxRef.abort(); }
+        catch (error) {
+          sendEvent('cancel-result', { ...data, accepted: false, reason: 'abort-failed' });
+          sendEvent('violation', { code: 'CONDITIONAL_CANCEL_FAILED', message: describe(error) });
+        }
+      }
+      return;
+    }
     if (message.type === 'shutdown') {
       try { ctxRef?.shutdown?.(); } catch { /* Pi may already be stopping. */ }
       return;
@@ -283,7 +393,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   async function handleModel(request: any): Promise<unknown> {
     if (!ctxRef) throw new Error('The Pi session is not ready');
     const ctx = ctxRef;
-    const current = () => ({ sessionId: config.sessionId, next: modelSelection(ctx), lastUsed: modelSelection(ctx), pending: null });
+    const current = () => currentFor(ctx);
     if (!request || typeof request !== 'object') throw new Error('Invalid model request');
     if (request.action === 'get') return current();
     if (request.action === 'list') {
@@ -307,10 +417,9 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
       const saved = readJson<{ sessionId: string; previous: { provider: string; model: string; reasoningEffort?: string } }>(
         join(dir, 'pi-model-previous.json'));
       if (!saved || saved.sessionId !== config.sessionId || !saved.previous) throw new Error('No previous BotMosire model selection');
-      return await applyModel(ctx, saved.previous);
+      return await applyModel(ctx, saved.previous, request);
     }
     if (request.action === 'set') {
-      if (!ctx.isIdle()) throw new Error('Pi model changes require an idle session; wait for the current turn to finish');
       const before = modelSelection(ctx);
       const provider = request.provider ?? before?.provider;
       const id = request.model ?? before?.model;
@@ -318,10 +427,23 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
       const inherited = provider === before?.provider && id === before?.model ? before?.reasoningEffort : undefined;
       const effort = request.reasoningEffort === undefined ? inherited : request.reasoningEffort ?? undefined;
       const desired = { provider, model: id, ...(effort === undefined || effort === null ? {} : { reasoningEffort: String(effort) }) };
-      return await applyModel(ctx, desired);
+      return await applyModel(ctx, desired, request);
     }
-    if (request.action === 'fallback') {
-      throw new Error('DSH-style model failover is unavailable with the Pi host; use Pi native retries or set a model explicitly');
+    if (request.action === 'activate' || request.action === 'fallback') {
+      if (request.action === 'fallback' && pendingModel()) throw new Error('Pi has a pending model change');
+      const desired = request.action === 'activate' ? pendingModel() : request.selection;
+      if (!desired || !sameModel(request.expected, modelSelection(ctx))) throw new Error('Model selection changed');
+      try {
+        return await applyModel(ctx, desired, { apply: 'immediate' });
+      } catch (error) {
+        if (request.action === 'activate' && ctx.isIdle() && !changingModel &&
+            !ctx.hasPendingMessages?.() && !promptDepth && sameModel(pendingModel() ?? null, desired)) {
+          rmSync(pendingPath, { force: true });
+          reportState();
+          tryInject();
+        }
+        throw error;
+      }
     }
     throw new Error('Invalid model operation');
   }
@@ -348,7 +470,8 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     return allowed;
   }
 
-  async function applyModel(ctx: any, desired: { provider: string; model: string; reasoningEffort?: string }): Promise<unknown> {
+  async function applyModel(ctx: any, desired: ModelSelection, request: { apply?: string }): Promise<unknown> {
+    if (changingModel) throw new Error('A Pi model switch is in progress');
     const registry = ctx.modelRegistry;
     const model = registry?.find?.(desired.provider, desired.model);
     if (!model) throw new Error('The selected provider/model is unavailable');
@@ -360,6 +483,20 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
       if (!levels.includes(desired.reasoningEffort)) throw new Error('Invalid reasoning effort');
     }
     const before = modelSelection(ctx);
+    const busy = !ctx.isIdle() || ctx.hasPendingMessages?.() || promptDepth > 0;
+    if (busy && request.apply === 'immediate') throw new Error('Pi model changes require an idle session');
+    if (busy || request.apply === 'next-turn') {
+      durableWrite(pendingPath, { sessionId: config.sessionId, desired });
+      reportState();
+      return { ...currentFor(ctx), desired, activation: 'next-turn', saved: true };
+    }
+    changingModel = true;
+    try {
+      return await commitModel(ctx, model, before, desired);
+    } finally { changingModel = false; tryInject(); }
+  }
+
+  async function commitModel(ctx: any, model: unknown, before: ModelSelection | null, desired: ModelSelection) {
     if (!sameModel(before, desired)) {
       if (typeof pi.setModel !== 'function') throw new Error('This Pi version cannot change models from an extension');
       const ok = await pi.setModel(model);
@@ -370,12 +507,15 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     }
     durableWrite(join(dir, 'pi-model-previous.json'), { sessionId: config.sessionId, previous: before });
     const after = modelSelection(ctx);
+    if (!after || after.provider !== desired.provider || after.model !== desired.model) throw new Error('Pi did not confirm the model change');
+    rmSync(pendingPath, { force: true });
+    reportState();
     sendEvent('model', { model: after });
     return { ...currentFor(ctx), previous: before, desired: after, activation: 'immediate', saved: true };
   }
 
   function currentFor(ctx: any) {
-    return { sessionId: config.sessionId, next: modelSelection(ctx), lastUsed: modelSelection(ctx), pending: null };
+    return { sessionId: config.sessionId, next: modelSelection(ctx), lastUsed, pending: pendingModel() ?? null };
   }
 
   function sameModel(a: { provider: string; model: string; reasoningEffort?: string } | null,
@@ -394,7 +534,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     const key = offerKey(offer);
     if (offer.sessionId !== config.sessionId && offer.sessionId !== 'pi:' + config.sessionId) { pendingOffer = undefined; return; }
     if (offer.debug && offer.debug.expiresAt <= Date.now()) { pendingOffer = undefined; return; }
-    if (!ctx.isIdle() || ctx.hasPendingMessages?.() || promptDepth > 0) return;
+    if (changingModel || pendingModel() || !ctx.isIdle() || ctx.hasPendingMessages?.() || promptDepth > 0) return;
     if (injectedKeys.has(key) || hasInjection(ctx.sessionManager.getEntries(), offer.id, offer.recovery ?? 0)) {
       pendingOffer = undefined;
       return;
@@ -627,11 +767,38 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   pi.on('ui_prompt_start', () => { promptDepth++; reportState(); });
   pi.on('ui_prompt_end', () => { promptDepth = Math.max(0, promptDepth - 1); reportState(); tryInject(); });
 
+  pi.on('input', (event: any) => {
+    if (disposed) return;
+    if (event?.source !== 'extension') humanPending = true;
+  });
+
   pi.on('before_agent_start', (event: any) => {
     if (disposed) return;
+    const now = Date.now();
     const details = event?.messageType === 'custom' ? event.message?.details : undefined;
     if (details && typeof details === 'object' && typeof details.batchId === 'string' && details.host === 'pi') {
-      runBatches.add(`${details.batchId}:${Number(details.recovery ?? 0)}`);
+      const batchId = details.batchId;
+      const recovery = Number(details.recovery ?? 0);
+      attempts = [];
+      toolStarted = false;
+      runBatches.add(`${batchId}:${recovery}`);
+      activeBatch = { batchId, recovery };
+      humanTurn = false;
+      humanPending = false;
+      lastCancelAcceptedKey = undefined;
+      toolStats = new Map();
+      currentToolCalls.clear();
+      progress = {
+        hostGeneration: config.hostGeneration, generation, batchId, recovery, phase: 'starting',
+        startedAt: now, lastProgressAt: now, firstDeltaAt: null, lastDeltaAt: null,
+        lastToolStartedAt: null, lastToolEndedAt: null, retryAt: null, progressSeq: 1,
+        maxSilenceMs: 0, endedAt: null,
+      };
+    } else if (event?.messageType === 'user') {
+      humanTurn = true;
+      humanPending = false;
+      activeBatch = null;
+      progress = null;
     }
     sendEvent('run-start', { messageType: event?.messageType ?? 'unknown' });
     reportState();
@@ -646,6 +813,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   pi.on('turn_end', (event: any) => {
     turnCount++;
     lastTurnOutcome = typeof event?.outcome === 'string' ? event.outcome : 'unknown';
+    if (lastTurnOutcome === 'error') markRetry();
     sendEvent('turn-end', { outcome: lastTurnOutcome, turnIndex: event?.turnIndex });
     reportState();
   });
@@ -657,8 +825,37 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     sendEvent('agent-end', {});
     reportState();
   });
+  pi.on('before_provider_request', () => {
+    responseStatus = undefined;
+    if (disposed || !activeBatch || !progress || humanTurn || currentToolCalls.size ||
+        progress.phase === 'compacting' || progress.phase === 'settled') return;
+    recordProgress(Date.now(), 'generating');
+  });
+  pi.on('after_provider_response', (event: any) => {
+    if (disposed) return;
+    if (typeof event?.status === 'number' && event.status >= 400) {
+      responseStatus = event.status;
+      markRetry();
+    }
+  });
+  pi.on('message_update', (event: any) => {
+    if (disposed || !progress || !activeBatch || humanTurn) return;
+    if (event?.message?.role !== 'assistant') return;
+    const assistantEvent = event?.assistantMessageEvent;
+    const delta = assistantEvent && typeof assistantEvent.delta === 'string' ? assistantEvent.delta : '';
+    if (!delta) return;
+    const now = Date.now();
+    progress.firstDeltaAt ??= now;
+    progress.lastDeltaAt = now;
+    recordProgress(now, currentToolCalls.size ? 'tool' : 'generating');
+  });
   pi.on('agent_settled', (event: any) => {
     const outcome = event?.aborted ? 'aborted' : (settleOutcome ?? lastTurnOutcome ?? 'unknown');
+    if (progress && progress.phase !== 'settled') {
+      const now = Date.now();
+      recordProgress(now, 'settled');
+      progress.endedAt = now;
+    }
     for (const key of runBatches) {
       const [batchId, recoveryText] = key.split(':');
       const recovery = Number(recoveryText);
@@ -666,6 +863,8 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
       const data = {
         protocol: 1, host: 'pi', batchId, recovery, outcome, aborted: event?.aborted === true,
         turns: turnCount, tools: runTools.slice(-256), settledAt: Date.now(),
+        attempts, safeToRetry: !toolStarted && !runTools.length && !humanPending && !humanTurn &&
+          runBatches.size === 1 && attempts.length > 0 && attempts.every(attempt => !!attempt.failure),
         generation, connectionId, pid: process.pid, hostGeneration: config.hostGeneration,
       };
       try {
@@ -675,7 +874,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
         sendEvent('terminal-error', { batchId, recovery, message: describe(error) });
       }
       send({ type: 'terminal', batchId, recovery, outcome, aborted: event?.aborted === true,
-        tools: data.tools, generation, connectionId, pid: process.pid });
+        tools: data.tools, generation, connectionId, pid: process.pid, hostGeneration: config.hostGeneration });
     }
     runBatches.clear();
     runTools = [];
@@ -683,11 +882,29 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     settleOutcome = undefined;
     lastTurnOutcome = undefined;
     currentToolCalls.clear();
+    activeBatch = null;
+    humanTurn = false;
+    humanPending = false;
+    lastCancelAcceptedKey = undefined;
     requestHeartbeatSoon();
   });
 
   pi.on('message_end', (event: any) => {
     const message = event?.message;
+    if (message?.role === 'assistant') {
+      const selection = modelSelection(ctxRef);
+      if (selection && message.provider && message.model) {
+        lastUsed = { ...selection, provider: message.provider, model: message.model };
+        if (activeBatch && message.stopReason !== 'aborted') {
+          const failure = message.stopReason === 'error' ? classifyFailure({ status: responseStatus,
+            message: message.errorMessage }) : undefined;
+          attempts.push({ at: Date.now(), selection: lastUsed, failure });
+          if (attempts.length > 100) attempts.shift();
+        }
+      }
+      if (message.stopReason === 'error') markRetry();
+      else if (progress?.phase === 'generating') recordProgress(Date.now(), 'starting');
+    }
     if (message?.role !== 'custom' || message?.customType !== 'botmosire-inbox') return;
     const details = message.details;
     if (details && typeof details === 'object' && typeof details.batchId === 'string' && details.host === 'pi') {
@@ -698,18 +915,37 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
   });
 
   pi.on('tool_execution_start', (event: any) => {
+    toolStarted = true;
+    const now = Date.now();
     const args = event?.args && typeof event.args === 'object' ? event.args : {};
     currentToolCalls.set(String(event?.toolCallId ?? ''), {
       name: String(event?.toolName ?? 'unknown'),
       ...(typeof args.operation === 'string' && /^[a-zA-Z0-9_.:-]{1,100}$/.test(args.operation) ? { operation: args.operation } : {}),
+      startedAt: now,
     });
+    if (progress && !humanTurn) {
+      progress.lastToolStartedAt = now;
+      recordProgress(now, 'tool');
+    }
   });
   pi.on('tool_execution_end', (event: any) => {
+    const now = Date.now();
     const call = currentToolCalls.get(String(event?.toolCallId ?? ''));
     currentToolCalls.delete(String(event?.toolCallId ?? ''));
-    runTools.push({ name: call?.name ?? String(event?.toolName ?? 'unknown'),
-      ...(call?.operation ? { operation: call.operation } : {}), isError: event?.isError === true });
-    sendEvent('tool-end', { toolName: call?.name ?? event?.toolName, operation: call?.operation, isError: event?.isError === true });
+    const name = call?.name ?? String(event?.toolName ?? 'unknown');
+    runTools.push({ name, ...(call?.operation ? { operation: call.operation } : {}), isError: event?.isError === true });
+    if (progress && !humanTurn) {
+      const duration = Math.max(0, typeof event?.durationMs === 'number' && Number.isFinite(event.durationMs) ?
+        event.durationMs : now - (call?.startedAt ?? now));
+      const stat = toolStats.get(name) ?? { calls: 0, totalMs: 0, maxMs: 0 };
+      stat.calls++;
+      stat.totalMs += duration;
+      stat.maxMs = Math.max(stat.maxMs, duration);
+      toolStats.set(name, stat);
+      progress.lastToolEndedAt = now;
+      recordProgress(now, currentToolCalls.size ? 'tool' : 'starting');
+    }
+    sendEvent('tool-end', { toolName: name, operation: call?.operation, isError: event?.isError === true });
   });
 
   pi.on('model_select', (event: any) => {
@@ -720,15 +956,25 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     sendEvent('model', { model: modelSelection(ctxRef) });
     reportState();
   });
+  pi.on('session_before_compact', () => {
+    if (disposed || !progress || humanTurn) return;
+    recordProgress(Date.now(), 'compacting');
+  });
   pi.on('session_compact', (event: any) => {
+    if (progress && !humanTurn) recordProgress(Date.now(), event?.willRetry ? 'retrying' : 'starting');
     sendEvent('compaction', { reason: event?.reason, willRetry: event?.willRetry });
+    reportState();
   });
   pi.on('session_compact_failed', (event: any) => {
+    if (progress && !humanTurn) recordProgress(Date.now(), event?.willRetry ? 'retrying' : 'starting');
     sendEvent('compaction-failed', { reason: event?.reason, aborted: event?.aborted === true });
+    reportState();
   });
 
   pi.on('session_shutdown', (event: any) => {
     if (disposed) return;
+    activeBatch = null;
+    progress = null;
     sendEvent('shutdown', { reason: event?.reason ?? 'quit' });
     if (event?.reason && !['quit', 'reload'].includes(event.reason)) {
       sendEvent('violation', { code: 'SESSION_REPLACED', message: `Pi session ended with reason ${event.reason}` });

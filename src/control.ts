@@ -143,14 +143,39 @@ export function validateCommand(value: unknown): Command {
   if (value.length === 2 && action === 'qq-message-get') return [action, checkSequence(id)];
   if (value.length === 2 && (action === 'qq-search' || action === 'qq-mentions') && id &&
       typeof id === 'object' && !Array.isArray(id)) {
-    const { account, kind, peer, messageId, batchId, before, since, limit = 20, term } = id;
+    const { account, kind, peer, messageId, batchId, before, since, until, sender, segmentTypes, compact, limit = 20, term } = id;
+    if (action === 'qq-mentions' && (until !== undefined || sender !== undefined || segmentTypes !== undefined || compact !== undefined)) {
+      throw new Error('qq_mentions does not accept sender, segmentTypes, until, or compact');
+    }
+    if (since !== undefined && until !== undefined && since >= until) {
+      throw new Error('qq_search since must be earlier than until');
+    }
+    if (sender !== undefined && !qqPeer(sender)) throw new Error('qq_search sender must be a non-empty QQ ID');
+    if (segmentTypes !== undefined && (!Array.isArray(segmentTypes) || segmentTypes.length === 0 || segmentTypes.length > 16 ||
+        !segmentTypes.every(type => typeof type === 'string' && /^[A-Za-z0-9_.-]{1,40}$/.test(type)))) {
+      throw new Error('qq_search segmentTypes must be a non-empty list of message segment types');
+    }
+    if (compact !== undefined && typeof compact !== 'boolean') throw new Error('qq_search compact must be a boolean');
     if ((account === undefined || qqPeer(account)) && (kind === undefined || kind === 'group' || kind === 'private') &&
         (peer === undefined || qqPeer(peer)) && (batchId === undefined || (typeof batchId === 'string' && uuidPattern.test(batchId))) &&
         (messageId === undefined || (typeof messageId === 'string' && /^-?[0-9]{1,24}$/.test(messageId))) &&
         (before === undefined || integer(before, 1)) && (since === undefined || integer(since, 0)) &&
+        (until === undefined || integer(until, 0)) &&
         (term === undefined || (typeof term === 'string' && term.trim() && term.length <= 500)) && integer(limit, 1, 30)) {
-      return [action, { account, kind, peer, messageId, batchId, before, since, limit, term }];
+      return [action, action === 'qq-search' ?
+        { account, kind, peer, messageId, batchId, before, since, until, sender,
+          segmentTypes: segmentTypes as string[] | undefined, limit, term, compact } :
+        { account, kind, peer, messageId, batchId, before, since, limit, term }];
     }
+    if (account !== undefined && !qqPeer(account)) throw new Error('qq_search account must be a QQ ID');
+    if (peer !== undefined && !qqPeer(peer)) throw new Error('qq_search peer must be a QQ ID');
+    if (messageId !== undefined && (typeof messageId !== 'string' || !/^-?[0-9]{1,24}$/.test(messageId))) throw new Error('Invalid qq_search messageId');
+    if (batchId !== undefined && (typeof batchId !== 'string' || !uuidPattern.test(batchId))) throw new Error('Invalid qq_search batchId');
+    if (before !== undefined && !integer(before, 1)) throw new Error('Invalid qq_search before');
+    if (since !== undefined && !integer(since, 0)) throw new Error('Invalid qq_search since');
+    if (until !== undefined && !integer(until, 0)) throw new Error('Invalid qq_search until');
+    if (!integer(limit, 1, 30)) throw new Error('qq_search limit must be an integer from 1 to 30');
+    if (term !== undefined && (typeof term !== 'string' || !term.trim() || term.length > 500)) throw new Error('Invalid qq_search term');
   }
   if (value.length === 2 && action === 'qq-operation-status') return [action, checkOperation(id)];
   if (value.length === 2 && action === 'qq-send-forward' && id && typeof id === 'object' && !Array.isArray(id)) {

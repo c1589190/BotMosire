@@ -21,7 +21,14 @@ const panelFilter = { source: string, kind: { ...string, enum: ['private', 'grou
 const forwardPath = { type: 'array', maxItems: maxForwardDepth, items: { type: 'object',
   properties: { node: index, segment: index }, required: ['node', 'segment'], additionalProperties: false } };
 const boardFilters = { account: string, kind: { ...string, enum: ['private', 'group'] }, peer: string,
-  before: positive, since: { ...index, description: 'Earliest message time in Unix milliseconds.' }, limit, batchId: string };
+  before: positive, since: { ...index, description: 'Earliest message time in Unix milliseconds (inclusive). Missing sent times use receive time.' }, limit, batchId: string };
+const searchFilters = { ...boardFilters,
+  sender: { ...string, description: 'Only messages sent by this QQ user ID.' },
+  segmentTypes: { type: 'array', minItems: 1, maxItems: 16, items: { ...string, minLength: 1, maxLength: 40 },
+    description: 'Match messages containing any of these message segment types, e.g. video, file, image.' },
+  until: { ...index, description: 'Exclusive message time upper bound in Unix milliseconds. Uses sent time, falling back to receive time.' },
+  compact: { type: 'boolean', description: 'Return bounded previews (120 Unicode code points), sender, time, segmentTypes and no raw segments or media data. Fetch details with qq_message_get using sequence.' },
+};
 const messageParts = { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object',
   properties: { type: { ...string, enum: ['text', 'image', 'face', 'at', 'reply', 'record', 'video'] },
     value: { ...string, description: 'Text, an absolute local media path, a QQ ID, or a local message sequence for a quote.' } },
@@ -35,13 +42,13 @@ tools.push(
   { name: 'plugins', description: 'List, load, reload or unload a local BotMosire Node plugin. Built-in Inbox HTTP uses entry inbox-http.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['list', 'load', 'reload', 'unload'] },
       id: string, entry: string, config: { type: 'object' } }, additionalProperties: false, required: ['action'] } },
-  { name: 'metrics', description: 'Read recent CPU, memory and pipeline timing samples for this BotMosire instance.',
+  { name: 'metrics', description: 'Read recent CPU, memory, pipeline timing samples, and up to 200 recent batch summaries for this BotMosire instance.',
     inputSchema: { type: 'object', properties: { limit: { ...positive, maximum: 120 } }, additionalProperties: false, required: [] } },
   { name: 'bm_config', description: 'Describe, read, update, or reset BotMosire runtime settings. Get the scope before updating. DSH launch changes return an operation ID.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['describe', 'get', 'update', 'reset'] },
       scope: { ...string, enum: ['inbox', 'onebot', 'dsh', 'debug'] }, patch: { type: 'object' }, expectedRevision: string },
       additionalProperties: false, required: ['action', 'scope'] } },
-  { name: 'harness_model', description: 'Inspect or change the bound host model. With DSH, cross-model changes while busy default to the next turn and health/policy/resume manage failover. With Pi, get/list/set/restore use the native Pi model registry while busy changes are rejected.',
+  { name: 'harness_model', description: 'Inspect or change the bound host model. Use get/list/set/restore on Pi or DSH. Busy Pi changes queue until idle unless apply=immediate. Use health/policy/resume for failover. Pi retries natively before BM recovery.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore', 'health', 'policy', 'resume'] },
       provider: string, model: string, reasoningEffort: { type: ['string', 'null'] },
       apply: { ...string, enum: ['next-turn', 'immediate'] }, patch: { type: 'object' } },
@@ -84,8 +91,8 @@ tools.push(
       before: positive, limit }, additionalProperties: false, required: [] } },
   { name: 'qq_mentions', description: 'Read retained QQ mentions, including from completed Inbox batches.',
     inputSchema: { type: 'object', properties: boardFilters, additionalProperties: false, required: [] } },
-  { name: 'qq_search', description: 'Page local QQ messages by conversation, QQ message ID, batch, date, or text.',
-    inputSchema: { type: 'object', properties: { ...boardFilters, term: string, messageId: string }, additionalProperties: false, required: [] } },
+  { name: 'qq_search', description: 'Page local QQ messages by conversation, sender, segmentTypes, time range [since, until), QQ message ID, batch, or text. Filters apply before sequence-descending paging. Example for a user\'s recent videos: {"account":"111","kind":"group","peer":"333","sender":"222","segmentTypes":["video"],"limit":10}. Set compact:true for bounded previews (120 Unicode code points) without raw segments, then fetch details with qq_message_get.',
+    inputSchema: { type: 'object', properties: { ...searchFilters, term: string, messageId: string }, additionalProperties: false, required: [] } },
   { name: 'qq_message_get', description: 'Read a single QQ message by its local sequence.',
     inputSchema: { type: 'object', properties: { sequence: positive }, additionalProperties: false, required: ['sequence'] } },
   { name: 'qq_capabilities', description: 'Show QQ provider version and capability evidence.',
@@ -297,13 +304,6 @@ export async function executeTool(dir: string, name: unknown, input: unknown, na
   if (name === 'harness_status') return readStatus(dir);
   if (name === 'harness_model' && args.action === 'health') {
     validateCommand(['model-recovery', args]);
-    try {
-      const status = readStatus(dir) as { host?: string };
-      if (status.host === 'pi') throw new Error('Model health failover is DSH-specific and unavailable with the Pi host; Pi retries natively');
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('unavailable with the Pi host')) throw error;
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
     return readModelHealth(dir);
   }
   if (name === 'metrics') {

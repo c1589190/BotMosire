@@ -12,6 +12,8 @@ import { capturePiContextBatch, newestContextLine, piBindingKey, PiSessionIndex,
   type PiBatchEvidence, type PiSessionInfo } from './pi-session.js';
 import { contextBatchFile, type ContextBatch } from './memory-format.js';
 import { operationIdPattern } from './dsh-operations.js';
+import { sanitizeCapabilities, sanitizeProgressSnapshot, type ConditionalCancelRequest, type PiCapabilities,
+  type PiProgressSnapshot } from './responsiveness.js';
 
 export const piProtocolVersion = 1;
 export const piLeaseMs = 4000;
@@ -45,9 +47,12 @@ export interface PiReport {
   toolsTransport: 'native';
   tools: string[];
   mcp: 'connected' | 'disconnected';
-  model?: { next: PiModelSelection | null; lastUsed: PiModelSelection | null; pending: null };
+  model?: { next: PiModelSelection | null; lastUsed: PiModelSelection | null; pending: PiModelSelection | null };
+  modelRecovery?: { protocol: number; revision: string };
   modelControl?: boolean;
-  modelRecovery?: { protocol: number; revision: string; active: { enabled: boolean; phase: string } };
+  capabilities?: PiCapabilities;
+  progress?: PiProgressSnapshot;
+  progressStatus?: 'available' | 'unsupported' | 'disconnected' | 'stale' | 'missing';
   pid: number | null;
   tmuxPid: number | null;
   error?: string;
@@ -77,6 +82,8 @@ interface PiHello {
   leafId?: string | null;
   modelControl?: boolean;
   error?: string;
+  capabilities?: unknown;
+  progress?: unknown;
 }
 
 interface OwnerFile {
@@ -121,10 +128,43 @@ interface Connection {
   toolsReady: boolean;
   tools: string[];
   model: PiModelSelection | null;
+  pendingModel?: PiModelSelection | null;
+  lastUsed?: PiModelSelection | null;
+  modelRecovery?: boolean;
   modelControl: boolean;
   leafId: string | null;
   error?: string;
   buffer: string;
+  capabilities?: PiCapabilities;
+  progress?: PiProgressSnapshot;
+  progressAt?: number;
+}
+
+export interface PiCancelRequestFile {
+  protocol: 1;
+  host: 'pi';
+  batchId: string;
+  recovery: number;
+  requestId: string;
+  hostGeneration: string;
+  extensionGeneration: string;
+  connectionId: string;
+  progressSeq: number;
+  state: 'REQUESTED' | 'ACCEPTED' | 'REJECTED' | 'PENDING_RECOVERY';
+  requestedAt: number;
+  acceptedAt?: number | null;
+  rejectedAt?: number | null;
+  reason?: string;
+}
+
+export interface PiCancelResult {
+  id: string;
+  accepted: boolean;
+  reason?: string;
+  batchId?: string;
+  recovery?: number;
+  progressSeq?: number;
+  at: number;
 }
 
 function describe(error: unknown): string {
@@ -258,6 +298,7 @@ export class PiRuntime {
   private contextThrough = 0;
   private contextInitialized = false;
   private modelRequests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  private cancelResults = new Map<string, PiCancelResult>();
   private readonly originalBin: string;
   private readonly originalExtension: string;
   private adoptChecked = false;
@@ -347,6 +388,7 @@ export class PiRuntime {
   private intentsDir(): string { return join(this.dir, 'pi-intents'); }
   private evidenceDir(): string { return join(this.dir, 'pi-evidence'); }
   private injectingDir(): string { return join(this.dir, 'pi-injecting'); }
+  private cancelRequestsDir(): string { return join(this.dir, 'pi-cancel-requests'); }
 
   intentPath(batch: Batch): string {
     return join(this.intentsDir(), `${batch.id}-${recoveryNumber(batch)}.json`);
@@ -358,6 +400,29 @@ export class PiRuntime {
 
   injectingMarkerPath(batch: Batch): string {
     return join(this.injectingDir(), `${batch.id}-${recoveryNumber(batch)}.json`);
+  }
+
+  cancelRequestPath(batch: Batch): string {
+    return join(this.cancelRequestsDir(), `${batch.id}-${recoveryNumber(batch)}.json`);
+  }
+
+  readCancelRequest(batch: Batch): PiCancelRequestFile | undefined {
+    const value = readOptional<PiCancelRequestFile>(this.cancelRequestPath(batch));
+    if (!value) return;
+    if (value.protocol !== 1 || value.host !== 'pi' || value.batchId !== batch.id ||
+        value.recovery !== recoveryNumber(batch) || typeof value.requestId !== 'string' ||
+        typeof value.state !== 'string' || !['REQUESTED', 'ACCEPTED', 'REJECTED', 'PENDING_RECOVERY'].includes(value.state) ||
+        !Number.isFinite(value.requestedAt)) throw new Error('Invalid Pi cancel request marker');
+    return value;
+  }
+
+  writeCancelRequest(batch: Batch, value: PiCancelRequestFile): void {
+    privateDirectory(this.cancelRequestsDir());
+    writeJson(this.cancelRequestPath(batch), value, true);
+  }
+
+  clearCancelRequest(batch: Batch): void {
+    rmSync(this.cancelRequestPath(batch), { force: true });
   }
 
   hasIntent(batch: Batch): boolean {
@@ -404,6 +469,7 @@ export class PiRuntime {
   clearBatchFiles(batch: Batch): void {
     rmSync(this.intentPath(batch), { force: true });
     rmSync(this.injectingMarkerPath(batch), { force: true });
+    rmSync(this.cancelRequestPath(batch), { force: true });
   }
 
   evidence(batch: Batch): PiBatchEvidence {
@@ -740,10 +806,16 @@ export class PiRuntime {
       toolsTransport: 'native',
       tools: connection?.tools ?? [],
       mcp: connection?.toolsReady ? 'connected' : 'disconnected',
-      model: connection ? { next: connection.model, lastUsed: null, pending: null } : undefined,
+      model: connection ? { next: connection.model, lastUsed: connection.lastUsed ?? null, pending: connection.pendingModel ?? null } : undefined,
+      modelRecovery: connection?.modelRecovery ? { protocol: 1, revision: 'pi' } : undefined,
       modelControl: connection?.modelControl,
       pid: this.piPid ?? null,
       tmuxPid: this.serverPid ?? null,
+      capabilities: connection?.capabilities,
+      ...(connection && fresh && connection.capabilities?.progress === 1 && connection.progress ?
+        { progress: connection.progress } : {}),
+      progressStatus: !connection ? 'disconnected' : !fresh ? 'stale' :
+        connection.capabilities?.progress !== 1 ? 'unsupported' : connection.progress ? 'available' : 'missing',
       error,
       promptActive: connection?.promptActive,
       leafId: connection?.leafId,
@@ -790,6 +862,24 @@ export class PiRuntime {
     if (!connection) throw new Error('Pi session is not ready');
     this.writeLine(connection.socket, { type: 'cancel', id: randomUUID() });
     return { requested: true };
+  }
+
+  conditionalCancel(request: ConditionalCancelRequest): { sent: true } {
+    const connection = this.connection;
+    if (!connection || !this.report()?.ready) throw new Error('Pi session is not ready');
+    if (connection.capabilities?.cancel !== 'conditional' || connection.capabilities?.progress !== 1) {
+      throw new Error('The active Pi bridge does not support conditional cancellation');
+    }
+    this.writeLine(connection.socket, { type: 'conditional-cancel', request });
+    return { sent: true };
+  }
+
+  readCancelResult(requestId: string): PiCancelResult | undefined {
+    return this.cancelResults.get(requestId);
+  }
+
+  clearCancelResult(requestId: string): void {
+    this.cancelResults.delete(requestId);
   }
 
   async modelCommand(request: Record<string, unknown>): Promise<unknown> {
@@ -902,13 +992,19 @@ export class PiRuntime {
       provider: String(hello.model.provider), model: String(hello.model.model),
       ...(hello.model.reasoningEffort ? { reasoningEffort: String(hello.model.reasoningEffort) } : {}),
     } : null;
+    const extensionGeneration = String(hello.generation);
+    const capabilities = sanitizeCapabilities(hello.capabilities);
+    const progress = sanitizeProgressSnapshot(hello.progress,
+      { hostGeneration: this.generation, generation: extensionGeneration });
     const connection: Connection = {
-      socket, connectionId: String(hello.connectionId), generation: String(hello.generation), pid: hello.pid,
+      socket, connectionId: String(hello.connectionId), generation: extensionGeneration, pid: hello.pid,
       start: info.start, hello, lastSeen: Date.now(), idle: hello.idle === true, busy: hello.busy === true,
       promptActive: hello.promptActive === true, toolsReady: hello.toolsReady === true,
       tools: Array.isArray(hello.tools) ? hello.tools.filter(name => typeof name === 'string').slice(0, 200) : [],
       model, modelControl: hello.modelControl === true, leafId: typeof hello.leafId === 'string' ? hello.leafId : null,
       error: typeof hello.error === 'string' ? hello.error.slice(0, 300) : undefined, buffer: '',
+      ...(capabilities ? { capabilities } : {}),
+      ...(progress ? { progress, progressAt: Date.now() } : {}),
     };
     if (!connection.connectionId || !connection.generation) throw new Error('Pi extension handshake is incomplete');
     const previous = this.connection;
@@ -940,6 +1036,9 @@ export class PiRuntime {
 
   private handleMessage(connection: Connection, message: Record<string, unknown>): void {
     if (this.connection !== connection) return;
+    if (typeof message.generation === 'string' && message.generation !== connection.generation) return;
+    if (typeof message.hostGeneration === 'string' && this.generation && message.hostGeneration !== this.generation) return;
+    if (typeof message.connectionId === 'string' && message.connectionId !== connection.connectionId) return;
     connection.lastSeen = Date.now();
     if (message.type === 'heartbeat') {
       connection.idle = message.idle === true;
@@ -955,7 +1054,18 @@ export class PiRuntime {
       } : null;
       connection.leafId = typeof message.leafId === 'string' ? message.leafId : null;
       connection.error = typeof message.error === 'string' ? message.error.slice(0, 300) : undefined;
+      if (message.modelRecovery === 1) {
+        connection.modelRecovery = true;
+        connection.pendingModel = message.pendingModel as PiModelSelection | null;
+        connection.lastUsed = message.lastUsed as PiModelSelection | null;
+      }
       if (typeof message.modelControl === 'boolean') connection.modelControl = message.modelControl;
+      if (Object.hasOwn(message, 'capabilities')) connection.capabilities = sanitizeCapabilities(message.capabilities);
+      if (Object.hasOwn(message, 'progress')) {
+        connection.progress = this.generation ? sanitizeProgressSnapshot(message.progress,
+          { hostGeneration: this.generation, generation: connection.generation }) : undefined;
+        connection.progressAt = Date.now();
+      }
       return;
     }
     if (message.type === 'event') {
@@ -979,6 +1089,19 @@ export class PiRuntime {
         if (typeof message.busy === 'boolean') connection.busy = message.busy;
         if (typeof message.toolsReady === 'boolean') connection.toolsReady = message.toolsReady;
         connection.error = typeof message.error === 'string' ? message.error.slice(0, 300) : undefined;
+      } else if (event === 'cancel-result') {
+        const id = typeof message.requestId === 'string' ? message.requestId : '';
+        if (id) {
+          const result: PiCancelResult = {
+            id, accepted: message.accepted === true, at: Date.now(),
+            ...(typeof message.reason === 'string' ? { reason: message.reason.slice(0, 120) } : {}),
+            ...(typeof message.batchId === 'string' ? { batchId: message.batchId } : {}),
+            ...(typeof message.recovery === 'number' ? { recovery: message.recovery } : {}),
+            ...(typeof message.progressSeq === 'number' ? { progressSeq: message.progressSeq } : {}),
+          };
+          this.cancelResults.set(id, result);
+          if (this.cancelResults.size > 100) this.cancelResults.delete(this.cancelResults.keys().next().value!);
+        }
       }
       return;
     }

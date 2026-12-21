@@ -5,6 +5,7 @@ import type { DshReport } from './dsh.js';
 import type { PiReport } from './pi.js';
 import type { ModelIncident } from './model-recovery.js';
 import type { MetricsSample } from './runtime-metrics.js';
+import type { ResponsivenessStatus } from './responsiveness.js';
 
 type TrustedUser = string | { account: string; user: string };
 export interface DebugSettings { trustedUsers: TrustedUser[] }
@@ -48,6 +49,7 @@ interface DebugSnapshot {
   paused: boolean;
   metrics: MetricsSample | null;
   modelIncident?: ModelIncident;
+  responsiveness?: ResponsivenessStatus | null;
 }
 
 export function renderQqDebug(snapshot: DebugSnapshot) {
@@ -63,6 +65,36 @@ export function renderQqDebug(snapshot: DebugSnapshot) {
     `${piMode ? 'Pi' : 'DSH'} ${host}${report?.model?.next?.model ? ' · ' + report.model.next.model : ''}`,
     `OneBot ${snapshot.sourceReady ? '在线' : '离线'} · Inbox 待办 ${snapshot.queued ?? '未知'}${snapshot.paused ? ' · 投递暂停' : ''}`,
   ];
+  const responsiveness = snapshot.responsiveness;
+  if (responsiveness) {
+    const waiting = responsiveness.inbox.oldestReadyAgeMs === null ? '无' :
+      Math.round(responsiveness.inbox.oldestReadyAgeMs / 1000) + ' 秒';
+    lines.push(`Inbox 队列 · 即时就绪 ${responsiveness.inbox.immediateReadyCount} · 最老等待 ${waiting} · 低优先级积压 ${responsiveness.inbox.lowQueued}`);
+    const agent = responsiveness.agent;
+    if (agent.status === 'available') {
+      const silence = agent.silenceMs == null ? '未知' : Math.round(agent.silenceMs / 1000) + ' 秒';
+      const tools = agent.activeTools ? ` · 工具 ${agent.activeTools}` : '';
+      lines.push(`当前阶段 · ${agent.phase ?? '未知'}${tools} · 静默 ${silence} · 进展序号 ${agent.progressSeq ?? '未知'}`);
+    } else {
+      lines.push(`当前阶段 · 未知${agent.reason ? '（' + agent.reason + '）' : ''}`);
+    }
+    if (responsiveness.recovery) {
+      lines.push(`待恢复 · 批次 ${responsiveness.recovery.batchId} · ${responsiveness.recovery.hint}`);
+    } else if (responsiveness.alert.level !== 'none') {
+      const labels: Record<string, string> = { warn: '告警', 'cancel-requested': '已请求条件取消',
+        'cancel-rejected': '条件取消失败', 'pending-recovery': '等待终态' };
+      lines.push(`停滞提示 · ${labels[responsiveness.alert.level] ?? responsiveness.alert.level}` +
+        (responsiveness.alert.reason ? ' · ' + responsiveness.alert.reason : ''));
+    }
+    const recent = responsiveness.recentBatches.at(-1);
+    if (recent) {
+      const ms = (value: number | null) => value === null ? '无' : Math.round(value) + ' ms';
+      const toolText = recent.tools.length ? ' · 工具 ' + recent.tools.map(tool =>
+        `${tool.name} ${tool.calls}次 ${Math.round(tool.totalMs)}ms`).join(', ') : '';
+      lines.push(`最近批次 · ${recent.kind} · 排队 ${ms(recent.queuedMs)} · 回合 ${ms(recent.turnMs)} · ` +
+        `最大静默 ${ms(recent.maxSilenceMs)} · 首发 ${ms(recent.firstSendMs)} · 结算 ${recent.outcome}${toolText}`);
+    }
+  }
   if (snapshot.modelIncident) {
     const { failure, phase } = snapshot.modelIncident;
     const states = { stopping: '正在终止失败请求', switching: '正在回退模型', paused: '自动投递暂停', recovered: '已恢复' };

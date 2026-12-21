@@ -138,6 +138,7 @@ test('Pi runtime binds, delivers, adopts after supervisor loss, recovers crashes
     const withTool = await waitStatus(workspace.runtime, s => s.inbox?.completed === 2, 'Pi tool batch');
     assert.equal(provider.requests.length, 3);
     assert.ok(provider.requests[2].body.messages.some(message => message.role === 'tool'));
+    assert.match(JSON.stringify(provider.requests[2].body.messages), /responsiveness/);
     const sessionWithTool = readFileSync(workspace.sessionFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const terminalWithTool = sessionWithTool.findLast(entry => entry.type === 'custom' && entry.customType === 'botmosire-turn');
     assert.ok(terminalWithTool.data.tools.some(tool => tool.name === 'bm_harness_status'));
