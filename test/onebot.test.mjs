@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { Inbox } from '../dist/inbox.js';
+import { Inbox, replyAttentionBonus } from '../dist/inbox.js';
 import { oneBotEvent, parseFrame } from '../dist/onebot.js';
 
 const account = '111';
@@ -26,6 +26,54 @@ test('OneBot preserves IDs and recognizes CQ and structured mention/reply segmen
   const ordinary = group(2, [{ type: 'at', data: { qq: 'all' } }, { type: 'image', data: { file: 'example' } }]);
   assert.equal(ordinary.wake, false);
   assert.deepEqual(ordinary.qq.segments[1], { type: 'image', data: { file: 'example' } });
+});
+
+test('reply attention decays from a finite peak to the promotion threshold', () => {
+  assert.deepEqual([0, 60_000, 180_000, 420_000].map(replyAttentionBonus), [800, 400, 200, 100]);
+});
+
+test('only fresh confirmed sends refresh attention for the same account and group', t => {
+  const start = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const root = mkdtempSync(join(tmpdir(), 'botmosire-attention-'));
+  const path = join(root, 'inbox.sqlite');
+  let inbox = new Inbox(path);
+  const target = { account, kind: 'group', peer };
+  try {
+    inbox.ingest(group(1, 'backlog'));
+    inbox.beginSend('first', target, 'hello');
+    t.mock.timers.setTime(start + 5000);
+    const sent = inbox.finishSend('first', { status: 'SENT', messageId: '10' });
+    inbox.ingest(group(2, 'follow-up'));
+    inbox.ingest({ ...group(3, 'history'), historical: true });
+    for (const [self_id, group_id] of [[111, 444], [555, 333]]) {
+      inbox.ingest(oneBotEvent({ ...base, self_id, group_id, message_type: 'group',
+        message_id: 4, message: 'unrelated' }, String(self_id)));
+    }
+    inbox.close();
+    inbox = new Inbox(path);
+    t.mock.timers.setTime(sent.finishedAt + 180_000);
+    inbox.ingest(group(5, 'at boundary'));
+    inbox.beginSend('uncertain', target, 'maybe');
+    inbox.finishSend('uncertain', { status: 'UNKNOWN' });
+    inbox.finishSend('first', { status: 'SENT', messageId: '10' });
+    t.mock.timers.setTime(sent.finishedAt + 180_001);
+    inbox.ingest(group(6, 'expired'));
+    inbox.ingest(group(7, '[CQ:reply,id=10] explicit'));
+    const batch = inbox.offer();
+    assert.deepEqual(batch.messages.map(m => m.qq.messageId), ['2', '5', '7']);
+    inbox.accept(batch.id);
+    inbox.finish(batch.id);
+    assert.equal(inbox.status().lowQueued, 4);
+    inbox.beginSend('second', target, 'more');
+    inbox.finishSend('second', { status: 'SENT', messageId: '11' });
+    assert.equal(inbox.ingest(group(6, 'expired')).duplicate, true);
+    inbox.ingest(group(8, 'renewed'));
+    assert.deepEqual(inbox.offer().messages.map(m => m.qq.messageId), ['8']);
+  } finally {
+    inbox.close();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('Inbox persists OneBot routing and handles replies and uncertain outbound operations', () => {

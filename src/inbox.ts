@@ -75,6 +75,11 @@ function bindingFor(sessionId: string, binding?: SessionBinding): Required<Pick<
   return { host: 'dsh', nativeId: sessionId };
 }
 
+// A 60-second offset bounds the bonus at 800 and leaves 200 at three minutes.
+export function replyAttentionBonus(elapsedMs: number): number {
+  return 48_000 / (60 + elapsedMs / 1000);
+}
+
 export class Inbox {
   private readonly db: DatabaseSync;
   private readonly binding: ReturnType<typeof bindingFor>;
@@ -212,6 +217,8 @@ export class Inbox {
     ) WHERE qq IS NOT NULL`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS queued_messages_by_priority ON messages (priority, ready_at, sequence)
       WHERE batch_id IS NULL AND handled_at IS NULL AND notify = 1`);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS sent_by_target_time ON qq_outbound (target, finished_at DESC)
+      WHERE status = 'SENT' AND recall_of IS NULL`);
     this.db.exec(`CREATE INDEX IF NOT EXISTS queued_low_by_receipt ON messages (received_at) WHERE ${queuedLow}`);
     this.db.prepare(`UPDATE qq_outbound SET status = 'UNKNOWN',
       diagnostic = CASE WHEN attempted_at IS NULL THEN NULL ELSE ? END,
@@ -246,19 +253,30 @@ export class Inbox {
   }
 
   private storeEvent(event: SourceEvent): { sequence: number; duplicate: boolean } {
+    const now = Date.now();
     let wake = event.wake ?? true;
-    if (!event.historical && !wake && event.qq?.replyId) {
+    if (!event.historical && !wake && event.qq) {
       const { account, kind, peer, replyId } = event.qq;
       const target = JSON.stringify({ account, kind, peer });
-      wake = !!this.db.prepare(`SELECT 1 FROM qq_outbound WHERE status = 'SENT' AND target = ? AND message_id = ? LIMIT 1`)
-        .get(target, replyId);
+      if (replyId) {
+        wake = !!this.db.prepare(`SELECT 1 FROM qq_outbound WHERE status = 'SENT' AND target = ? AND message_id = ? LIMIT 1`)
+          .get(target, replyId);
+      }
+      if (!wake && kind === 'group' && event.priority === 'low' && event.direction !== 'outbound') {
+        const last = this.db.prepare(`SELECT finished_at FROM qq_outbound
+          WHERE target = ? AND status = 'SENT' AND recall_of IS NULL AND finished_at <= ?
+          ORDER BY finished_at DESC LIMIT 1`).get(target, now);
+        if (typeof last?.finished_at === 'number') {
+          wake = 300 + replyAttentionBonus(now - last.finished_at) >= 500;
+        }
+      }
     }
     const low = !event.historical && !wake && event.priority === 'low';
     const inserted = this.db.prepare(`
       INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction, priority, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (source, event_id) DO NOTHING RETURNING sequence
     `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(!event.historical && (wake || low)), event.readyAt ?? 0,
-      event.direction ?? 'inbound', low ? 'low' : 'immediate', Date.now());
+      event.direction ?? 'inbound', low ? 'low' : 'immediate', now);
     if (inserted) return { sequence: Number(inserted.sequence), duplicate: false };
 
     const existing = this.db.prepare('SELECT sequence FROM messages WHERE source = ? AND event_id = ?')
