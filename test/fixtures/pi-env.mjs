@@ -1,3 +1,4 @@
+import { supportedPiVersions, supportsPiVersion } from '../../dist/pi.js';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,8 @@ export const cli = fileURLToPath(new URL('../../dist/cli.js', import.meta.url));
 export function missingPiDependency() {
   const pi = spawnSync('pi', ['--version'], { timeout: 5000, encoding: 'utf8' });
   if (pi.error || pi.status !== 0) return 'Pi CLI is not installed';
-  if (!/^1\.10\./.test(`${pi.stdout}${pi.stderr}`.trim())) return `Pi 1.10.x is required, found ${`${pi.stdout}${pi.stderr}`.trim()}`;
+  const version = (pi.stdout.trim() || pi.stderr.trim()).replace(/^v/, '');
+  if (!supportsPiVersion(version)) return `Pi ${supportedPiVersions} is required, found ${version}`;
   const tmux = spawnSync('tmux', ['-V'], { timeout: 3000, encoding: 'utf8' });
   if (tmux.error || tmux.status !== 0) return 'tmux is not installed';
   return undefined;

@@ -106,8 +106,8 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         case 'target': return inbox.target(Number(payload));
         case 'lookup-send': return inbox.lookupSend(String(payload));
         case 'begin-send': {
-          const request = payload as { operation: string; target: QqTarget; text: string; parts?: WireSegment[]; recallOf?: number };
-          return inbox.beginSend(request.operation, request.target, request.text, request.parts, request.recallOf);
+          const request = payload as { operation: string; target: QqTarget; text: string; parts?: WireSegment[]; recallOf?: number; sequence?: number };
+          return inbox.beginSend(request.operation, request.target, request.text, request.parts, request.recallOf, request.sequence);
         }
         case 'finish-send': {
           const request = payload as { operation: string; result: SendResult };

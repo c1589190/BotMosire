@@ -6,7 +6,7 @@ BotMosire SHALL accept an explicit Pi host selection by session file and SHALL b
 
 #### Scenario: Startup validation
 
-- **WHEN** the operator starts `run --pi-session FILE` with a valid Pi 1.10.x executable and a persisted Pi session whose header cwd matches
+- **WHEN** the operator starts `run --pi-session FILE` with a valid Pi 1.10.x or 1.11.x executable and a persisted Pi session whose header cwd matches
 - **THEN** BotMosire SHALL start the Inbox, sources, and one Pi host using a dedicated data directory and record binding key `pi:<id>`, host `pi`, and the canonical session path
 
 #### Scenario: Invalid selection or session

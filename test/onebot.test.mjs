@@ -9,8 +9,8 @@ import { oneBotEvent, parseFrame } from '../dist/onebot.js';
 const account = '111';
 const peer = '333';
 const base = { post_type: 'message', self_id: 111, user_id: 222 };
-const group = (id, message) => oneBotEvent({
-  ...base, message_type: 'group', group_id: 333, message_id: id, message,
+const group = (id, message, user_id = 222) => oneBotEvent({
+  ...base, user_id, message_type: 'group', group_id: 333, message_id: id, message,
 }, account);
 
 test('OneBot preserves IDs and recognizes CQ and structured mention/reply segments', () => {
@@ -29,7 +29,32 @@ test('OneBot preserves IDs and recognizes CQ and structured mention/reply segmen
 });
 
 test('reply attention decays from a finite peak to the promotion threshold', () => {
-  assert.deepEqual([0, 60_000, 180_000, 420_000].map(replyAttentionBonus), [800, 400, 200, 100]);
+  assert.deepEqual([0, 90_000, 180_000, 270_000].map(replyAttentionBonus), [800, 400, 200, 100]);
+});
+
+test('only one identifiable recipient gets full attention, even when another member interrupts', () => {
+  for (const [parts, mixed, expected] of [
+    [undefined, false, ['222']], [undefined, true, []],
+    [[{ type: 'at', data: { qq: '444' } }], true, ['444']],
+    [[{ type: 'reply', data: { id: '1' } }, { type: 'at', data: { qq: '444' } }], true, ['222']],
+  ]) {
+    const inbox = new Inbox(':memory:');
+    try {
+      inbox.ingest(group(1, '[CQ:at,qq=111] hello'));
+      if (mixed) inbox.ingest(group(2, '[CQ:at,qq=111] hi', 444));
+      const batch = inbox.offer();
+      inbox.accept(batch.id);
+      inbox.ingest(group(3, 'noise', 555));
+      inbox.beginSend('send', { account, kind: 'group', peer }, 'hello', parts);
+      inbox.finishSend('send', { status: 'SENT', messageId: '10' });
+      inbox.finish(batch.id);
+      inbox.ingest(group(4, 'follow-up'));
+      inbox.ingest(group(5, 'another', 444));
+      const messages = inbox.offer().messages;
+      assert.equal(messages.length, 2);
+      assert.deepEqual(messages.filter(m => m.autoInjection.includes('对话对象')).map(m => m.qq.sender), expected);
+    } finally { inbox.close(); }
+  }
 });
 
 test('only fresh confirmed sends refresh attention for the same account and group', t => {
@@ -40,8 +65,8 @@ test('only fresh confirmed sends refresh attention for the same account and grou
   let inbox = new Inbox(path);
   const target = { account, kind: 'group', peer };
   try {
-    inbox.ingest(group(1, 'backlog'));
-    inbox.beginSend('first', target, 'hello');
+    const original = inbox.ingest(group(1, 'backlog'));
+    inbox.beginSend('first', target, 'hello', undefined, undefined, original.sequence);
     t.mock.timers.setTime(start + 5000);
     const sent = inbox.finishSend('first', { status: 'SENT', messageId: '10' });
     inbox.ingest(group(2, 'follow-up'));
@@ -52,6 +77,12 @@ test('only fresh confirmed sends refresh attention for the same account and grou
     }
     inbox.close();
     inbox = new Inbox(path);
+    t.mock.timers.setTime(sent.finishedAt + 90_000);
+    inbox.ingest(group(20, 'another person', 444));
+    inbox.ingest(group(21, '[CQ:at,qq=444] talking elsewhere'));
+    inbox.ingest(group(22, '[CQ:reply,id=20] not for you'));
+    t.mock.timers.setTime(sent.finishedAt + 90_001);
+    inbox.ingest(group(23, 'ambient expired', 444));
     t.mock.timers.setTime(sent.finishedAt + 180_000);
     inbox.ingest(group(5, 'at boundary'));
     inbox.beginSend('uncertain', target, 'maybe');
@@ -60,11 +91,20 @@ test('only fresh confirmed sends refresh attention for the same account and grou
     t.mock.timers.setTime(sent.finishedAt + 180_001);
     inbox.ingest(group(6, 'expired'));
     inbox.ingest(group(7, '[CQ:reply,id=10] explicit'));
+    inbox.ingest(group(24, '[CQ:at,qq=111] direct', 444));
     const batch = inbox.offer();
-    assert.deepEqual(batch.messages.map(m => m.qq.messageId), ['2', '5', '7']);
+    assert.deepEqual(batch.messages.map(m => m.qq.messageId), ['2', '20', '5', '7', '24']);
+    assert.match(batch.messages[0].autoInjection, /自动注入（对话对象）/);
+    assert.match(batch.messages[1].autoInjection, /自动注入（群聊背景）.*打扰/);
+    assert.equal(batch.messages[1].text, 'another person');
+    assert.equal(batch.messages[3].autoInjection, undefined);
+    assert.equal(batch.messages[4].autoInjection, undefined);
+    inbox.close();
+    inbox = new Inbox(path);
+    assert.deepEqual(inbox.offer().messages, batch.messages);
     inbox.accept(batch.id);
     inbox.finish(batch.id);
-    assert.equal(inbox.status().lowQueued, 4);
+    assert.equal(inbox.status().lowQueued, 7);
     inbox.beginSend('second', target, 'more');
     inbox.finishSend('second', { status: 'SENT', messageId: '11' });
     assert.equal(inbox.ingest(group(6, 'expired')).duplicate, true);

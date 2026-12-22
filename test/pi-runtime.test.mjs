@@ -6,7 +6,29 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { cliSync, missingPiDependency, readStatus, setupPiWorkspace, startSupervisor, stopChild, waitFor, waitStatus } from './fixtures/pi-env.mjs';
+import { supportsPiVersion } from '../dist/pi.js';
 import { startPiProvider } from './fixtures/pi-provider.mjs';
+
+test('Pi startup and host-prepare agree on supported stable releases', () => {
+  const versions = ['1.9.9', '1.10.0', '1.10.23', '1.11.0', '1.11.9', '1.11.0-rc.1', '1.12.0', '2.0.0'];
+  const expected = [false, true, true, true, true, false, false, false];
+  assert.deepEqual(versions.map(supportsPiVersion), expected);
+  const result = spawnSync('python3', ['-c', `
+import json, sys
+from types import SimpleNamespace
+sys.path.insert(0, 'scripts')
+from pi_upgrade import PiHosts
+hosts = PiHosts.__new__(PiHosts)
+hosts.s = SimpleNamespace(enqueue=lambda *args, **kwargs: True)
+def accepted(version):
+    try:
+        return hosts.request(SimpleNamespace(command='host-prepare', version=version, nodeVersion='26.13.1', plugins={}))
+    except ValueError:
+        return False
+print(json.dumps(list(map(accepted, sys.argv[1:]))))`, ...versions], { encoding: 'utf8', cwd: new URL('../', import.meta.url) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), expected);
+});
 
 function syntheticSession(dir, options = {}) {
   const cwd = options.cwd ?? dir;

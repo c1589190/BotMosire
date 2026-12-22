@@ -20,6 +20,7 @@ export interface SourceEvent {
   historical?: boolean;
   signal?: QqSignal;
   priority?: 'low';
+  autoInjection?: string;
 }
 
 export interface Outbound {
@@ -75,9 +76,9 @@ function bindingFor(sessionId: string, binding?: SessionBinding): Required<Pick<
   return { host: 'dsh', nativeId: sessionId };
 }
 
-// A 60-second offset bounds the bonus at 800 and leaves 200 at three minutes.
+// One half-life separates the full and half-strength promotion windows.
 export function replyAttentionBonus(elapsedMs: number): number {
-  return 48_000 / (60 + elapsedMs / 1000);
+  return 800 * 2 ** (-elapsedMs / 90_000);
 }
 
 export class Inbox {
@@ -201,7 +202,7 @@ export class Inbox {
     const columns = this.db.prepare('PRAGMA table_info(messages)').all();
     for (const [name, type] of [['qq', 'TEXT'], ['notify', 'INTEGER NOT NULL DEFAULT 1'], ['ready_at', 'INTEGER NOT NULL DEFAULT 0'],
       ['direction', "TEXT NOT NULL DEFAULT 'inbound'"], ['handled_at', 'TEXT'], ['handled_revision', 'TEXT'],
-      ['priority', "TEXT NOT NULL DEFAULT 'immediate'"], ['received_at', 'INTEGER NOT NULL DEFAULT 0']]) {
+      ['priority', "TEXT NOT NULL DEFAULT 'immediate'"], ['received_at', 'INTEGER NOT NULL DEFAULT 0'], ['attention', 'TEXT']]) {
       if (!columns.some(column => column.name === name)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
     }
     if (!this.db.prepare('PRAGMA table_info(qq_outbound)').all().some(column => column.name === 'message_sequence')) {
@@ -209,7 +210,7 @@ export class Inbox {
     }
     const outboundColumns = this.db.prepare('PRAGMA table_info(qq_outbound)').all();
     for (const [column, type] of [['parts', 'TEXT'], ['recall_of', 'INTEGER'], ['retcode', 'INTEGER'], ['forward_id', 'TEXT'],
-      ['diagnostic', 'TEXT'], ['attempted_at', 'INTEGER'], ['finished_at', 'INTEGER']]) {
+      ['diagnostic', 'TEXT'], ['attempted_at', 'INTEGER'], ['finished_at', 'INTEGER'], ['attention_sender', 'TEXT']]) {
       if (!outboundColumns.some(row => row.name === column)) this.db.exec(`ALTER TABLE qq_outbound ADD COLUMN ${column} ${type}`);
     }
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_by_qq_conversation ON messages (
@@ -255,6 +256,7 @@ export class Inbox {
   private storeEvent(event: SourceEvent): { sequence: number; duplicate: boolean } {
     const now = Date.now();
     let wake = event.wake ?? true;
+    let attention: 'direct' | 'ambient' | null = null;
     if (!event.historical && !wake && event.qq) {
       const { account, kind, peer, replyId } = event.qq;
       const target = JSON.stringify({ account, kind, peer });
@@ -262,21 +264,24 @@ export class Inbox {
         wake = !!this.db.prepare(`SELECT 1 FROM qq_outbound WHERE status = 'SENT' AND target = ? AND message_id = ? LIMIT 1`)
           .get(target, replyId);
       }
-      if (!wake && kind === 'group' && event.priority === 'low' && event.direction !== 'outbound') {
-        const last = this.db.prepare(`SELECT finished_at FROM qq_outbound
+      if (!wake && kind === 'group' && event.priority === 'low' && event.direction !== 'outbound' &&
+          !replyId && !event.qq.segments.some(part => part.type === 'at')) {
+        const last = this.db.prepare(`SELECT finished_at, attention_sender FROM qq_outbound
           WHERE target = ? AND status = 'SENT' AND recall_of IS NULL AND finished_at <= ?
-          ORDER BY finished_at DESC LIMIT 1`).get(target, now);
+          ORDER BY finished_at DESC, rowid DESC LIMIT 1`).get(target, now);
         if (typeof last?.finished_at === 'number') {
-          wake = 300 + replyAttentionBonus(now - last.finished_at) >= 500;
+          const direct = last.attention_sender === event.qq.sender;
+          wake = 300 + replyAttentionBonus(now - last.finished_at) * (direct ? 1 : 0.5) >= 500;
+          if (wake) attention = direct ? 'direct' : 'ambient';
         }
       }
     }
     const low = !event.historical && !wake && event.priority === 'low';
     const inserted = this.db.prepare(`
-      INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction, priority, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (source, event_id, body, qq, notify, ready_at, direction, priority, received_at, attention) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (source, event_id) DO NOTHING RETURNING sequence
     `).get(event.source, event.id, event.text, event.qq ? JSON.stringify(event.qq) : null, Number(!event.historical && (wake || low)), event.readyAt ?? 0,
-      event.direction ?? 'inbound', low ? 'low' : 'immediate', now);
+      event.direction ?? 'inbound', low ? 'low' : 'immediate', now, attention);
     if (inserted) return { sequence: Number(inserted.sequence), duplicate: false };
 
     const existing = this.db.prepare('SELECT sequence FROM messages WHERE source = ? AND event_id = ?')
@@ -433,7 +438,7 @@ export class Inbox {
     const recoveryOwner = typeof row.model_recovery_owner === 'string' ? row.model_recovery_owner : undefined;
     if (row.priority === 'low') return { id, sessionId, acceptedAt, recovery, recoveryOwner, messages: [], low: this.lowDigest(id) };
     const messages = this.db.prepare(`
-      SELECT sequence, source, event_id AS id, body AS text, qq FROM messages WHERE batch_id = ? ORDER BY sequence
+      SELECT sequence, source, event_id AS id, body AS text, qq, attention FROM messages WHERE batch_id = ? ORDER BY sequence
     `).all(id).map(row => this.message(row));
     const debug = messages[0]?.source === debugSource && this.db.prepare(`SELECT request_id, expires_at
       FROM debug_requests WHERE request_id = ?`).get(messages[0].id);
@@ -546,6 +551,9 @@ export class Inbox {
 
   private message(row: Record<string, unknown>): SourceEvent {
     return { source: String(row.source), id: String(row.id), sequence: Number(row.sequence), text: String(row.text),
+      ...(row.attention ? { autoInjection: row.attention === 'direct'
+        ? '自动注入（对话对象）。仅在对方继续与你交流时跟进，无需逐条回复。'
+        : '自动注入（群聊背景）。默认保持安静，除非明确需要你参与，请勿插话或打扰其他群友。' } : {}),
       qq: typeof row.qq === 'string' ? JSON.parse(row.qq) as QqMessage : undefined };
   }
 
@@ -602,14 +610,35 @@ export class Inbox {
     return { account, kind, peer };
   }
 
-  beginSend(operation: string, target: QqTarget, text: string, parts?: WireSegment[], recallOf?: number): { fresh: boolean; record: Outbound } {
+  private attentionSender(target: QqTarget, parts?: WireSegment[], sequence?: number): string | null {
+    const { account, peer } = target;
+    const quote = parts?.find(part => part.type === 'reply');
+    const mentions = new Set(parts?.filter(part => part.type === 'at').map(part => String(part.data.qq)));
+    if (!quote && mentions.size) {
+      const [sender] = mentions;
+      return mentions.size === 1 && sender !== account && /^\d+$/.test(sender) ? sender : null;
+    }
+    // Never infer a recipient from unoffered messages arriving during generation.
+    const source = `onebot:${account}`;
+    const [where, args] = quote ? ['source = ? AND event_id = ?', [source, `group:${peer}:${quote.data.id}`]] as const
+      : sequence !== undefined ? ['sequence = ?', [sequence]] as const
+      : ["batch_id = (SELECT id FROM batches WHERE finished_at IS NULL) AND priority = 'immediate'", []] as const;
+    const rows = this.db.prepare(`SELECT DISTINCT json_extract(qq, '$.sender') AS sender FROM messages
+      WHERE ${where} AND direction = 'inbound' AND qq IS NOT NULL AND json_extract(qq, '$.account') = ?
+      AND json_extract(qq, '$.kind') = 'group' AND json_extract(qq, '$.peer') = ? LIMIT 2`).all(...args, account, peer);
+    const sender = rows[0]?.sender;
+    return rows.length === 1 && typeof sender === 'string' && sender !== account ? sender : null;
+  }
+
+  beginSend(operation: string, target: QqTarget, text: string, parts?: WireSegment[], recallOf?: number, sequence?: number): { fresh: boolean; record: Outbound } {
     const key = JSON.stringify({ account: target.account, kind: target.kind, peer: target.peer });
     // A single text part has the same intent as the original text-only command.
     if (parts?.length === 1 && parts[0].type === 'text' && parts[0].data.text === text) parts = undefined;
     const packed = parts ? JSON.stringify(parts) : null;
-    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of, attempted_at)
-      VALUES (?, ?, ?, 'PENDING', ?, ?, ?) ON CONFLICT (operation) DO NOTHING`)
-      .run(operation, key, text, packed, recallOf ?? null, Date.now()).changes;
+    const sender = target.kind === 'group' && !recallOf ? this.attentionSender(target, parts, sequence) : null;
+    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of, attempted_at, attention_sender)
+      VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?) ON CONFLICT (operation) DO NOTHING`)
+      .run(operation, key, text, packed, recallOf ?? null, Date.now(), sender).changes;
     const record = this.outbound(operation);
     if (JSON.stringify(record.target) !== key || record.text !== text || record.recallOf !== recallOf ||
         (record.parts ? JSON.stringify(record.parts) : null) !== packed) throw new Error('Operation ID already used for another send');

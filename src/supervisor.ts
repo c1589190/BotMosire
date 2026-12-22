@@ -1252,7 +1252,7 @@ class Supervisor {
           }
           return qq.messageId;
         });
-        return this.sendQq(operation, target, prepared.text, prepared.history, { wire: prepared.wire });
+        return this.sendQq(operation, target, prepared.text, prepared.history, { wire: prepared.wire, sequence });
       }
       case 'qq-read': {
         if (!this.sourceEnabled) throw new Error('OneBot is not configured');
@@ -1267,7 +1267,7 @@ class Supervisor {
         return this.worker('source').call('directories');
       case 'qq-reply': {
         const target = await this.worker('inbox').call<QqTarget>('target', command[2]);
-        return this.sendQq(command[1], target, command[3]);
+        return this.sendQq(command[1], target, command[3], undefined, { sequence: command[2] });
       }
       case 'qq-send': {
         const [, operation, kind, peer, body] = command;
@@ -1481,6 +1481,7 @@ class Supervisor {
   }
 
   private async sendQq(operation: string, target: QqTarget, body: string, parts?: WireSegment[], dispatch?: {
+    sequence?: number;
     wire?: WireSegment[];
     debug?: boolean;
     recall?: { sequence: number; messageId: string };
@@ -1499,7 +1500,7 @@ class Supervisor {
         if (!existing || existing.target.account !== target.account) throw new Error('Requested OneBot account is unavailable');
       }
     }
-    const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body, parts, recallOf: recall?.sequence });
+    const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body, parts, recallOf: recall?.sequence, sequence: dispatch?.sequence });
     if (!intent.fresh) return intent.record;
     let result: SendResult = {
       status: 'FAILED_BEFORE_SEND', diagnostic: { stage: 'before-send', code: 'ONEBOT_SOURCE_NOT_READY' },

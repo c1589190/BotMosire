@@ -70,7 +70,7 @@ botmosire --data-dir DIR inbox delivery resume '{"batchId":"...","generation":".
 
 | 能力 | Pi 宿主 | 说明 |
 | --- | --- | --- |
-| 显式宿主选择 | 支持 | `run --pi-session FILE`；与 `--dsh-session`/`--manual-agent` 混用启动前报错；Pi 缺失、版本不 1.10.x、会话损坏/缺失/工作目录不匹配时直接报错，不退回 mock。 |
+| 显式宿主选择 | 支持 | `run --pi-session FILE`；与 `--dsh-session`/`--manual-agent` 混用启动前报错；Pi 缺失、版本超出 1.10.x 和 1.11.x、会话损坏/缺失/工作目录不匹配时直接报错，不退回 mock。 |
 | 单写入者与接管 | 支持 | 会话文件旁分别由 Supervisor 和 Pi 持有启动锁与写锁。Supervisor 被强杀后，存活的 Pi 继续持有写锁，其他数据目录无法启动第二个写入者。原目录验证 `pi-owner.json`、tmux server PID/starttime/cmdline、扩展握手与心跳后接管同一 Pi；否则先有序回收旧实例再启动。 |
 | 私有 tmux 与连接 | 支持 | 私有 `pi-tmux.sock`、`-f /dev/null`、参数 shell 单引号转义；`botmosire pi attach` 只连接实例自己的服务，不触碰个人 tmux。 |
 | 会话保护 | 支持 | `session_before_switch/fork/tree` 默认取消并提示恢复办法；`session_tree`/绑定变化报告违规；`/reload` 正常替换扩展；`/quit` 被视为宿主退出并重启，主动停止使用 Supervisor 信号。 |
@@ -82,7 +82,7 @@ botmosire --data-dir DIR inbox delivery resume '{"batchId":"...","generation":".
 | 模型控制与恢复 | 支持 | Pi 原生注册表和重试，忙碌时排队切换。BM 统计 Inbox 回合健康，支持按策略切换及一次安全续接。 |
 | 上下文与记忆 | 支持 | Pi 会话条目按行号稳定映射到 `memory_context` 上下文副本；支持 user/assistant/tool/custom_message/compaction，重启与增量扫描去重，敏感信息脱敏。 |
 | 指标 | 支持 | `metrics` 包含 supervisor/inbox/source/agent 分组及最多 200 个批次摘要；agent 以 tmux server 为根统计 Pi+工具子进程+tmux 服务；状态展示忙闲、暂停原因、绑定、代次、重启次数和响应性诊断。 |
-| 发布/升级/回退 | 支持 | CLI 与 `bm_harness_upgrade` 共用分阶段发布、维护窗口、候选预检、回执与失败回退。Pi 宿主支持 1.10.x。 |
+| 发布/升级/回退 | 支持 | CLI 与 `bm_harness_upgrade` 共用分阶段发布、维护窗口、候选预检、回执与失败回退。Pi 宿主支持 1.10.x 和 1.11.x。 |
 
 ## 能力边界与未完成项
 
@@ -139,7 +139,7 @@ BM_DSH_TEST_BINS="$(command -v dsh)" npm test
 - `test/responsiveness.test.mjs`：固定时钟下 Inbox 就绪/批次耗时分类；配置字段；200 条批次摘要上限；虚拟时钟 735 秒持续输出/完全静默/观察模式告警；条件取消校验和未知阶段简报。
 - `test/reading-interface.test.mjs`：组合筛选、时间边界、缺失发送时间、分页去重、Unicode 精简预览和详情回查。`test/reading-benchmark.test.mjs`：五万条合成消息的旧/组合查询、并发入队 P95 与完整/精简字节对比。
 - `test/pi-tui.test.mjs`：真实 Pi/私有 tmux/模拟 provider；`pi attach` 与 detach、`/new` 保护、`/reload`、`/quit` 重启。
-- 缺少 `pi`（非 1.10.x）或 `tmux` 时，真实 Pi 测试以明确原因跳过；其余单元/CLI 测试仍运行。现有 DSH 与 mock 回归保持通过。
+- 缺少受支持的 `pi`（1.10.x 或 1.11.x）或 `tmux` 时，真实 Pi 测试以明确原因跳过；其余单元/CLI 测试仍运行。现有 DSH 与 mock 回归保持通过。
 
 ## 操作手册
 
@@ -234,6 +234,10 @@ botmosire --data-dir DIR config update inbox '{"stallMode":"observe"}'
 
 ### 6. 升级与回退
 
+**2026-12-22 兼容性记录**　旧版 BotMosire `0.1.14-dev.20261222.1` 单独重启 Pi 可载入 1.11.0，重启 Supervisor 却会因版本限制失败。先部署本补丁，再执行下方宿主升级命令。`/reload` 只重载扩展。`host-switch` 会等待当前批次完成，保留 Supervisor 和会话并重启 Pi。
+
+在 Linux 用户 systemd、pnpm、tmux 和 npm 仓库可用的环境下，将 Pi 1.10.0 放在 PATH 首位，运行 `node scripts/test-pi-upgrade.mjs 1.11.0 26.13.1`。该测试使用独立服务、临时会话和模拟模型，验证在途排空、切换、服务重启、回退和逐条投递。
+
 沿用 README 的 systemd 用户服务配置。在私有运行目录的 `upgrade.json` 中增加 `"host":"pi"`，提供 `service`、`runtimeSettings` 和 `releaseRoot`。启动器每次从 `runtimeSettings` 指定的 JSON 中读取绝对路径 `release`、`node`，执行该版本的 `dist/cli.js`。`session` 填 Pi 原生 ID，不带 `pi:` 前缀。保留会话文件、工作区、agentDir、运行目录及 QQ 配置。发布包需含 `dist/pi-extension.js` 及 `scripts/upgrade.py`、`scripts/host_upgrade.py`、`scripts/pi_upgrade.py`。
 
 ```bash
@@ -242,7 +246,7 @@ botmosire --data-dir DIR upgrade prepare TAG SHA256 --archive FILE
 botmosire --data-dir DIR upgrade runtime TAG
 botmosire --data-dir DIR upgrade status OPERATION_ID
 botmosire --data-dir DIR upgrade bridge TAG
-botmosire --data-dir DIR upgrade host-prepare 1.10.0 26.13.0
+botmosire --data-dir DIR upgrade host-prepare 1.11.0 26.13.1
 botmosire --data-dir DIR upgrade host-switch PREPARE_ID
 botmosire --data-dir DIR upgrade host-rollback
 ```

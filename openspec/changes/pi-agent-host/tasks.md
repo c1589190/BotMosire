@@ -22,4 +22,5 @@
 ## 4. 验证与交接
 - [x] 4.1 真实 Pi/私有 tmux/模拟 provider 自动化测试与 DSH/mock 回归
 - [x] 4.2 在干净安装运行 `npm ci`、构建与全量测试并记录结果
+- [x] 4.4 验证 Pi 1.10.0 → 1.11.0 在途排空、热切换、服务重启和回退（`scripts/test-pi-upgrade.mjs`）
 - [ ] 4.3 同机同模型 DSH Web 与 Pi TUI 长时资源对比及真实 QQ 验收（见 docs/pi-host.md 未完成项）

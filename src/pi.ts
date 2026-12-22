@@ -220,6 +220,23 @@ function which(bin: string, env: NodeJS.ProcessEnv): string {
   throw new Error(`Pi executable not found on PATH: ${bin}`);
 }
 
+export const supportedPiVersions = '1.10.x or 1.11.x';
+
+export function supportsPiVersion(version: string): boolean {
+  return /^1\.(?:10|11)\.[0-9]+$/.test(version);
+}
+
+function checkPiVersion(bin: string, env: NodeJS.ProcessEnv): void {
+  const version = spawnSync(bin, ['--version'], { timeout: 5000, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (version.error) throw new Error(`Could not run Pi: ${version.error.message}`);
+  const text = version.stdout.trim() || version.stderr.trim();
+  const value = text.replace(/^v/, '');
+  if (version.status !== 0 || !/^\d+\.\d+\.\d+/.test(value)) {
+    throw new Error(`Could not determine the installed Pi version: ${text.slice(0, 200)}`);
+  }
+  if (!supportsPiVersion(value)) throw new Error(`Unsupported Pi version ${value.slice(0, 100)} (requires ${supportedPiVersions})`);
+}
+
 function cleanEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.TMUX;
@@ -318,14 +335,7 @@ export class PiRuntime {
     const env = cleanEnv();
     this.originalBin = which(options.bin, env);
     const bin = which(readOptional<{ bin: string }>(join(dir, 'pi-host.json'))?.bin ?? this.originalBin, env);
-    const version = spawnSync(bin, ['--version'], { timeout: 5000, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
-    if (version.error) throw new Error(`Could not run Pi: ${version.error.message}`);
-    const text = `${version.stdout ?? ''}\n${version.stderr ?? ''}`;
-    const match = /(?:^|\D)(\d+)\.(\d+)\.(\d+)(?:\D|$)/.exec(text);
-    if (version.status !== 0 || !match) throw new Error(`Could not determine the installed Pi version: ${text.trim().slice(0, 200)}`);
-    if (match[1] !== '1' || match[2] !== '10') {
-      throw new Error(`Unsupported Pi version ${match[1]}.${match[2]}.${match[3]} (requires 1.10.x)`);
-    }
+    checkPiVersion(bin, env);
     const headerCwd = realpathSync(this.info.cwd);
     const cwd = options.cwd ? realpathSync(resolve(options.cwd)) : headerCwd;
     if (cwd !== headerCwd) throw new Error('Pi working directory must match the session header cwd');
@@ -902,13 +912,15 @@ export class PiRuntime {
     const extension = readOptional<{ path: string }>(join(this.dir, 'pi-extension.json'))?.path ?? this.originalExtension;
     const bin = readOptional<{ bin: string }>(join(this.dir, 'pi-host.json'))?.bin ?? this.originalBin;
     if (!statSync(extension).isFile()) throw new Error('Pi extension is unavailable');
-    this.options.bin = which(bin, cleanEnv());
-    this.options.extension = extension;
-    await this.restart();
+    await this.restart(which(bin, cleanEnv()), extension);
   }
 
-  async restart(): Promise<void> {
+  async restart(bin = this.options.bin, extension = this.options.extension): Promise<void> {
     if (this.stopping) throw new Error('Pi host is stopping');
+    // A managed launcher may point to a different release since the last start.
+    checkPiVersion(bin, cleanEnv());
+    this.options.bin = bin;
+    this.options.extension = extension;
     this.restoring = true;
     try {
       const previous = this.generation;

@@ -500,6 +500,7 @@ export function apply(ctx: Context, config: Config): void {
           : offer.low ? JSON.stringify({ source: 'inbox', priority: 'low', batchId: offer.id, ...offer.low,
             instructions: `Low-priority digest. Use ${tools.name('inbox_panel')} with this batchId if you need to review individual entries.` })
           : offer.messages.map(event => JSON.stringify({ source: event.source, id: event.id, sequence: event.sequence, text: event.text,
+            autoInjection: event.autoInjection,
             qq: event.qq && { account: event.qq.account, kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender,
               mentioned: event.qq.mentioned, replyId: event.qq.replyId,
               attachments: event.qq.segments.flatMap((entry, segment) =>

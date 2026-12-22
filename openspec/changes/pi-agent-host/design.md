@@ -8,7 +8,7 @@ Pi 1.10.0 的 TUI 由单个进程持有 JSONL 会话；`custom_message` 仅在�
 
 ## Decisions
 1. 专用 tmux socket 与 `-f /dev/null` 启动私有 Pi 服务；启动参数单引号转义，环境清除父 Pi 会话标记；Supervisor 通过所有权文件、`/proc` starttime、tmux server cmdline 和扩展握手验证实例，先接管，失败再有序回收，不触碰个人 tmux。
-2. 绑定键为 `pi:<session-id>`，绑定表增加 host/native_id/session_path；同一会话文件旁 flock 跨数据目录互斥。启动前校验 Pi 版本 1.10.x、会话头、持久化消息与工作目录，不静默新建或回退 mock。
+2. 绑定键为 `pi:<session-id>`，绑定表增加 host/native_id/session_path；同一会话文件旁 flock 跨数据目录互斥。启动前及主动重启前校验 Pi 版本（1.10.x 或 1.11.x），启动前校验会话头、持久化消息与工作目录，不静默新建或回退 mock。
 3. 投递前先持久化意图；扩展在调用 `sendMessage` 前写注入标记，空闲且无排队/弹窗时以 `customType: botmosire-inbox`、`details.batchId/recovery` 注入；终态在 `agent_settled` 追加 `customType: botmosire-turn` 条目并写 `pi-evidence/`。Supervisor 以会话条目与证据核对接受/终态，先证据后幂等完成 Inbox；不确定时暂停并要求带预期批次/代次的恢复。
 4. 扩展复用 `executeTool`/原生工具定义，插件目录变更通过重新注册隐藏旧定义与活动工具集合维护；模型控制经 IPC 调用 Pi 模型注册表，忙碌时默认按会话持久化选择，空闲后、下一次 Inbox 注入前应用。显式立即切换要求空闲。DSH 专用操作在 Supervisor、MCP 和升级脚本三处显式拒绝。
 5. 指标以 tmux server 为 agent 组根进程，递归统计 Pi、工具子进程与 tmux；状态展示绑定、忙闲、暂停原因、代次与重启次数。Pi 会话条目按 JSONL 行号映射到记忆上下文副本。

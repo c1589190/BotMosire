@@ -31,8 +31,8 @@ class PiHosts(Hosts):
                     'runtime': read(self.s.settings)['release'], 'bridge': agent['bridge'],
                     'rollbackAvailable': self.previous.exists()}
         if args.command == 'host-prepare':
-            if not re.fullmatch(r'1\.10\.\d+', args.version):
-                raise ValueError('Expected a compatible Pi 1.10.x version')
+            if not re.fullmatch(r'1\.(?:10|11)\.[0-9]+', args.version):
+                raise ValueError('Expected a compatible Pi 1.10.x or 1.11.x version')
             if not isinstance(args.plugins, dict) or set(args.plugins) & {PI, node_package(), 'semver'}:
                 raise ValueError('Invalid Pi plugin selection')
         return super().request(args)

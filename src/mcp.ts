@@ -176,7 +176,7 @@ tools.push(
   { name: 'qq_transcribe', description: 'Transcribe the selected QQ voice segment using DeepSeek ASR. Only the selected audio is sent to the service.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
       additionalProperties: false, required: ['sequence', 'segment'] } },
-  { name: 'harness_upgrade', description: 'Manage BM, Pi and DSH upgrades. check lists versions. host-prepare takes exact version (Pi 1.10.x or DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then runtime and bridge separately. Query status after resume.',
+  { name: 'harness_upgrade', description: 'Manage BM, Pi and DSH upgrades. check lists versions. host-prepare takes exact version (Pi 1.10.x, Pi 1.11.x or DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then runtime and bridge separately. Query status after resume.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['prepare', 'runtime', 'bridge', 'status', 'check', 'host-prepare', 'host-switch', 'host-rollback'] },
       version: string, nodeVersion: string, candidate: string, plugins: { type: 'object', additionalProperties: string },
       tag: string, sha256: string, archive: string, operation: string }, additionalProperties: false, required: ['action'] } },
