@@ -562,7 +562,8 @@ export class PiRuntime {
   }
 
   tick(allowRecovery = true, now = Date.now()): void {
-    if (this.stopping || this.stopped) return;
+    // Explicit restart owns the launch and checks liveness while waiting for the handshake.
+    if (this.stopping || this.stopped || this.restoring) return;
     if (this.listenError) { this.lastError = this.listenError; return; }
     if (!this.listening) return;
     if (!this.adoptChecked) {
@@ -604,7 +605,7 @@ export class PiRuntime {
         return;
       }
     }
-    if (!allowRecovery || this.restoring) return;
+    if (!allowRecovery) return;
     // An extension that is older than one lease is reported as unready by report().
     if (this.generation && this.connection && now - this.connection.lastSeen > 30000 && this.connection.pid && !alive(this.connection.pid, this.connection.start)) {
       this.handleExit('bridge-exited', now);
@@ -713,7 +714,8 @@ export class PiRuntime {
     }, true);
     const env = cleanEnv();
     const command = [
-      'exec', 'flock', '-n', '-F', shellQuote(this.writerLock), '/usr/bin/env',
+      // SIGKILL may return before Linux releases the previous writer's file description.
+      'exec', 'flock', '-w', '2', '-F', shellQuote(this.writerLock), '/usr/bin/env',
       'HOME=' + shellQuote(env.HOME ?? this.dir),
       'PI_CODING_AGENT_DIR=' + shellQuote(this.options.agentDir),
       'BOTMOSIRE_PI_CONFIG=' + shellQuote(this.configFile),
@@ -733,7 +735,7 @@ export class PiRuntime {
     const pid = this.tmuxServerPid();
     const info = pid ? proc(pid) : undefined;
     if (!pid || !info || !info.cmdline.includes(this.tmuxSocket)) {
-      this.fail('Pi tmux server did not expose its owned process identity', now);
+      this.fail(this.launchExitReason(), now);
       this.recycleExisting();
       return;
     }
@@ -755,6 +757,13 @@ export class PiRuntime {
       serverPid: pid, serverStart: info.start, startedAt: now,
     };
     writeJson(this.ownerFile, owner, true);
+  }
+
+  private launchExitReason(): string {
+    const probe = spawnSync('flock', ['-n', '-E', '75', this.writerLock, 'true'], { timeout: 1000 });
+    if (probe.status === 75) return 'Pi launch failed: session writer lock is still held';
+    if (this.starts > 0) return 'Pi tmux server exited before the extension handshake';
+    return 'Pi tmux server did not expose its owned process identity';
   }
 
   private fail(message: string, now: number): void {
@@ -921,10 +930,15 @@ export class PiRuntime {
     checkPiVersion(bin, cleanEnv());
     this.options.bin = bin;
     this.options.extension = extension;
+    const previousPid = this.piPid;
+    const previousStart = this.piStart;
     this.restoring = true;
     try {
       const previous = this.generation;
       this.recycleExisting();
+      // Give the outgoing process time to exit. The kernel lock remains authoritative.
+      for (let i = 0; i < 10 && previousPid && alive(previousPid, previousStart); i++) await delay(25);
+      if (this.stopping) throw new Error('Pi host is stopping');
       this.generation = undefined;
       this.connection = undefined;
       this.offered = undefined;
@@ -935,6 +949,12 @@ export class PiRuntime {
         const report = this.report();
         if (report?.ready && report.generation !== previous) return;
         if (this.lastError && !this.generation) throw new Error(this.lastError);
+        if (!this.serverPid || !alive(this.serverPid, this.serverStart) ||
+            (this.piPid && !alive(this.piPid, this.piStart))) {
+          const message = this.launchExitReason();
+          this.handleExit(message, Date.now());
+          throw new Error(message);
+        }
         await delay(100);
       }
       throw new Error('The restarted Pi host did not restore the session and extension');

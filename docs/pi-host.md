@@ -234,6 +234,8 @@ botmosire --data-dir DIR config update inbox '{"stallMode":"observe"}'
 
 ### 6. 升级与回退
 
+从 `0.1.14-dev.20261222.3` 起，Pi 主动重启会先短暂等待旧进程退出，新进程最多等待 2 秒获取会话写锁。若启动失败时仍有进程持锁，升级回执会提示 `session writer lock is still held`。请检查原会话的写入进程，保留锁文件，避免并发写入。
+
 **2026-12-22 兼容性记录**　旧版 BotMosire `0.1.14-dev.20261222.1` 单独重启 Pi 可载入 1.11.0，重启 Supervisor 却会因版本限制失败。先部署本补丁，再执行下方宿主升级命令。`/reload` 只重载扩展。`host-switch` 会等待当前批次完成，保留 Supervisor 和会话并重启 Pi。
 
 在 Linux 用户 systemd、pnpm、tmux 和 npm 仓库可用的环境下，将 Pi 1.10.0 放在 PATH 首位，运行 `node scripts/test-pi-upgrade.mjs 1.11.0 26.13.1`。该测试使用独立服务、临时会话和模拟模型，验证在途排空、切换、服务重启、回退和逐条投递。

@@ -308,8 +308,13 @@ class Upgrade:
                 self.restart_service()
             else:
                 write(self.bridge, target_bridge)
-                run(self.node, str(candidate / 'dist/cli.js'), '--data-dir', str(self.data),
-                    '--reload-upgrade-bridge', operation, timeout=35 if self.pi else 15)
+                try:
+                    run(self.node, str(candidate / 'dist/cli.js'), '--data-dir', str(self.data),
+                        '--reload-upgrade-bridge', operation, timeout=35 if self.pi else 15)
+                except subprocess.CalledProcessError as exc:
+                    if self.pi and exc.stderr:
+                        raise RuntimeError('Pi bridge reload failed: ' + exc.stderr.strip()[:360]) from exc
+                    raise
             selected = old_bridge if phase == 'runtime' else target_bridge
             stable = wait_for(lambda: self.ready(session, wanted_source, version=tag[1:], bridge=selected,
                                                   old_generation=drained_status['processes']['agent']['generation'],

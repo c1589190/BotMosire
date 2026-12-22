@@ -14,6 +14,11 @@ BotMosire SHALL accept an explicit Pi host selection by session file and SHALL b
 - **WHEN** Pi options are mixed with DSH or manual-agent options, Pi is missing or incompatible, or the session file is missing, corrupt, empty, or bound to another host/session/file
 - **THEN** BotMosire SHALL fail before starting a fallback host and report a specific diagnostic
 
+#### Scenario: Writer handoff during a Pi restart
+
+- **WHEN** the previous Pi writer is still releasing its session lock during a bridge reload
+- **THEN** the replacement SHALL wait up to 2 seconds for the lock and SHALL never write concurrently. If the host exits before the handshake while the lock remains held, the reload SHALL report contention promptly.
+
 #### Scenario: Single writer across data directories
 
 - **WHEN** another data directory tries to bind the same canonical Pi session file while an instance is active

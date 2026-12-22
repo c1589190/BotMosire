@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { cliSync, missingPiDependency, readStatus, setupPiWorkspace, startSupervisor, stopChild, waitFor, waitStatus } from './fixtures/pi-env.mjs';
@@ -94,6 +95,65 @@ test('Pi CLI arguments are explicit, additive to existing hosts, and diagnose ba
     assert.match(mismatch.stderr, /working directory must match/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Pi bridge reload waits for the previous writer and reports persistent contention without starting a second writer',
+  { skip: missingPiDependency(), timeout: 65000 }, async () => {
+  const provider = await startPiProvider();
+  let workspace;
+  let supervisor;
+  try {
+    workspace = await setupPiWorkspace(provider.url);
+    const { root, runtime, sessionFile, env } = workspace;
+    const writer = join(workspace.sessions, `.${basename(sessionFile)}.botmosire.lock.writer`);
+    const realTmux = spawnSync('which', ['tmux'], { encoding: 'utf8' }).stdout.trim();
+    // Hold the real writer lock across new-session, after the old Pi has been stopped.
+    writeFileSync(join(root, 'tmux'), `#!/bin/sh
+if [ "$5" = new-session ] && [ -f "$LAB/hold" ]; then
+  seconds=$(cat "$LAB/hold")
+  rm "$LAB/hold"
+  flock -w 1 "$WRITER" sh -c 'touch "$LAB/held"; sleep "$1"' sh "$seconds" </dev/null >/dev/null 2>&1 &
+  while [ ! -e "$LAB/held" ]; do kill -0 "$!" || exit 1; sleep .01; done
+fi
+exec "$TMUX_BIN" "$@"
+`, { mode: 0o700 });
+    Object.assign(env, { PATH: `${root}:${env.PATH}`, LAB: root, WRITER: writer, TMUX_BIN: realTmux });
+    supervisor = startSupervisor(workspace);
+    const initial = await waitStatus(runtime, s => s.processes.agent.ready);
+    async function reload(seconds) {
+      const id = randomUUID();
+      rmSync(join(root, 'held'), { force: true });
+      writeFileSync(join(root, 'hold'), String(seconds));
+      writeFileSync(join(runtime, 'maintenance.json'), JSON.stringify({ id, until: Date.now() + 40000 }));
+      await waitStatus(runtime, s => s.maintenance?.id === id && !s.maintenance.draining);
+      const result = cliSync(runtime, ['--reload-upgrade-bridge', id], { env, timeout: 28000 });
+      assert.ok(existsSync(join(root, 'held')));
+      return result;
+    }
+    const brief = await reload(0.6);
+    assert.equal(brief.status, 0, brief.stderr);
+    const next = await waitStatus(runtime, s => s.processes.agent.ready &&
+      s.processes.agent.generation !== initial.processes.agent.generation);
+    assert.equal(next.pid, initial.pid);
+    assert.equal(next.inbox.binding.path, sessionFile);
+    assert.equal(spawnSync('flock', ['-n', writer, 'true']).status, 1);
+    const started = Date.now();
+    const blocked = await reload(4);
+    assert.notEqual(blocked.status, 0);
+    assert.match(blocked.stderr, /writer lock/);
+    assert.ok(Date.now() - started < 15000);
+    assert.equal(spawnSync('flock', ['-n', writer, 'true']).status, 1);
+    rmSync(join(runtime, 'maintenance.json'));
+    await waitStatus(runtime, s => s.processes.agent.ready && s.processes.agent.generation !== next.processes.agent.generation);
+    provider.enqueue({ text: 'Recovered after contention' });
+    assert.equal(cliSync(runtime, ['mock', 'publish', 'after-lock', 'follow-up']).status, 0);
+    await waitStatus(runtime, s => s.inbox.completed === 1);
+    assert.ok(readFileSync(sessionFile, 'utf8').includes('Recovered after contention'));
+  } finally {
+    await stopChild(supervisor?.child);
+    workspace?.cleanup();
+    await provider.close();
   }
 });
 
