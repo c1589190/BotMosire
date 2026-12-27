@@ -3,7 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { writeJson } from './local.js';
 import { defaultStallSilenceSeconds, defaultStallWaitSeconds, type InboxStallSettings, type StallMode } from './responsiveness.js';
 
-export const configScopes = ['inbox', 'onebot', 'dsh', 'debug'] as const;
+export const configScopes = ['inbox', 'onebot', 'dsh', 'debug', 'stickers'] as const;
 const maxConfigBytes = 512 * 1024;
 export type ConfigScope = typeof configScopes[number];
 export type ConfigObject = Record<string, unknown>;
@@ -34,6 +34,9 @@ export function configKeys(value: ConfigObject, allowed: readonly string[]): voi
 }
 
 export const configFields = {
+  stickers: { auto: 'Live: enabled (default false), probability 0..1, mode keyword/random/semantic, cooldownSeconds, maxPerHour, avoidRecent',
+    delay: 'minMs and maxMs (0..10000)', overrides: 'Replace map keyed by account, group/private or account:kind:peer; values patch auto',
+    embedding: 'Optional loopback /v1/embeddings endpoint, model, dimensions, threshold, margin; null disables' },
   debug: { trustedUsers: 'Live list of QQ user IDs or {account,user} pairs allowed to request private /debug status' },
   inbox: {
     lowPriorityIntervalSeconds: 'live; null disables automatic low-priority delivery',

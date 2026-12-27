@@ -32,6 +32,8 @@ import { version } from './version.js';
 import { Plugins } from './plugins.js';
 import { pluginPublication, type PluginSpec } from './plugin-api.js';
 import { qqToolCommand } from './mcp.js';
+import { stickerPath, withStickerFile, type Sticker, type StickerFile, type StickerRequest } from './qq-sticker.js';
+import type { StickerIntent, StickerWork } from './qq-sticker-queue.js';
 import { RuntimeMetrics } from './runtime-metrics.js';
 import { observePiTerminal } from './pi-model-recovery.js';
 import { ModelHealth, modelKey, modelRecoveryProtocol, sameSelection } from './model-recovery.js';
@@ -72,6 +74,7 @@ class Supervisor {
   private dshBatch: Batch | null = null;
   private sourceStatus: ReturnType<OneBot['status']> | null = null;
   private readonly mediaRequests = new Set<Promise<void>>();
+  private stickerWork?: Promise<void>;
   private maintenance: Maintenance | null = null;
   private nextContextSync = 0;
   private contextSyncError: string | null = null;
@@ -165,6 +168,7 @@ class Supervisor {
           const inbox = this.workers.get('inbox');
           this.inboxStatus = inbox?.ready ? await inbox.call<ReturnType<Inbox['status']>>('status') : null;
           if (!this.stopping) this.monitorPiStall();
+          if ((this.inboxStatus?.nextStickerAt ?? Infinity) <= Date.now()) this.dispatchSticker();
           const lowDue = this.inboxStatus?.nextLowAt;
           if (this.inboxStatus?.immediateReady || (typeof lowDue === 'number' && lowDue <= Date.now() &&
               (!this.dsh && !this.pi || this.agentBusy() === false))) this.needsOffer = true;
@@ -182,7 +186,7 @@ class Supervisor {
         await this.piOperations?.shutdown();
         await this.metrics.drain();
         await this.plugins.shutdown();
-        await Promise.allSettled(this.debugReplies.values());
+        await Promise.allSettled([...this.debugReplies.values(), this.stickerWork]);
         const stops = await Promise.allSettled([this.dsh?.stop(), this.pi?.stop(), ...[...this.workers.values()].map(worker => worker.stop())]);
         await Promise.allSettled([...this.configurationWork, this.modelSwitch]);
         if (stops.some(stop => stop.status === 'rejected')) throw new Error('Could not stop all workers');
@@ -1147,6 +1151,21 @@ class Supervisor {
         return this.worker('inbox').call('panel-ack', command[1]);
       case 'inbox-ack-scope':
         return this.worker('inbox').call('panel-ack-scope', command[1]);
+      case 'qq-sticker-send': return this.sendSticker(command[1]);
+      case 'qq-sticker-save': case 'qq-sticker-search': case 'qq-sticker-manage': case 'qq-sticker-view': {
+        const query = command[1];
+        const target = await this.stickerTarget(query);
+        const inbox = this.worker('inbox');
+        if (command[0] === 'qq-sticker-save') {
+          const path = query.path ?? (await this.execute(validateCommand(['qq-image', { ...query, split: 'never' }])) as { path: string }).path;
+          return withStickerFile(this.dir, path, (file, temporary) => inbox.call('sticker-save', { target, query, file, temporary }));
+        }
+        if (command[0] === 'qq-sticker-view') {
+          const item = await inbox.call<Sticker>('sticker-get', [target, query.stickerId]);
+          return { path: stickerPath(this.dir, item), width: item.width, height: item.height, parts: 0, partPaths: [] };
+        }
+        return inbox.call(command[0].slice(3), [target, query]);
+      }
       case 'qq-file':
       case 'qq-provider-transcribe':
       case 'qq-image':
@@ -1164,7 +1183,7 @@ class Supervisor {
         if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         return this.worker('source').call(command[0] === 'qq-capabilities' ? 'capabilities' : 'status');
       case 'qq-operation-status':
-        return this.worker('inbox').call('lookup-send', command[1]);
+        return this.worker('inbox').call('operation-status', command[1]);
       case 'qq-recall': {
         const [, operation, sequence] = command;
         const message = await this.worker('inbox').call<BoardMessage>('qq-message', sequence);
@@ -1252,7 +1271,9 @@ class Supervisor {
           }
           return qq.messageId;
         });
-        return this.sendQq(operation, target, prepared.text, prepared.history, { wire: prepared.wire, sequence });
+        const text = parts.filter(p => p.type === 'text').map(p => p.value).join(' ');
+        const chat = text && parts.every(p => ['text','at','reply'].includes(p.type)) ? { text, sticker: command[1].sticker } : undefined;
+        return this.sendQq(operation, target, prepared.text, prepared.history, { wire: prepared.wire, sequence, sticker: { chat } });
       }
       case 'qq-read': {
         if (!this.sourceEnabled) throw new Error('OneBot is not configured');
@@ -1272,11 +1293,11 @@ class Supervisor {
         return this.worker('source').call('directories');
       case 'qq-reply': {
         const target = await this.worker('inbox').call<QqTarget>('target', command[2]);
-        return this.sendQq(command[1], target, command[3], undefined, { sequence: command[2] });
+        return this.sendQq(command[1], target, command[3], undefined, { sequence: command[2], sticker: { chat: { text: command[3] } } });
       }
       case 'qq-send': {
         const [, operation, kind, peer, body] = command;
-        return this.sendQq(operation, await this.selectTarget(operation, kind, peer), body);
+        return this.sendQq(operation, await this.selectTarget(operation, kind, peer), body, undefined, { sticker: { chat: { text: body } } });
       }
       case 'dsh-cancel':
         if (this.pi) return this.pi.cancel();
@@ -1321,6 +1342,7 @@ class Supervisor {
   private async configure(request: ConfigRequest): Promise<unknown> {
     const { action, scope, patch, expectedRevision } = request;
     if (action === 'describe') return { scope, fields: configFields[scope] };
+    if (scope === 'stickers') return this.worker('inbox').call('sticker-config', request);
     if (scope === 'debug') {
       const revision = this.debugConfig?.revision ?? 'startup';
       if (action !== 'get') {
@@ -1477,6 +1499,63 @@ class Supervisor {
     }
   }
 
+  private async sendSticker(query: StickerRequest) {
+    const target = await this.stickerTarget(query);
+    const inbox = this.worker('inbox');
+    const { operation, path, tag, id, sequence } = query;
+    const direct = 'direct:' + createHash('sha256').update(JSON.stringify({ path, id, tag })).digest('hex');
+    const existing = await inbox.call<Outbound | null>('sticker-previous', [operation, target, direct]);
+    if (existing) return existing;
+    if (path) return withStickerFile(this.dir, path, (file, _temp, bytes) =>
+      this.sendStickerBytes(operation!, target, file, 'base64://' + bytes.toString('base64'), { direct }, sequence));
+    const item = await inbox.call<Sticker>(id ? 'sticker-get' : 'sticker-select', [target, id ?? tag]);
+    return this.sendSavedSticker(operation!, target, item, { id: item.id, direct }, sequence);
+  }
+
+  private sendStickerBytes(operation: string, target: QqTarget, file: StickerFile, payload: string, sticker: StickerIntent, sequence?: number) {
+    const wire = [{ type: 'image', data: { subType: 1, file: payload } }];
+    const history = [{ type: 'image', data: { subType: 1, sha256: file.sha256, size: file.size } }];
+    return this.sendQq(operation, target, '[表情包]', history, { wire, sequence, sticker });
+  }
+
+  private async sendSavedSticker(operation: string, target: QqTarget, item: Sticker, intent: StickerIntent, sequence?: number) {
+    const file = await encodeLocalFile(stickerPath(this.dir, item)).catch(() => { throw new Error('Sticker file unavailable'); });
+    if (file.sha256 !== item.sha256) throw new Error('Sticker file changed');
+    return this.sendStickerBytes(operation, target, item, file.payload, intent, sequence);
+  }
+
+  private dispatchSticker() {
+    if (this.stopping || this.maintenance || this.piOperations?.active() || this.stickerWork || this.mediaRequests.size >= 2) return;
+    const run = this.processSticker().catch(error => { this.lastError = describe(error); });
+    this.stickerWork = run;
+    this.mediaRequests.add(run);
+    void run.then(() => { this.mediaRequests.delete(run); this.stickerWork = undefined; });
+  }
+
+  private async processSticker() {
+    const inbox = this.worker('inbox');
+    const task = await inbox.call<StickerWork | undefined>('sticker-next');
+    if (!task || this.stopping || this.maintenance) return;
+    const { operation, parent, target, item } = task;
+    const config = this.effectiveSources.find(c => c.account === target.account || !c.account);
+    if (!config || config.readOnly || (config.peers && !config.peers.includes(`${target.kind}:${target.peer}`))) {
+      await inbox.call('sticker-skip', [operation, 'ACCOUNT_OR_PEER_DISABLED']);
+      return;
+    }
+    if (!this.workers.get('source')?.ready) return;
+    try { await this.sendSavedSticker(operation, target, item, { parent, id: item.id }); }
+    catch {
+      // Conditional update: a registered child is never retried or reported as skipped.
+      await inbox.call('sticker-skip', [operation, 'STICKER_UNAVAILABLE']);
+    }
+  }
+
+  private async stickerTarget(query: StickerRequest): Promise<QqTarget> {
+    if (query.sequence !== undefined) return this.worker('inbox').call('target', query.sequence);
+    if (query.account) return { account: query.account, kind: query.kind!, peer: query.peer! };
+    return this.selectTarget(query.operation ?? '', query.kind!, query.peer!);
+  }
+
   private async selectTarget(operation: string, kind: QqTarget['kind'], peer: string, requested?: string): Promise<QqTarget> {
     const existing = await this.worker('inbox').call<Outbound | null>('lookup-send', operation);
     const account = requested ?? existing?.target.account ??
@@ -1488,6 +1567,7 @@ class Supervisor {
   private async sendQq(operation: string, target: QqTarget, body: string, parts?: WireSegment[], dispatch?: {
     sequence?: number;
     wire?: WireSegment[];
+    sticker?: StickerIntent;
     debug?: boolean;
     recall?: { sequence: number; messageId: string };
     forward?: { ids: string[]; merged: boolean };
@@ -1505,7 +1585,7 @@ class Supervisor {
         if (!existing || existing.target.account !== target.account) throw new Error('Requested OneBot account is unavailable');
       }
     }
-    const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body, parts, recallOf: recall?.sequence, sequence: dispatch?.sequence });
+    const intent = await inbox.call<{ fresh: boolean; record: Outbound }>('begin-send', { operation, target, text: body, parts, recallOf: recall?.sequence, sequence: dispatch?.sequence, sticker: dispatch?.sticker });
     if (!intent.fresh) return intent.record;
     let result: SendResult = {
       status: 'FAILED_BEFORE_SEND', diagnostic: { stage: 'before-send', code: 'ONEBOT_SOURCE_NOT_READY' },
@@ -1521,7 +1601,7 @@ class Supervisor {
       catch { result = { status: 'UNKNOWN', diagnostic: { stage: 'runtime', code: 'ONEBOT_SOURCE_RESULT_UNAVAILABLE' } }; }
       this.metrics.record('onebotWrite', performance.now() - started);
     }
-    return inbox.call('finish-send', { operation, result });
+    return inbox.call('finish-send', { operation, result, chat: dispatch?.sticker?.chat });
   }
 
   private async receiveCommands(): Promise<void> {
@@ -1544,7 +1624,7 @@ class Supervisor {
           const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
           this.configurationWork.add(operation);
           void operation.then(() => this.configurationWork.delete(operation));
-        } else if (command[0] === 'qq-read' || command[0] === 'qq-request-decide' || command[0] === 'qq-upload-file' || command[0] === 'qq-message-action' || command[0] === 'qq-manage' || command[0] === 'qq-send-forward' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
+        } else if (command[0].startsWith('qq-sticker-') || command[0] === 'qq-read' || command[0] === 'qq-request-decide' || command[0] === 'qq-upload-file' || command[0] === 'qq-message-action' || command[0] === 'qq-manage' || command[0] === 'qq-send-forward' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-image' || command[0] === 'qq-forward' || command[0] === 'qq-voice' || command[0] === 'qq-transcribe') {
           if (this.mediaRequests.size >= 2) throw new Error('QQ media reader is busy. Retry shortly.');
           const operation = this.respond(name, command).catch(error => { this.lastError = describe(error); });
           this.mediaRequests.add(operation);

@@ -13,6 +13,7 @@ export interface MessageIntent {
   kind?: QqTarget['kind'];
   peer?: string;
   parts: MessagePart[];
+  sticker?: string | false;
 }
 
 const maxFile = 8 * 1024 * 1024;
@@ -57,7 +58,12 @@ export function checkMessage(input: Record<string, unknown>): MessageIntent {
   if (parts.slice(1).some(part => part.type === 'reply') || parts.every(part => part.type === 'reply')) {
     throw new Error('A native quote must be the first part and accompany message content');
   }
-  return { operation, sequence, account, kind: kind as MessageIntent['kind'], peer, parts };
+  const { sticker } = input;
+  if (sticker !== undefined && sticker !== false && (typeof sticker !== 'string' || !sticker.trim() || sticker.length > 128 ||
+      !parts.some(p => p.type === 'text') || parts.some(p => !['text','at','reply'].includes(p.type)))) {
+    throw new Error('Expected a non-empty sticker tag with text or sticker:false');
+  }
+  return { operation, sequence, account, kind: kind as MessageIntent['kind'], peer, parts, sticker };
 }
 
 export async function prepareParts(parts: MessagePart[], resolveQuote: (sequence: number) => Promise<string>) {
@@ -83,6 +89,11 @@ export async function prepareParts(parts: MessagePart[], resolveQuote: (sequence
 
 
 export async function encodeLocalFile(path: string, limit = maxFile) {
+  const { bytes, ...info } = await readLocalFile(path, limit);
+  return { ...info, payload: 'base64://' + bytes.toString('base64') };
+}
+
+export async function readLocalFile(path: string, limit = maxFile) {
   if (!isAbsolute(path)) throw new Error('QQ attachments require an absolute local path');
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -97,8 +108,7 @@ export async function encodeLocalFile(path: string, limit = maxFile) {
     }
     if (length !== stat.size) throw new Error('QQ attachment changed while reading');
     const bytes = buffer.subarray(0, length);
-    return { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length,
-      payload: 'base64://' + bytes.toString('base64') };
+    return { sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, bytes };
   } finally {
     await file.close();
   }

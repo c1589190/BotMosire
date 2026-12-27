@@ -50,7 +50,7 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
   const operations = [];
   const sockets = [];
   const fixtureImage = { type: 'image', data: { url: '', file: `base64://${png}` } };
-  const longInlinePng = Buffer.concat([Buffer.from(png, 'base64'), Buffer.alloc(3000)]).toString('base64');
+  const longInlinePng = Buffer.concat([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAQAAAAEAQMAAACTPww9AAAAA1BMVEX/AAAZ4gk3AAAAC0lEQVQI12NggAAAAAgAAS8g3TEAAAAASUVORK5CYII=', 'base64'), Buffer.alloc(3000)]).toString('base64');
   const forwardRef = id => ({ type: 'forward', data: { id } });
   server.on('connection', (socket, request) => {
     const account = request.headers.authorization === 'Bearer fixture-token' ? 111 :
@@ -222,6 +222,13 @@ test('OneBot reading tools work through the worker, CLI and stdio MCP', { timeou
     const nestedDownload = await mcp('qq_media_view', nestedText.attachments[1].ref);
     assert.equal(readFileSync(nestedDownload.path).toString('base64'), longInlinePng);
     assert.notEqual(nestedDownload.path, image.path);
+    const saved = await mcp('qq_sticker_save', { ...nestedText.attachments[1].ref, tags: ['大笑'] });
+    const stickers = await call(['qq', 'sticker-search', JSON.stringify({ sequence, tag: '哈哈哈' })]);
+    assert.equal(stickers.items[0].id, saved.id);
+    assert.equal(stickers.items[0].autoEnabled, false);
+    const collected = await mcp('qq_media_view', { sequence, stickerId: saved.id });
+    assert.notEqual(collected.path, nestedDownload.path);
+    assert.equal(readFileSync(collected.path).toString('base64'), longInlinePng);
     assert.equal(readFileSync((await mcp('qq_file_view', nestedFile.ref)).path, 'utf8'), 'file attachment');
     await assert.rejects(call(['qq', 'forward', JSON.stringify(cycle.ref)]), /references itself/);
     if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0) {

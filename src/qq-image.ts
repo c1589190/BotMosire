@@ -45,6 +45,17 @@ async function dimensions(path: string, signal?: AbortSignal): Promise<Pick<Imag
   }
 }
 
+// Validate the snapshot, never the original user-controlled path. Keep animation bytes intact.
+export async function verifySticker(path: string, bytes: Buffer) {
+  const format = fileFormat(bytes);
+  if (!format) throw new Error('Unsupported sticker format');
+  const { width, height } = await dimensions(path);
+  if (!width || !height || width * height > 40_000_000) throw new Error('Invalid sticker dimensions');
+  await runMediaTool('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-protocol_whitelist', 'file,pipe',
+    '-threads', '1', '-i', path, '-map', '0:v:0', '-f', 'null', '-'], 4500);
+  return { format, width, height };
+}
+
 async function stageImage(dir: string, load: () => Promise<Buffer | undefined>, signal?: AbortSignal): Promise<ImageRecord> {
   const bytes = await load();
   const format = bytes && fileFormat(bytes);

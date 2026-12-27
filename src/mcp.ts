@@ -11,6 +11,7 @@ import { runUpgrade } from './upgrade.js';
 import { readModelHealth } from './model-recovery.js';
 import { readMetrics } from './runtime-metrics.js';
 import { version } from './version.js';
+import { configScopes } from './runtime-config.js';
 
 const positive = { type: 'integer', minimum: 1 };
 const index = { type: 'integer', minimum: 0 };
@@ -30,6 +31,11 @@ const searchFilters = { ...boardFilters,
   until: { ...index, description: 'Exclusive message time upper bound in Unix milliseconds. Uses sent time, falling back to receive time.' },
   compact: { type: 'boolean', description: 'Return bounded previews (120 Unicode code points), sender, time, segmentTypes and no raw segments or media data. Fetch details with qq_message_get using sequence.' },
 };
+const sticker = { anyOf: [{ ...string, minLength: 1, maxLength: 128 }, { type: 'boolean', const: false }],
+  description: 'After text, send a matching sticker by tag; false suppresses automatic stickers. QUEUED is not a send receipt.' };
+const stickerTarget = { sequence: positive, account: string, kind: boardFilters.kind, peer: string };
+const stickerFields = { tags: { type: 'array', items: string }, examples: { type: 'array', items: string }, description: string,
+  scope: { ...string, enum: ['conversation', 'account'] }, enabled: { type: 'boolean' }, autoEnabled: { type: 'boolean' } };
 const messageParts = { type: 'array', minItems: 1, maxItems: 16, items: { type: 'object',
   properties: { type: { ...string, enum: ['text', 'image', 'face', 'at', 'reply', 'record', 'video'] },
     value: { ...string, description: 'Text, an absolute local media path, a QQ ID, or a local message sequence for a quote.' } },
@@ -47,7 +53,7 @@ tools.push(
     inputSchema: { type: 'object', properties: { limit: { ...positive, maximum: 120 } }, additionalProperties: false, required: [] } },
   { name: 'bm_config', description: 'Describe, read, update, or reset BotMosire runtime settings. Get the scope before updating. DSH launch changes return an operation ID.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['describe', 'get', 'update', 'reset'] },
-      scope: { ...string, enum: ['inbox', 'onebot', 'dsh', 'debug'] }, patch: { type: 'object' }, expectedRevision: string },
+      scope: { ...string, enum: [...configScopes] }, patch: { type: 'object' }, expectedRevision: string },
       additionalProperties: false, required: ['action', 'scope'] } },
   { name: 'harness_model', description: 'Inspect or change the bound host model. Use get/list/set/restore on Pi or DSH. Busy Pi changes queue until idle unless apply=immediate. Use health/policy/resume for failover. Pi retries natively before BM recovery.',
     inputSchema: { type: 'object', properties: { action: { ...string, enum: ['get', 'list', 'set', 'restore', 'health', 'policy', 'resume'] },
@@ -103,7 +109,7 @@ tools.push(
     inputSchema: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
   { name: 'qq_send', description: 'Send QQ text or ordered message parts to a private or group conversation.',
     inputSchema: { type: 'object', properties: { operation: string, account: string, kind: { ...string, enum: ['private', 'group'] },
-      peer: string, text: string, parts: messageParts }, additionalProperties: false, required: ['operation', 'kind', 'peer'] } },
+      peer: string, text: string, parts: messageParts, sticker }, additionalProperties: false, required: ['operation', 'kind', 'peer'] } },
   { name: 'qq_request_decide', description: 'Approve or decline a QQ request returned by qq_events without exposing its provider flag.',
     inputSchema: { type: 'object', properties: { operation: string, sequence: positive, approve: { type: 'boolean' }, reason: string },
       additionalProperties: false, required: ['operation', 'sequence', 'approve'] } },
@@ -140,7 +146,7 @@ tools.push(
   { name: 'qq_recent', description: 'Read recent inbox messages and their conversation identifiers',
     inputSchema: { type: 'object', properties: { view, limit: { type: 'integer', minimum: 1, maximum: 30 } }, additionalProperties: false, required: [] } },
   { name: 'qq_reply', description: 'Send text or ordered parts to the QQ conversation associated with a local message sequence. Reuse the same operation ID for retries.',
-    inputSchema: { type: 'object', properties: { operation: string, sequence: positive, text: string, parts: messageParts },
+    inputSchema: { type: 'object', properties: { operation: string, sequence: positive, text: string, parts: messageParts, sticker },
       additionalProperties: false, required: ['operation', 'sequence'] } },
   { name: 'qq_history', description: 'Page local QQ history. Outbound qq.origin is botmosire for confirmed sends or onebot for observed self messages. For missing events try qq_remote_history with import=true. Request 1 to 30 messages per page. Use nextCursor with the same before or after direction.',
     inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
@@ -159,10 +165,18 @@ tools.push(
       indices: { type: 'array', items: positive }, rangeFrom: positive, rangeTo: positive }, additionalProperties: false, required: [] } },
   { name: 'inbox_ack_scope', description: 'Repeat the panel filters and through to confirm matching pending work across pages. through is a global upper bound even if total=0. remainingCount includes newer matching entries.',
     inputSchema: { type: 'object', properties: { ...panelFilter, through: index }, additionalProperties: false, required: ['through'] } },
-  { name: 'qq_media_view', description: 'Open a QQ image by sequence and segment. For forwarded images copy the image ref including node from qq_forward_view. Try split=preview for a single long-image thumbnail, then part (one-based) for detail. split=auto returns ordered partPaths. Use split=never for the original alone.',
-    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, node: index,
+  { name: 'qq_sticker_save', description: 'Collect an inspected original image by QQ image ref or absolute path + scope + kind/peer. Defaults to this conversation, automatic use off.',
+    inputSchema: { type: 'object', properties: { ...stickerTarget, ...stickerFields, segment: index, node: index, imageSegment: index, forwardPath, path: string }, additionalProperties: false, required: ['tags'] } },
+  { name: 'qq_sticker_search', description: 'Browse stickers in a conversation (sequence or kind/peer), optionally by id or tag.',
+    inputSchema: { type: 'object', properties: { ...stickerTarget, tag: string, id: positive, limit }, additionalProperties: false, required: [] } },
+  { name: 'qq_sticker_manage', description: 'Get, edit or delete a sticker by id in a conversation (sequence or kind/peer).',
+    inputSchema: { type: 'object', properties: { ...stickerTarget, ...stickerFields, id: positive, action: { ...string, enum: ['get','update','delete'] } }, additionalProperties: false, required: ['id','action'] } },
+  { name: 'qq_sticker_send', description: 'Send one sticker by id, tag or absolute image path (no collection). Target sequence or kind/peer. Reuse operation on retry.',
+    inputSchema: { type: 'object', properties: { ...stickerTarget, id: positive, tag: string, path: string, operation: string }, additionalProperties: false, required: ['operation'] } },
+  { name: 'qq_media_view', description: 'Open a saved sticker by stickerId + sequence or kind/peer, or a QQ image by sequence and segment. For forwarded images copy the image ref including node from qq_forward_view. Try split=preview for a single long-image thumbnail, then part (one-based) for detail. split=auto returns ordered partPaths. Use split=never for the original alone.',
+    inputSchema: { type: 'object', properties: { ...stickerTarget, stickerId: positive, segment: index, forwardPath, node: index,
       imageSegment: index, part: positive, split: { ...string, enum: ['auto', 'never', 'preview'] } },
-      additionalProperties: false, required: ['sequence', 'segment'] } },
+      additionalProperties: false, required: [] } },
   { name: 'qq_forward_view', description: 'Read a merged forward. Pass nested-forward refs back here, image refs to qq_media_view and file refs to qq_file_view.',
     inputSchema: { type: 'object', properties: { view, sequence: positive, segment: index, forwardPath, offset: index, limit },
       additionalProperties: false, required: ['sequence', 'segment'] } },
@@ -234,6 +248,8 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'inbox_panel': return ['inbox-panel', args];
     case 'inbox_ack': return ['inbox-ack', args];
     case 'inbox_ack_scope': return ['inbox-ack-scope', args];
+    case 'qq_sticker_search': case 'qq_sticker_save': case 'qq_sticker_manage': case 'qq_sticker_send':
+      return [name.replaceAll('_', '-'), args];
     case 'qq_media_view': return ['qq-image', args];
     case 'qq_forward_view': return ['qq-forward', args];
     case 'qq_file_view': return ['qq-file', args];

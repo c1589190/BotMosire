@@ -42,7 +42,7 @@ botmosire [--data-dir DIR] inbox ack REVISION [--sequences LIST] [--indices LIST
 botmosire [--data-dir DIR] inbox ack --sequences LIST
 botmosire [--data-dir DIR] inbox ack-scope --through SEQUENCE [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions]
 botmosire [--data-dir DIR] run --onebot-config FILE [--low-priority-interval SECONDS|off] [DSH options]
-botmosire [--data-dir DIR] qq recent [LIMIT] [--view full|compact] | directories | reply OPERATION SEQUENCE TEXT | send OPERATION private|group PEER TEXT
+botmosire [--data-dir DIR] qq recent [LIMIT] [--view full|compact] | directories | reply OPERATION SEQUENCE TEXT | send OPERATION private|group PEER TEXT [--sticker TAG|--no-sticker]
 botmosire [--data-dir DIR] qq capabilities | source-status | operation-status OPERATION | recall OPERATION SEQUENCE
 botmosire [--data-dir DIR] qq message JSON | send-forward JSON | upload-file JSON | manage JSON | request-decide JSON
 botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE [--view full|compact] [--context 0..10] | mentions [JSON] | search [JSON] | signals [JSON]
@@ -50,6 +50,7 @@ botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE [--view full
 botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N] [--view full|compact]
 botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT] [--view full|compact]
 botmosire [--data-dir DIR] qq image|file|forward JSON
+botmosire [--data-dir DIR] qq sticker-save|sticker-search|sticker-manage|sticker-send JSON
 botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N] [--split auto|preview|never]
 botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N] [--view full|compact]
 botmosire [--data-dir DIR] qq voice SEQUENCE SEGMENT | transcribe SEQUENCE SEGMENT
@@ -77,6 +78,7 @@ function qqCommand(action: string, args: string[]): unknown[] {
     if (action === 'quote' && pos.length >= 1 && pos.length <= 2) return ['qq-quote', Number(pos[0]), Number(pos[1] ?? 3), values.view];
     throw new Error(`Invalid qq ${action} arguments`);
   }
+  if (action.startsWith('sticker-') && args.length === 1) return [`qq-${action}`, JSON.parse(args[0])];
   if (action === 'send-forward' && args.length === 1) return ['qq-send-forward', JSON.parse(args[0])];
   if (action === 'recall' && args.length === 2) return ['qq-recall', args[0], Number(args[1])];
 
@@ -103,7 +105,15 @@ function qqCommand(action: string, args: string[]): unknown[] {
   if ((action === 'voice' || action === 'transcribe' || action === 'provider-transcribe') && args.length === 2) {
     return [`qq-${action}`, { sequence: Number(args[0]), segment: Number(args[1]) }];
   }
-  if (action === 'reply' && args.length === 3) return ['qq-reply', args[0], Number(args[1]), args[2]];
+  if (action === 'reply' || action === 'send') {
+    const count = action === 'reply' ? 3 : 4;
+    const [operation, dest, peer] = args;
+    const options = args.slice(count);
+    const sticker = options.length === 0 ? undefined : options.length === 1 && options[0] === '--no-sticker' ? false :
+      options.length === 2 && options[0] === '--sticker' ? options[1] : null;
+    if (sticker === null || args.length < count) throw new Error('Expected QQ text and optional --sticker TAG or --no-sticker');
+    return ['qq-message', { operation, ...(action === 'reply' ? { sequence: Number(dest) } : { kind: dest, peer }), text: args[count - 1], sticker }];
+  }
   return [`qq-${action}`, ...args];
 }
 

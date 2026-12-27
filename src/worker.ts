@@ -103,14 +103,29 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         }
         case 'skip-expired-debug': return inbox.skipExpiredDebug(String(payload));
         case 'target': return inbox.target(Number(payload));
+        case 'sticker-save': return inbox.stickers.save(payload as Parameters<typeof inbox.stickers.save>[0]);
+        case 'sticker-get': return inbox.stickers.get(...payload as Parameters<typeof inbox.stickers.get>);
+        case 'sticker-search': return inbox.stickers.search(...payload as Parameters<typeof inbox.stickers.search>);
+        case 'sticker-manage': {
+          const result = inbox.stickers.manage(...payload as Parameters<typeof inbox.stickers.manage>);
+          inbox.stickerQueue.recheck();
+          return result;
+        }
+        case 'sticker-select': return inbox.stickerQueue.select(...payload as Parameters<typeof inbox.stickerQueue.select>);
+        case 'sticker-config': return inbox.stickerQueue.configure(payload as Parameters<typeof inbox.stickerQueue.configure>[0]);
+        case 'sticker-previous': return inbox.previousSticker(...payload as Parameters<Inbox['previousSticker']>);
+        case 'sticker-next': return inbox.stickerQueue.next();
+        case 'sticker-skip': return inbox.stickerQueue.skip(...payload as [string, string]);
+        case 'operation-status': return inbox.lookupSend(String(payload)) ?? inbox.stickerQueue.receipt(String(payload), true) ?? null;
         case 'lookup-send': return inbox.lookupSend(String(payload));
         case 'begin-send': {
-          const request = payload as { operation: string; target: QqTarget; text: string; parts?: WireSegment[]; recallOf?: number; sequence?: number };
-          return inbox.beginSend(request.operation, request.target, request.text, request.parts, request.recallOf, request.sequence);
+          const request = payload as { operation: string; target: QqTarget; text: string; parts?: WireSegment[]; recallOf?: number; sequence?: number;
+            sticker?: Parameters<Inbox['beginSend']>[6] };
+          return inbox.beginSend(request.operation, request.target, request.text, request.parts, request.recallOf, request.sequence, request.sticker);
         }
         case 'finish-send': {
-          const request = payload as { operation: string; result: SendResult };
-          return inbox.finishSend(request.operation, request.result);
+          const request = payload as { operation: string; result: SendResult; chat?: Parameters<Inbox['finishSend']>[2] };
+          return inbox.finishSend(request.operation, request.result, request.chat);
         }
       }
     }

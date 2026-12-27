@@ -133,14 +133,20 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     assert.equal(provider.requests.at(-1).body.tools.some(tool => tool.function.name === 'bm_plugin_sample_notify'), false);
 
     // QQ tools use the existing Inbox outbound ledger and send once per operation.
+    const stickerPath = join(workspace.cwd, 'smile.gif');
+    writeFileSync(stickerPath, 'R0lGODlhBAAEAPAAAP8AAAAAACH5BAAAAAAAIf8LSW1hZ2VNYWdpY2sOZ2FtbWE9MC40NTQ1NDUALAAAAAAEAAQAAAIEhI8JBQA7', 'base64');
     provider.enqueue({ toolCalls: [
+      { id: 'call_sticker', name: 'bm_qq_sticker_send', args: { operation: 'pi-sticker', kind: 'private', peer: '10002', path: stickerPath } },
       { id: 'call_send_1', name: 'bm_qq_send', args: { operation: 'pi-qq-op-1', kind: 'private', peer: '10002', text: 'hello qq' } },
       { id: 'call_send_2', name: 'bm_qq_send', args: { operation: 'pi-qq-op-1', kind: 'private', peer: '10002', text: 'hello qq' } },
     ] });
     provider.enqueue({ text: 'QQ sent' });
     cliSync(workspace.runtime, ['mock', 'publish', 'qq-send', 'Send QQ']);
     const qqDone = await waitStatus(workspace.runtime, s => s.inbox?.completed === 7, 'QQ send batch');
-    assert.equal(onebot.calls.filter(call => call.action === 'send_private_msg').length, 1);
+    const privateSends = onebot.calls.filter(call => call.action === 'send_private_msg');
+    assert.equal(privateSends.filter(call => call.params.message[0].type === 'text').length, 1);
+    assert.equal(privateSends.filter(call => call.params.message[0].data.subType === 1).length, 1);
+    assert.equal(cliJson(workspace.runtime, ['qq', 'operation-status', 'pi-sticker']).status, 'SENT');
     const outbound = cliJson(workspace.runtime, ['qq', 'operation-status', 'pi-qq-op-1']);
     assert.equal(outbound.status, 'SENT');
     const qqTerminal = sessionEntries(workspace.sessionFile).findLast(entry => entry.type === 'custom' &&

@@ -1,6 +1,7 @@
 import { pluginRequest, pluginToolName, type PluginRequest } from './plugin-api.js';
 import { approvalFields, messageEffects, type MessageEffect, validateFileUpload, validateManagement, type FileUpload, type ManagementCommand } from './qq-management.js';
 import { validateQqRead, type QqRead } from './qq-directory.js';
+import { stickerRequest, type StickerAction, type StickerRequest } from './qq-sticker.js';
 import { checkId, checkMessage, checkOperation, checkSequence, type MessageIntent } from './qq-outbound.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
@@ -64,6 +65,7 @@ export type Command =
   | ['qq-history', HistoryQuery]
   | ['qq-quote', number, number, RecordView?]
   | ['qq-image', ImageQuery]
+  | [StickerAction, StickerRequest]
   | ['qq-file', ImageQuery | GroupFileQuery]
   | ['qq-forward', ForwardQuery]
   | ['qq-voice' | 'qq-transcribe' | 'qq-provider-transcribe', VoiceQuery]
@@ -116,6 +118,13 @@ export function validateCommand(value: unknown): Command {
   if (action === 'plugins' && value.length === 2) return [action, pluginRequest(id)];
   if (action === 'plugin-call' && value.length === 3 && typeof id === 'string' && pluginToolName.test(id) &&
       body && typeof body === 'object' && !Array.isArray(body) && Buffer.byteLength(JSON.stringify(body)) <= 65536) return [action, id, body];
+  if (value.length === 2 && (action === 'qq-sticker-save' || action === 'qq-sticker-manage' || action === 'qq-sticker-search' ||
+      action === 'qq-sticker-send' || action === 'qq-sticker-view' || (action === 'qq-image' && id?.stickerId !== undefined))) {
+    const name = action === 'qq-image' ? 'qq-sticker-view' : action;
+    const query = stickerRequest(name, id);
+    if (name === 'qq-sticker-save' && !query.path) validateCommand(['qq-image', query]);
+    return [name, query];
+  }
   if (action === 'runtime-config' && value.length === 2) return [action, configRequest(id)];
   if (action === 'model-recovery' && value.length === 2) return [action, recoveryRequest(id)];
   if (action === 'dsh-model' && value.length === 2) return [action, modelRequest(id)];
@@ -341,7 +350,7 @@ export async function submit(dir: string, command: Command): Promise<unknown> {
   const response = join(channel, `${id}.response`);
   writeJson(request, command);
   try {
-    const timeout = command[0] === 'upgrade-reload-bridge' ? 30000 : command[0] === 'plugin-call' ? 95000 : command[0] === 'plugins' ? 35000 : command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
+    const timeout = command[0].startsWith('qq-sticker-') ? 45000 : command[0] === 'upgrade-reload-bridge' ? 30000 : command[0] === 'plugin-call' ? 95000 : command[0] === 'plugins' ? 35000 : command[0] === 'runtime-config' ? 16000 : command[0] === 'qq-transcribe' ? 70000 : command[0] === 'qq-upload-file' ? 40000 : command[0] === 'qq-image' || command[0] === 'qq-file' || command[0] === 'qq-provider-transcribe' || command[0] === 'qq-voice' ? 35000 :
       command[0] === 'qq-forward' ? 25000 : command[0] === 'qq-read' || command[0] === 'qq-send-forward' || command[0] === 'qq-manage' || command[0] === 'qq-request-decide' || command[0] === 'qq-message-action' ? 18000 : 10000;
     const expires = Date.now() + timeout;
     while (Date.now() < expires) {

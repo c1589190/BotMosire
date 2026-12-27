@@ -76,7 +76,7 @@ function marker({ type, data }: QqMessage['segments'][number], i: number, row: S
       return target === qq.account ? '[@我]' : target === 'all' ? '[@全体]' : /^\d{1,24}$/.test(target) ? `[@${target}]` : '[@]';
     }
     case 'reply': return String(data.id) === replyMessageId(qq) ? quoteMarker(row) : '[引用未收录]';
-    case 'image': return `[图:${i}]`;
+    case 'image': return data.subType === 1 || data.subType === '1' ? `[表情包:${i}]` : `[图:${i}]`;
     case 'video': return `[视频:${i}]`;
     case 'record': return `[语音:${i}]`;
     case 'forward': return `[合并转发:${i}]`;

@@ -1,6 +1,9 @@
 import type { QqSignal } from './qq-events.js';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { dirname } from 'node:path';
+import { StickerLibrary } from './qq-sticker.js';
+import { StickerQueue, intentKey, type StickerIntent, type StickerReceipt } from './qq-sticker-queue.js';
 import { debugSource, findDebug, listDebug, type DebugRequest } from './debug.js';
 import { readPanel, confirmPanel, confirmScope, confirmSequences, type PanelRequest, type InboxSelection, type ScopeSelection } from './inbox-panel.js';
 import { defaultLowPriorityMs, lowDueAt, queuedLow, recordLowTurn } from './inbox-schedule.js';
@@ -41,6 +44,7 @@ export interface Outbound {
   diagnostic?: SendResult['diagnostic'];
   attemptedAt?: number;
   finishedAt?: number;
+  sticker?: StickerReceipt;
 }
 
 export interface Batch {
@@ -87,6 +91,8 @@ export function replyAttentionBonus(elapsedMs: number): number {
 
 export class Inbox {
   private readonly db: DatabaseSync;
+  readonly stickers: StickerLibrary;
+  readonly stickerQueue: StickerQueue;
   private readonly binding: ReturnType<typeof bindingFor>;
 
   constructor(path: string, sessionId = 'mock-session', public lowIntervalMs: number | null = defaultLowPriorityMs,
@@ -214,7 +220,8 @@ export class Inbox {
     }
     const outboundColumns = this.db.prepare('PRAGMA table_info(qq_outbound)').all();
     for (const [column, type] of [['parts', 'TEXT'], ['recall_of', 'INTEGER'], ['retcode', 'INTEGER'], ['forward_id', 'TEXT'],
-      ['diagnostic', 'TEXT'], ['attempted_at', 'INTEGER'], ['finished_at', 'INTEGER'], ['attention_sender', 'TEXT']]) {
+      ['diagnostic', 'TEXT'], ['attempted_at', 'INTEGER'], ['finished_at', 'INTEGER'], ['attention_sender', 'TEXT'],
+      ['sticker_intent', 'TEXT'], ['sticker_id', 'INTEGER'], ['sticker_parent', 'TEXT']]) {
       if (!outboundColumns.some(row => row.name === column)) this.db.exec(`ALTER TABLE qq_outbound ADD COLUMN ${column} ${type}`);
     }
     this.db.exec(`CREATE INDEX IF NOT EXISTS messages_by_qq_conversation ON messages (
@@ -229,6 +236,9 @@ export class Inbox {
       diagnostic = CASE WHEN attempted_at IS NULL THEN NULL ELSE ? END,
       finished_at = CASE WHEN attempted_at IS NULL THEN NULL ELSE ? END WHERE status = 'PENDING'`)
       .run(JSON.stringify({ stage: 'runtime', code: 'QQ_RECEIPT_INTERRUPTED' } satisfies SendResult['diagnostic']), Date.now());
+    const storage = path === ':memory:' ? '' : dirname(path);
+    this.stickers = new StickerLibrary(this.db, storage);
+    this.stickerQueue = new StickerQueue(this.db, this.stickers, storage);
     const unindexed = this.db.prepare("SELECT operation FROM qq_outbound WHERE status = 'SENT' AND message_id IS NOT NULL AND message_sequence IS NULL ORDER BY rowid");
     for (const row of unindexed.all()) this.indexSent(this.outbound(String(row.operation)));
   }
@@ -271,7 +281,7 @@ export class Inbox {
       if (!wake && kind === 'group' && event.priority === 'low' && event.direction !== 'outbound' &&
           !replyId && !event.qq.segments.some(part => part.type === 'at')) {
         const last = this.db.prepare(`SELECT finished_at, attention_sender FROM qq_outbound
-          WHERE target = ? AND status = 'SENT' AND recall_of IS NULL AND finished_at <= ?
+          WHERE target = ? AND status = 'SENT' AND recall_of IS NULL AND sticker_parent IS NULL AND finished_at <= ?
           ORDER BY finished_at DESC, rowid DESC LIMIT 1`).get(target, now);
         if (typeof last?.finished_at === 'number') {
           const direct = last.attention_sender === event.qq.sender;
@@ -514,7 +524,7 @@ export class Inbox {
         FROM batches b WHERE b.outcome = 'model-review' ORDER BY b.rowid DESC LIMIT 20`).all()
         .map(row => ({ ...row, evidence: JSON.parse(String(row.evidence)) })),
       immediateReady, immediateReadyCount, oldestReadyAt, oldestReadyAgeMs,
-      nextLowAt, lowPriorityIntervalMs: this.lowIntervalMs,
+      nextLowAt, lowPriorityIntervalMs: this.lowIntervalMs, nextStickerAt: this.stickerQueue.nextTime(),
       active,
     };
   }
@@ -661,22 +671,59 @@ export class Inbox {
     return rows.length === 1 && typeof sender === 'string' && sender !== account ? sender : null;
   }
 
-  beginSend(operation: string, target: QqTarget, text: string, parts?: WireSegment[], recallOf?: number, sequence?: number): { fresh: boolean; record: Outbound } {
+  previousSticker(operation: string, target: QqTarget, direct: string) {
+    const record = this.lookupSend(operation);
+    if (record && (record.target.account !== target.account || record.target.kind !== target.kind || record.target.peer !== target.peer ||
+        !this.db.prepare('SELECT 1 FROM qq_outbound WHERE operation=? AND sticker_intent=?').get(operation, direct))) {
+      throw new Error('Operation ID already used for another send');
+    }
+    return record;
+  }
+
+  beginSend(operation: string, target: QqTarget, text: string, parts?: WireSegment[], recallOf?: number, sequence?: number,
+      sticker?: StickerIntent): { fresh: boolean; record: Outbound } {
+    if (sticker?.parent) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        if (!this.stickerQueue.claim(operation, sticker.parent, target, sticker.id!)) {
+          this.db.exec('COMMIT');
+          throw new Error('Sticker job is no longer eligible');
+        }
+        const result = this.registerSend(operation, target, text, parts, recallOf, sequence, sticker);
+        this.db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
+    if (this.stickerQueue.receipt(operation, true)) throw new Error('Operation ID reserved for a sticker');
+    if (sticker?.direct) {
+      const record = this.previousSticker(operation, target, sticker.direct);
+      if (record) return { fresh: false, record };
+      if (sticker.id !== undefined) this.stickers.get(target, sticker.id);
+    }
+    return this.registerSend(operation, target, text, parts, recallOf, sequence, sticker);
+  }
+
+  private registerSend(operation: string, target: QqTarget, text: string, parts?: WireSegment[], recallOf?: number, sequence?: number,
+      sticker?: StickerIntent) {
     const key = JSON.stringify({ account: target.account, kind: target.kind, peer: target.peer });
     // A single text part has the same intent as the original text-only command.
     if (parts?.length === 1 && parts[0].type === 'text' && parts[0].data.text === text) parts = undefined;
     const packed = parts ? JSON.stringify(parts) : null;
     const sender = target.kind === 'group' && !recallOf ? this.attentionSender(target, parts, sequence) : null;
-    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of, attempted_at, attention_sender)
-      VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?) ON CONFLICT (operation) DO NOTHING`)
-      .run(operation, key, text, packed, recallOf ?? null, Date.now(), sender).changes;
+    const fresh = !!this.db.prepare(`INSERT INTO qq_outbound (operation, target, body, status, parts, recall_of, attempted_at, attention_sender,
+      sticker_intent, sticker_id, sticker_parent) VALUES (?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (operation) DO NOTHING`)
+      .run(operation, key, text, packed, recallOf ?? null, Date.now(), sender, intentKey(sticker), sticker?.id ?? null, sticker?.parent ?? null).changes;
     const record = this.outbound(operation);
-    if (JSON.stringify(record.target) !== key || record.text !== text || record.recallOf !== recallOf ||
+    if ((!fresh && this.db.prepare('SELECT sticker_intent FROM qq_outbound WHERE operation=?').get(operation)?.sticker_intent !== intentKey(sticker)) ||
+        JSON.stringify(record.target) !== key || record.text !== text || record.recallOf !== recallOf ||
         (record.parts ? JSON.stringify(record.parts) : null) !== packed) throw new Error('Operation ID already used for another send');
     return { fresh, record };
   }
 
-  finishSend(operation: string, result: SendResult): Outbound {
+  finishSend(operation: string, result: SendResult, chat?: StickerIntent['chat']): Outbound {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const updated = this.db.prepare(`UPDATE qq_outbound SET status = ?, message_id = ?, retcode = ?, forward_id = ?,
@@ -688,7 +735,16 @@ export class Inbox {
         const message = readQqMessage(this.db, record.recallOf);
         this.db.prepare('UPDATE messages SET qq = ? WHERE sequence = ?')
           .run(JSON.stringify({ ...message.qq, recalled: true }), message.sequence);
-      } else if (updated.changes) this.indexSent(record);
+      } else if (updated.changes && record.status === 'SENT') {
+        this.indexSent(record);
+        this.db.prepare(`UPDATE stickers SET uses=uses+1,last_used=? WHERE id=(SELECT sticker_id FROM qq_outbound WHERE operation=?)`)
+          .run(record.finishedAt!, operation);
+        if (chat) {
+          this.stickerQueue.plan(record, chat);
+          const receipt = this.stickerQueue.receipt(operation);
+          if (receipt) record.sticker = receipt;
+        }
+      }
       this.db.exec('COMMIT');
       return record;
     } catch (error) {
@@ -706,10 +762,17 @@ export class Inbox {
       qq: { ...record.target, origin: 'botmosire', sender: account, messageId: record.messageId, mentioned: false,
         segments: record.forwardId ? [{ type: 'forward', data: { id: record.forwardId } }] : record.parts ?? [{ type: 'text', data: { text: record.text } }] },
     });
-    // A gateway echo can arrive before the send result. Keep its sequence and provider segments.
+    // A gateway echo can win the race. Retain provider segments except for sticker
+    // uploads: an echo may contain the original base64 payload instead of a URL.
     if (event.duplicate) {
-      this.db.prepare(`UPDATE messages SET qq = json_set(qq, '$.origin', 'botmosire')
-        WHERE sequence = ? AND direction = 'outbound'`).run(event.sequence);
+      const sticker = record.parts?.[0]?.type === 'image' && record.parts[0].data.subType === 1;
+      if (sticker) {
+        this.db.prepare(`UPDATE messages SET qq=json_set(qq,'$.origin','botmosire','$.segments',json(?))
+          WHERE sequence=? AND direction='outbound'`).run(JSON.stringify(record.parts), event.sequence);
+      } else {
+        this.db.prepare(`UPDATE messages SET qq = json_set(qq, '$.origin', 'botmosire')
+          WHERE sequence = ? AND direction = 'outbound'`).run(event.sequence);
+      }
     }
     this.db.prepare('UPDATE qq_outbound SET message_sequence = ? WHERE operation = ?').run(event.sequence, record.operation);
   }
@@ -717,7 +780,8 @@ export class Inbox {
   lookupSend(operation: string): Outbound | null {
     const row = this.db.prepare('SELECT target, body, status, message_id, parts, recall_of, retcode, forward_id, diagnostic, attempted_at, finished_at FROM qq_outbound WHERE operation = ?').get(operation);
     if (!row) return null;
-    return { operation, target: JSON.parse(String(row.target)) as QqTarget, text: String(row.body),
+    const sticker = this.stickerQueue.receipt(operation);
+    return { operation, target: JSON.parse(String(row.target)) as QqTarget, text: String(row.body), ...(sticker ? { sticker } : {}),
       status: row.status as Outbound['status'], messageId: row.message_id === null ? null : String(row.message_id),
       ...(typeof row.parts === 'string' ? { parts: JSON.parse(row.parts) as WireSegment[] } : {}),
       ...(typeof row.forward_id === 'string' ? { forwardId: row.forward_id } : {}),
