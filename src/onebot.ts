@@ -1,3 +1,4 @@
+import { forwardLine } from './inbox-qq-format.js';
 import { isQqDebug } from './qq-debug.js';
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -23,6 +24,8 @@ export interface QqMessage extends QqTarget {
   origin?: 'onebot' | 'botmosire';
   messageId: string;
   sender: string;
+  card?: string;
+  nickname?: string;
   segments: { type: string; data: Data }[];
   mentioned: boolean;
   replyId?: string;
@@ -146,6 +149,12 @@ function numericId(id: string): unknown {
     (JSON as typeof JSON & { rawJSON(text: string): unknown }).rawJSON(id);
 }
 
+function senderNames(frame: Data) {
+  const { card, nickname } = object(frame.sender);
+  const name = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim().slice(0, 256) : undefined;
+  return { card: name(card), nickname: name(nickname) };
+}
+
 export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceEvent | undefined {
   if ((frame.post_type !== 'message' && frame.post_type !== 'message_sent') || qqId(frame.self_id) !== account) return;
   const kind = frame.message_type;
@@ -163,7 +172,7 @@ export function oneBotEvent(frame: Data, account: string, settleMs = 0): SourceE
   return {
     source: 'onebot:' + account, id: [kind, peer, messageId].join(':'),
     text: segmentText(segments, 16000),
-    qq: { account, kind, peer, sender, messageId, segments, mentioned: !outbound && mentioned, replyId, sentAt,
+    qq: { account, kind, peer, sender, ...senderNames(frame), messageId, segments, mentioned: !outbound && mentioned, replyId, sentAt,
       origin: outbound ? 'onebot' : undefined },
     direction: outbound ? 'outbound' : undefined, historical: outbound,
     wake: !outbound && (kind === 'private' || mentioned), readyAt: Date.now() + (mentioned ? 0 : settleMs),
@@ -407,7 +416,7 @@ export class OneBot {
     const sentAt = typeof frame.time === 'number' && Number.isSafeInteger(frame.time * 1000) ? frame.time * 1000 : undefined;
     return { source: 'onebot:' + target.account, id: [target.kind, target.peer, messageId].join(':'),
       text: segmentText(segments, 16000), direction: sender === target.account ? 'outbound' : undefined,
-      qq: { ...target, messageId, sender, segments, sentAt, origin: sender === target.account ? 'onebot' : undefined,
+      qq: { ...target, messageId, sender, ...senderNames(frame), segments, sentAt, origin: sender === target.account ? 'onebot' : undefined,
         mentioned: sender !== target.account && segments.some(part => part.type === 'at' && qqId(part.data.qq) === target.account),
         replyId: qqId(segments.find(part => part.type === 'reply')?.data.id, true) } };
   }
@@ -503,6 +512,7 @@ export class OneBot {
     const nodes = await this.forwardAt(message, query, this.mediaDeadline(19000));
     const forwardPath = query.forwardPath?.length ? query.forwardPath : undefined;
     const location = { sequence: message.sequence, segment: query.segment, forwardPath };
+    const now = new Date();
     const entries = nodes.slice(query.offset, query.offset + query.limit).map((entry, index) => {
       const node = query.offset + index;
       const segments = segmentsOf(entry.content ?? entry.message);
@@ -522,13 +532,18 @@ export class OneBot {
           default: return [];
         }
       });
-      return { node, sender: qqId(sender.user_id ?? entry.user_id),
+      const identity = { node, sender: qqId(sender.user_id ?? entry.user_id),
         nickname: typeof sender.nickname === 'string' ? sender.nickname.slice(0, 100) : undefined,
-        time: typeof entry.time === 'number' ? entry.time : undefined, text: segmentText(segments, 3200),
+        time: typeof entry.time === 'number' ? entry.time : undefined };
+      if (query.view === 'compact') return { node, attachments, text: forwardLine(identity, segments, message.qq.account, now) };
+      return { ...identity, text: segmentText(segments, 3200),
         images: segments.flatMap((segment, i) => segment.type === 'image' ? [i] : []), attachments };
     });
     const nextOffset = query.offset + entries.length;
-    return { ...location, total: nodes.length, entries, nextOffset: nextOffset < nodes.length ? nextOffset : null };
+    const page = { ...location, total: nodes.length, nextOffset: nextOffset < nodes.length ? nextOffset : null };
+    if (query.view === 'compact') return { ...page, text: entries.map(e => e.text).join('\n'),
+      attachments: entries.flatMap(e => e.attachments.map(a => ({ node: e.node, ...a }))) };
+    return { ...page, entries };
   }
 
   private async mediaSegment(message: BoardMessage, query: ImageQuery, types: string[], deadline: AbortSignal) {

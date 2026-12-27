@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { connect, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { classifyFailure, type ModelFailure } from './model-recovery.js';
+import type { InboxDelivery as Offer } from './inbox-format.js';
 import type { ModelSelection } from './dsh-model.js';
 import { piPersona } from './pi-prompt.js';
 import { version } from './version.js';
@@ -36,15 +37,6 @@ interface ExtensionApi {
   setModel?(model: unknown): Promise<boolean>;
   setThinkingLevel?(level: string): void;
   getThinkingLevel?(): string;
-}
-
-interface Offer {
-  id: string;
-  sessionId: string;
-  messages: Array<Record<string, unknown>>;
-  recovery?: number;
-  low?: { count: number; through: number; conversations: unknown[] };
-  debug?: { requestId: string; expiresAt: number };
 }
 
 interface ProgressState {
@@ -124,18 +116,6 @@ function modelKey(value: { provider: string; model: string; reasoningEffort?: st
 
 function toolName(raw: string): string {
   return raw.startsWith('bm_') ? raw : 'bm_' + raw;
-}
-
-function content(offer: Offer, names: { reply: string; panel: string }): string {
-  if (offer.debug) {
-    return JSON.stringify({ source: 'debug', batchId: offer.id, requestId: offer.debug.requestId,
-      question: offer.messages[0]?.text, instructions: `Answer this operator question by calling ${names.reply} with this requestId and your answer as text.` });
-  }
-  if (offer.low) {
-    return JSON.stringify({ source: 'inbox', priority: 'low', batchId: offer.id, ...offer.low,
-      instructions: `Low-priority digest. Use ${names.panel} with this batchId if you need to review individual entries.` });
-  }
-  return offer.messages.map(event => JSON.stringify({ ...event, batchId: offer.id })).join('\n');
 }
 
 function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
@@ -273,12 +253,13 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     connectionId = randomUUID();
     buffer = '';
     const current = connect(config.socketPath);
+    current.setEncoding('utf8');
     socket = current;
     current.on('connect', () => {
       connecting = false;
       welcomed = false;
       current.write(JSON.stringify({
-        type: 'hello', bridgeVersion: version, protocol: config.protocol, hostGeneration: config.hostGeneration,
+        type: 'hello', presentation: 1, bridgeVersion: version, protocol: config.protocol, hostGeneration: config.hostGeneration,
         generation, connectionId, sessionId: config.sessionId, sessionFile: config.sessionFile,
         cwd: config.cwd, pid: process.pid, idle: !!ctxRef?.isIdle?.() && promptDepth === 0,
         busy: !!ctxRef && !ctxRef.isIdle?.(), promptActive: promptDepth > 0,
@@ -327,7 +308,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
     }
     if (message.type === 'offer') {
       const offer = message.batch as Offer;
-      if (!offer || typeof offer.id !== 'string' ||
+      if (offer?.presentation !== 1 || typeof offer.content !== 'string' || !offer.content || typeof offer.id !== 'string' ||
           (offer.sessionId !== config.sessionId && offer.sessionId !== 'pi:' + config.sessionId)) return;
       pendingOffer = offer;
       tryInject();
@@ -562,8 +543,7 @@ function startExtension(pi: ExtensionApi, config: BridgeConfig): void {
         batchId: offer.id, recovery: offer.recovery ?? 0 });
       const message = {
         customType: 'botmosire-inbox',
-        content: (offer.recovery ? `恢复 Inbox 原批次 ${offer.id}。\n` : '') +
-          content(offer, { reply: toolName('debug_reply'), panel: toolName('inbox_panel') }),
+        content: offer.content,
         display: true,
         details: { protocol: 1, host: 'pi', batchId: offer.id, recovery: offer.recovery ?? 0, generation, connectionId },
       };

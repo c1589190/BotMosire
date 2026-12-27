@@ -68,6 +68,28 @@ class TestHosts(TestCase):
         with patch('host_upgrade.wait_for', once), patch('host_upgrade.run', self.control):
             return self.service.execute(self.id)
 
+    def test_bundle_rolls_back_both_selections_on_bridge_mismatch(self):
+        service = self.service
+        tag = 'v0.1.15-dev.1'
+        candidate = service.release(tag)
+        candidate.mkdir()
+        write(candidate / '.verified-release.json', {'tag': tag, 'sha256': 'a' * 64})
+        write(self.path, {'id': self.id, 'phase': 'bundle', 'state': 'QUEUED', 'tag': tag})
+        original = read(service.settings)
+        old_bridge = {'path': str(self.home / 'previous.js'), 'version': 'old'}
+        write(service.bridge, old_bridge)
+        self.status.update(version='old', inbox={'active': None})
+        self.agent['report'].update(busy=False, bridgeVersion='old')
+        restarts = []
+        service.restart_service = lambda: restarts.append((read(service.settings), read(service.bridge)))
+        with self.assertRaisesRegex(RuntimeError, 'requested bridge version'):
+            service.execute(self.id)
+        self.assertEqual(restarts, [({**original, 'release': str(candidate)},
+                                     {'path': str(candidate / 'dist' / service.bridge_name), 'version': tag[1:]}),
+                                    (original, old_bridge)])
+        self.assertEqual(read(self.path)['state'], 'ROLLED_BACK')
+        self.assertFalse(service.pause.exists())
+
     def test_success_and_duplicate_execution(self):
         self.assertEqual(self.execute()['state'], 'SUCCEEDED')
         self.assertEqual(self.execute()['state'], 'SUCCEEDED')

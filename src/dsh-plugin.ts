@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { captureDshContext, type SessionQuery } from './dsh-context.js';
 import { leaseMs, type DshReport } from './dsh.js';
 import { readInboxPause, recoverInboxRequest, saveInboxPause, type InboxPause, type RecoverySession } from './dsh-inbox-recovery.js';
-import type { Batch } from './inbox.js';
+import type { InboxDelivery as Batch } from './inbox-format.js';
 import { writeJson } from './local.js';
 import { contextBatchFile } from './memory-format.js';
 import { version } from './version.js';
@@ -321,8 +321,8 @@ export function apply(ctx: Context, config: Config): void {
       if (disposed || agent.session.id !== config.sessionId || ctx.agents.get(config.sessionId) !== agent) return;
       if (modelControlBusy) return;
       const offer = read<Batch>(inChannel('offer.json'));
-      if (!offer || offer.sessionId !== config.sessionId || offer.debug) return;
-      return { session: agent.session, batchId: offer.id, flush: () => ctx.sessions.flush(agent.session) };
+      if (offer?.presentation !== 1 || offer.sessionId !== config.sessionId || offer.debug || !offer.fallback) return;
+      return { session: agent.session, batchId: offer.id, fallback: offer.fallback, flush: () => ctx.sessions.flush(agent.session) };
     }, pause => {
       pendingPause = pause;
       tools.refresh?.();
@@ -465,6 +465,10 @@ export function apply(ctx: Context, config: Config): void {
         return;
       }
 
+      if (offer.presentation !== 1 || typeof offer.content !== 'string' || !offer.content) {
+        issue = 'DSH_INBOX_PRESENTATION_MISMATCH';
+        return;
+      }
       const messageId = inboxMessageId(offer);
       if (scannedBatch !== messageId) {
         scannedBatch = messageId;
@@ -494,20 +498,9 @@ export function apply(ctx: Context, config: Config): void {
       if (offer.debug && tools.state() !== 'connected') return;
       if (pendingPause || readInboxPause(config.dir)) return;
       if (agent.status === 'idle' && claim(path, config.intents, agent.session.seq)) {
-        const text = offer.debug
-          ? JSON.stringify({ source: 'debug', requestId: offer.debug.requestId, question: offer.messages[0].text,
-            instructions: `Answer this operator question by calling ${tools.name('debug_reply')} with this requestId and your answer as text.` })
-          : offer.low ? JSON.stringify({ source: 'inbox', priority: 'low', batchId: offer.id, ...offer.low,
-            instructions: `Low-priority digest. Use ${tools.name('inbox_panel')} with this batchId if you need to review individual entries.` })
-          : offer.messages.map(event => JSON.stringify({ source: event.source, id: event.id, sequence: event.sequence, text: event.text,
-            autoInjection: event.autoInjection,
-            qq: event.qq && { account: event.qq.account, kind: event.qq.kind, peer: event.qq.peer, sender: event.qq.sender,
-              mentioned: event.qq.mentioned, replyId: event.qq.replyId,
-              attachments: event.qq.segments.flatMap((entry, segment) =>
-                ['image', 'forward', 'record', 'file', 'video'].includes(entry.type) ? [{ segment, type: entry.type }] : []) } })).join('\n');
         agent.followup({
           id: messageId, role: 'user',
-          content: [{ type: 'text', text: offer.recovery ? `恢复 Inbox 原批次 ${offer.id}。上次模型请求中止。\n${text}` : text }],
+          content: [{ type: 'text', text: offer.content }],
           source: { kind: 'botmosire-inbox', batchId: offer.id, ...(offer.recovery ? { modelRecovery: true } : {}) },
         });
       }
@@ -531,7 +524,7 @@ export function apply(ctx: Context, config: Config): void {
           toolInventoryError: needsInventory && !missingTools ? true : undefined,
           managementProbe: checkedAgent === agent && agent ? managementProbe : managementProbe === 'failed' ? 'failed' : undefined,
           bridgeVersion: version,
-          inboxRecovery: !!stopRecovery,
+          presentation: 1, inboxRecovery: !!stopRecovery,
           inboxPausePending: pendingPause,
           nativePreset: agent && nativePreset(agent),
           preset,

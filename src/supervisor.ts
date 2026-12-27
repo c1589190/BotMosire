@@ -314,7 +314,7 @@ class Supervisor {
       this.needsOffer = this.dshBatch !== null;
     }
     const batch = this.dshBatch;
-    if (batch) dsh.offer(batch);
+    if (batch) dsh.offer(batch, report);
     if (incident && incident.phase !== 'recovered' &&
         await this.recoverDshModel(dsh, report, inbox, batch)) return;
     if (!batch) return;
@@ -377,7 +377,7 @@ class Supervisor {
       incident.phase = 'recovered';
       delete incident.resumeRequested;
       health.applied(current);
-      if (this.dshBatch) dsh.offer(this.dshBatch);
+      if (this.dshBatch) dsh.offer(this.dshBatch, report);
       this.needsOffer = true;
       return true;
     }
@@ -1104,13 +1104,13 @@ class Supervisor {
       case 'debug-reply':
         return this.worker('inbox').call('debug-reply', command.slice(1));
       case 'qq-recent':
-        return this.worker('inbox').call('recent', command[1]);
+        return this.worker('inbox').call('recent', command.slice(1));
       case 'qq-signals':
       case 'qq-search':
       case 'qq-mentions':
         return this.worker('inbox').call(command[0].slice(3), command[1]);
       case 'qq-message-get':
-        return this.worker('inbox').call('qq-message', command[1]);
+        return this.worker('inbox').call('qq-message-get', command.slice(1));
       case 'qq-history':
         return this.worker('inbox').call('history', command[1]);
       case 'qq-quote':
@@ -1258,9 +1258,14 @@ class Supervisor {
         if (!this.sourceEnabled) throw new Error('OneBot is not configured');
         const { events, ...page } = await this.worker('source')
           .call<{ events?: SourceEvent[] } & Record<string, unknown>>('query', command[1]);
-        if (!events) return page;
-        const stored = await this.worker('inbox').call('import-history', events);
-        return { ...page, stored };
+        const inbox = this.worker('inbox');
+        const stored = events ? await inbox.call('import-history', events) : undefined;
+        if (command[1].tool === 'qq_remote_history' && command[1].view === 'compact') {
+          const { messages, ...metadata } = page;
+          const text = await inbox.call('remote-preview', { messages, stored });
+          return { ...metadata, text, stored };
+        }
+        return stored ? { ...page, stored } : page;
       }
       case 'qq-directories':
         if (!this.sourceEnabled) throw new Error('OneBot is not configured');

@@ -86,6 +86,8 @@ test('DSH bridge defers busy sessions, reconciles intents, and registers stdio M
     const accepted = await statusWhen(s => s.inbox?.active?.acceptedAt && s.agentRun);
     assert.equal(accepted.inbox.completed, 0);
     assert.equal(accepted.inbox.active.sessionId, 'native-session');
+    const injected = JSON.parse(readFileSync(events, 'utf8')).find(event => event.type === 'user/message');
+    assert.match(injected.data.content[0].text, /^\[mock\]\n\[\d\d:\d\d\] #1 first：from inbox$/);
 
     process.kill(firstHost.processes.agent.pid, 'SIGKILL');
     const recovered = await statusWhen(s => s.processes.agent?.generation !== firstHost.processes.agent.generation &&

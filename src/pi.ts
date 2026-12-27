@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { Batch } from './inbox.js';
+import { inboxDelivery } from './inbox-format.js';
 import { lock, privateDirectory, writeJson } from './local.js';
 import { capturePiContextBatch, newestContextLine, piBindingKey, PiSessionIndex,
   type PiBatchEvidence, type PiSessionInfo } from './pi-session.js';
@@ -63,6 +64,7 @@ export interface PiReport {
 }
 
 interface PiHello {
+  presentation?: number;
   bridgeVersion?: string;
   type: 'hello';
   protocol: number;
@@ -808,7 +810,8 @@ export class PiRuntime {
     let error = connection?.error;
     if (!error && connection && !fresh) error = 'PI_HEARTBEAT_TIMEOUT';
     if (!error && !connection && this.startedAt) error = 'PI_DISCONNECTED';
-    const ready = !!connection && fresh && !connection.error && connection.toolsReady && connection.hello.protocol === piProtocolVersion &&
+    if (connection && connection.hello.presentation !== 1) error = 'PI_INBOX_BRIDGE_UPDATE_REQUIRED';
+    const ready = !!connection && fresh && !error && connection.toolsReady && connection.hello.protocol === piProtocolVersion &&
       connection.hello.hostGeneration === this.generation && connection.hello.sessionId === this.info.id;
     return {
       generation: this.generation,
@@ -865,10 +868,10 @@ export class PiRuntime {
   }
 
   offer(batch: Batch): void {
-    if (!this.connection) return;
+    if (this.connection?.hello.presentation !== 1) return;
     const key = batchKey(batch);
     if (this.offered?.key === key && this.offered.connectionId === this.connection.connectionId) return;
-    this.writeLine(this.connection.socket, { type: 'offer', batch });
+    this.writeLine(this.connection.socket, { type: 'offer', batch: inboxDelivery(batch) });
     this.offered = { key, connectionId: this.connection.connectionId };
   }
 

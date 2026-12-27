@@ -118,10 +118,9 @@ test('operator debug questions reach the bound DSH session and persist replies',
     const [injected] = sessionMessages();
     assert.equal(sessionMessages().length, 1);
     assert.equal(injected.data.source.kind, 'botmosire-inbox');
-    const prompt = JSON.parse(injected.data.content[0].text);
-    assert.equal(prompt.requestId, 'rq-live');
-    assert.equal(prompt.question, '请报告当前会话状态');
-    assert.match(prompt.instructions, /debug_reply/);
+    assert.equal(injected.data.content[0].text,
+      '[Debug] 请通过 mcp__botmosire__debug_reply 回复，requestId=rq-live\n请报告当前会话状态');
+    const prompt = repeated;
 
     const answer = await reply(prompt.requestId, '原会话已恢复');
     assert.equal(answer.isError, undefined);

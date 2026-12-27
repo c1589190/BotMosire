@@ -59,7 +59,7 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     // Busy input stays queued and is never merged into the human or previous batch turn.
     provider.enqueue({ delayMs: 700, text: 'first answer' });
     provider.enqueue({ text: 'second answer' });
-    cliSync(workspace.runtime, ['mock', 'publish', 'busy-1', 'first inbox message']);
+    cliSync(workspace.runtime, ['mock', 'publish', 'first', 'from inbox']);
     const busy = await waitStatus(workspace.runtime, s => s.inbox?.active?.acceptedAt && s.processes?.agent?.report?.busy, 'first busy batch');
     assert.equal(busy.inbox.active.count, 1);
     cliSync(workspace.runtime, ['mock', 'publish', 'busy-2', 'second inbox message']);
@@ -76,6 +76,7 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
     const customEntries = sessionEntries(workspace.sessionFile)
       .filter(entry => entry.type === 'custom_message' && entry.customType === 'botmosire-inbox');
     assert.equal(customEntries.length, 2);
+    assert.match(customEntries[0].content, /^\[mock\]\n\[\d\d:\d\d\] #1 first：from inbox$/);
     assert.equal(new Set(customEntries.map(entry => entry.details.batchId)).size, 2);
 
     // Debug questions use the same injection and bm_debug_reply tool.
@@ -89,6 +90,8 @@ test('Pi bridge defers busy batches, runs debug/cancel/tools, hot-reloads plugin
       return value.status === 'ANSWERED' ? value : undefined;
     }, 'debug answer', 15000);
     assert.equal(answer.answer, 'Pi is healthy');
+    assert.equal(sessionEntries(workspace.sessionFile).filter(e => e.customType === 'botmosire-inbox').at(-1).content,
+      '[Debug] 请通过 bm_debug_reply 回复，requestId=pi-debug-1\nStatus?');
     await waitStatus(workspace.runtime, s => s.inbox?.completed === 3, 'debug batch completion');
 
     // Cancellation aborts the active Pi turn and records the terminal outcome.

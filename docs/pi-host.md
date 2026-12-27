@@ -16,6 +16,8 @@
 
 ## 运行时结构
 
+新版桥接在 hello 声明 `presentation: 1`。BM 只发送已排版的 `content` 和投递元数据，扩展不再拼接 JSON 或恢复提示。普通 QQ 批次共享会话标题（如 `[QQ 111 群 333]`），`#1024` 是本地消息序号，`[图:2]` 是第 2 号消息段（从 0 开始）。`details.batchId/recovery` 仍是投递证据，旧会话无需迁移。遇到 `PI_INBOX_BRIDGE_UPDATE_REQUIRED` 时同步更新扩展和 BM，不要手动重投。
+
 - `src/pi-session.ts`：解析 Pi 会话头/条目/树，校验持久化前提，按 `batchId` 与 `recovery` 查找注入条目及终态条目，映射到记忆上下文事件（行号作为稳定 seq，支持压缩条目、工具结果、脱敏与增量去重）。
 - `src/pi.ts`：`PiRuntime` 管理私有数据目录、私有 tmux socket/服务、BotMosire IPC socket、`pi-owner.json`、Pi/扩展进程身份（PID + `/proc` starttime + 后代/归属校验）、心跳租约、意图/注入标记/终态证据、暂停/恢复、接管与有序回收；`PiOperations` 提供排队重启操作。
 - `src/pi-extension.ts`：加载在 Pi 内，注册全部 `bm_*` 原生工具（复用 `executeTool`/`nativeTools`，支持插件工具热加载/卸载、取消信号、图片附件返回），连接私有 IPC，执行会话保护、批次注入、工具操作提取与终态证据写盘；按代次和批次聚合生成进展快照（生成开始、首次/末次非空增量、工具起止、可见重试、并行工具调用 ID 计数），仅上报时间、阶段、进展序号和工具名；支持模型查询/切换请求和带代次/批次/进展序号的条件取消。
@@ -233,6 +235,8 @@ botmosire --data-dir DIR config update inbox '{"stallMode":"observe"}'
 可在运行目录 `pi-prompt.json` 设置 `promptFile`（显式路径优先，相对路径基于工作区，支持 `~/`）、`workspacePrompt`（默认 true）、`complete`（设为 false 时作为附加区段保留 Pi 默认提示）。未指定路径且工作区文件缺失、为空或链接到工作区外时，回退到 `$DSH_HOME/bma3/systemprompt.md`，默认 `~/.dsh/bma3/systemprompt.md`。无可用人设时沿用宿主提示。已读取的回退文件暂时不可用时，本进程沿用其最近一次有效值。
 
 ### 6. 升级与回退
+
+**跨 Inbox 展示协议时使用成套升级**。从 `0.1.14-dev.20261222.3` 等旧 JSON 桥接升级至 `0.1.15-dev.20261227.1`，先 `upgrade prepare TAG SHA256`，再执行 `python3 "$PREPARED_PATH/scripts/upgrade.py" --data-dir DIR bundle TAG`（`PREPARED_PATH` 为已校验回执中的 `path`）。由独立单元等待当前轮结束，重启整套 BM 与桥接，保留 Pi 版本和原会话；失败时恢复两项选择。不要用下方分阶段的 `runtime`、`bridge` 命令跨协议切换。
 
 从 `0.1.14-dev.20261222.3` 起，Pi 主动重启会先短暂等待旧进程退出，新进程最多等待 2 秒获取会话写锁。若启动失败时仍有进程持锁，升级回执会提示 `session writer lock is still held`。请检查原会话的写入进程，保留锁文件，避免并发写入。
 

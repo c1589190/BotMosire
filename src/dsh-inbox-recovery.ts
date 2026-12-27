@@ -99,7 +99,7 @@ function currentPreview(session: RecoverySession, turn: number, batchId: string)
 
 export async function recoverInboxRequest(
   request: RequestFailure,
-  resolveBatch: () => { session: RecoverySession; batchId: string; flush(): Promise<boolean> } | undefined,
+  resolveBatch: () => { session: RecoverySession; batchId: string; fallback: string; flush(): Promise<boolean> } | undefined,
   pause: (value: InboxPause) => void,
   next: () => Promise<RequestAction>,
 ): Promise<RequestAction> {
@@ -120,7 +120,7 @@ export async function recoverInboxRequest(
         const replacement = session.append('user/message', {
           id: `botmosire-${batchId}${suffix}`,
           role: 'user',
-          content: [{ type: 'text', text: `BotMosire 收件箱批次 ${batchId} 有新消息。本次仅通知，已省略预览。` }],
+          content: [{ type: 'text', text: batch.fallback }],
           source: { kind: 'botmosire-inbox', batchId, contentRiskFallback: true },
         }, {
           surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq },

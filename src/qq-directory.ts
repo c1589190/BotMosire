@@ -25,6 +25,7 @@ export const directoryReads = {
 
 export type DirectoryRead = keyof typeof directoryReads;
 export interface QqRead {
+  view?: import('./message-board.js').RecordView;
   tool: DirectoryRead | 'qq_remote_history';
   account?: string;
   group?: string;

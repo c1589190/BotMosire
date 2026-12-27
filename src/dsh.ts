@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { clearInboxPause, readInboxPause, type InboxPause } from './dsh-inbox-recovery.js';
 import type { Batch } from './inbox.js';
+import { inboxDelivery } from './inbox-format.js';
 import { readDshPresetSelection } from './dsh-operations.js';
 import { privateDirectory, writeJson } from './local.js';
 import { contextBatchFile, type ContextBatch } from './memory-format.js';
@@ -46,6 +47,7 @@ export interface DshReport {
   toolInventoryError?: boolean;
   managementProbe?: 'passed' | 'failed';
   bridgeVersion?: string;
+  presentation?: number;
   inboxRecovery?: boolean;
   inboxPausePending?: InboxPause;
   nativePreset?: string;
@@ -210,8 +212,8 @@ export class DshRuntime {
     if (!this.channel) return null;
     try {
       const status = JSON.parse(readFileSync(join(this.channel, 'report.json'), 'utf8')) as DshReport;
-      return status.generation === this.generation && status.sessionId === this.options.sessionId &&
-        now - status.time < 5000 ? status : null;
+      if (status.generation !== this.generation || status.sessionId !== this.options.sessionId || !(now - status.time < 5000)) return null;
+      return status.presentation === 1 ? status : { ...status, ready: false, error: 'DSH_INBOX_BRIDGE_UPDATE_REQUIRED' };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
@@ -320,10 +322,11 @@ export class DshRuntime {
       }).sort((a, b) => a.value.at - b.value.at);
   }
 
-  offer(batch: Batch): void {
+  offer(batch: Batch, report: DshReport): void {
+    if (report.presentation !== 1 || report.generation !== this.generation) return;
     const offered = batch.id + ':' + (batch.recovery ?? 0);
     if (!this.channel || this.offered === offered) return;
-    writeJson(join(this.channel, 'offer.json'), batch);
+    writeJson(join(this.channel, 'offer.json'), inboxDelivery(batch, report.toolsTransport));
     this.offered = offered;
   }
 

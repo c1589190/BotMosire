@@ -63,6 +63,7 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         case 'memory-context-append':
           return new ContextCopy(memory ??= openMemory(dir), dir, sessionId).append(payload as ContextBatch);
         case 'import-history': return inbox.importHistory(payload as SourceEvent[]);
+        case 'remote-preview': return inbox.remotePreview(payload as Parameters<Inbox['remotePreview']>[0]);
         case 'ingest': return inbox.ingest(payload as SourceEvent);
         case 'offer': return inbox.offer(payload !== false);
         case 'active': return inbox.activeBatch();
@@ -83,12 +84,10 @@ export function runWorker(role: Role, dir: string, sessionId?: string, lowInterv
         case 'mentions': return inbox.search(payload as BoardQuery, action === 'mentions');
         case 'request': return inbox.request(Number(payload));
         case 'signals': return inbox.signals(payload as Parameters<Inbox['signals']>[0]);
-        case 'recent': return inbox.recent(Number(payload));
+        case 'recent': return inbox.recent(...payload as Parameters<Inbox['recent']>);
+        case 'qq-message-get': return inbox.qqMessage(...payload as Parameters<Inbox['qqMessage']>);
         case 'history': return inbox.history(payload as HistoryQuery);
-        case 'quote': {
-          const [sequence, context] = payload as [number, number];
-          return inbox.quote(sequence, context);
-        }
+        case 'quote': return inbox.quote(...payload as Parameters<Inbox['quote']>);
         case 'qq-message': return inbox.qqMessage(Number(payload));
         case 'panel': return inbox.panel(payload as PanelRequest);
         case 'panel-ack': return inbox.confirmPanel(payload as InboxSelection);

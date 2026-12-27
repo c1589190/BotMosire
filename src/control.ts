@@ -10,7 +10,7 @@ import { debugIdPattern } from './debug.js';
 import { operationIdPattern, validPresetId, type DshOperationRequest } from './dsh-operations.js';
 import { writeJson } from './local.js';
 import type { PanelFilter, PanelRequest, InboxSelection, ScopeSelection } from './inbox-panel.js';
-import type { BoardQuery, HistoryQuery } from './message-board.js';
+import type { BoardQuery, HistoryQuery, RecordView } from './message-board.js';
 import { validateMemory, type MemoryRequest } from './memory.js';
 import { configKeys, configObject, configRequest, type ConfigRequest } from './runtime-config.js';
 import { recoveryRequest, type ModelRecoveryRequest } from './model-recovery.js';
@@ -20,7 +20,7 @@ export const maxForwardDepth = 4;
 export interface ForwardHop { node: number; segment: number }
 export interface ForwardLocation { sequence: number; segment: number; forwardPath?: ForwardHop[] }
 export interface ImageQuery extends ForwardLocation { node?: number; imageSegment?: number; part?: number; split?: 'auto' | 'never' | 'preview' }
-export interface ForwardQuery extends ForwardLocation { offset: number; limit: number }
+export interface ForwardQuery extends ForwardLocation { offset: number; limit: number; view?: RecordView }
 export interface GroupFileQuery { group: string; fileId: string; account?: string; name?: string }
 export interface OutboundForward {
   operation: string;
@@ -45,7 +45,7 @@ export type Command =
   | ['debug-ask', string, string, number]
   | ['debug-history', number]
   | ['debug-reply', string, string]
-  | ['qq-recent', number]
+  | ['qq-recent', number, RecordView?]
   | ['qq-directories' | 'qq-capabilities' | 'qq-source-status']
   | ['qq-mentions' | 'qq-search', BoardQuery]
   | ['qq-request-decide', { operation: string; sequence: number; approve: boolean; reason?: string }]
@@ -54,7 +54,7 @@ export type Command =
   | ['qq-manage', ManagementCommand]
   | ['qq-signals', { account?: string; kind?: 'notice' | 'request'; before?: number; limit: number }]
   | ['qq-read', QqRead]
-  | ['qq-message-get', number]
+  | ['qq-message-get', number, RecordView?, number?]
   | ['qq-message', MessageIntent]
   | ['qq-operation-status', string]
   | ['qq-send-forward', OutboundForward]
@@ -62,7 +62,7 @@ export type Command =
   | ['qq-reply', string, number, string]
   | ['qq-send', string, 'private' | 'group', string, string]
   | ['qq-history', HistoryQuery]
-  | ['qq-quote', number, number]
+  | ['qq-quote', number, number, RecordView?]
   | ['qq-image', ImageQuery]
   | ['qq-file', ImageQuery | GroupFileQuery]
   | ['qq-forward', ForwardQuery]
@@ -104,6 +104,12 @@ function indexes(value: unknown, max: number, count = 100): value is number[] | 
   return value === undefined || (Array.isArray(value) && value.length > 0 && value.length <= count && value.every(n => integer(n, 1, max)));
 }
 
+function recordView(view: unknown): RecordView {
+  if (view === undefined) return 'full';
+  if (view === 'full' || view === 'compact') return view;
+  throw new Error('Expected view: full or compact');
+}
+
 export function validateCommand(value: unknown): Command {
   if (!Array.isArray(value)) throw new Error('Invalid command');
   const [action, id, body] = value;
@@ -139,8 +145,20 @@ export function validateCommand(value: unknown): Command {
     if ((account === undefined || qqPeer(account)) && (kind === undefined || kind === 'notice' || kind === 'request') &&
         (before === undefined || integer(before, 1)) && integer(limit, 1, 30)) return [action, { account, kind, before, limit }];
   }
-  if (value.length === 2 && action === 'qq-read') return [action, validateQqRead(id)];
-  if (value.length === 2 && action === 'qq-message-get') return [action, checkSequence(id)];
+  if (id && typeof id === 'object' && (action === 'qq-history' || action === 'qq-forward' ||
+      action === 'qq-read' || action === 'qq-search') && id.compact !== undefined && (action !== 'qq-search' || id.view !== undefined)) {
+    throw new Error('compact is only valid for qq_search without view');
+  }
+  if (value.length === 2 && action === 'qq-read') {
+    const query = validateQqRead(id);
+    if (query.tool === 'qq_remote_history') query.view = recordView(id.view);
+    return [action, query];
+  }
+  if (action === 'qq-message-get' && value.length >= 2 && value.length <= 4) {
+    const context = value[3] === undefined ? 0 : value[3];
+    if (!integer(context, 0, 10)) throw new Error('qq_message_get context must be an integer from 0 to 10');
+    return [action, checkSequence(id), recordView(body), context];
+  }
   if (value.length === 2 && (action === 'qq-search' || action === 'qq-mentions') && id &&
       typeof id === 'object' && !Array.isArray(id)) {
     const { account, kind, peer, messageId, batchId, before, since, until, sender, segmentTypes, compact, limit = 20, term } = id;
@@ -162,10 +180,11 @@ export function validateCommand(value: unknown): Command {
         (before === undefined || integer(before, 1)) && (since === undefined || integer(since, 0)) &&
         (until === undefined || integer(until, 0)) &&
         (term === undefined || (typeof term === 'string' && term.trim() && term.length <= 500)) && integer(limit, 1, 30)) {
+      const view = id.view === undefined ? undefined : recordView(id.view);
       return [action, action === 'qq-search' ?
         { account, kind, peer, messageId, batchId, before, since, until, sender,
-          segmentTypes: segmentTypes as string[] | undefined, limit, term, compact } :
-        { account, kind, peer, messageId, batchId, before, since, limit, term }];
+          segmentTypes: segmentTypes as string[] | undefined, limit, term, compact, view } :
+        { account, kind, peer, messageId, batchId, before, since, limit, term, view }];
     }
     if (account !== undefined && !qqPeer(account)) throw new Error('qq_search account must be a QQ ID');
     if (peer !== undefined && !qqPeer(peer)) throw new Error('qq_search peer must be a QQ ID');
@@ -209,7 +228,7 @@ export function validateCommand(value: unknown): Command {
     }
     if (action === 'debug-reply' && value.length === 3 && Buffer.byteLength(body) <= 65536) return [action, id, body];
   }
-  if (action === 'qq-recent' && value.length === 2 && Number.isSafeInteger(id) && id >= 1 && id <= 30) return [action, id];
+  if (action === 'qq-recent' && (value.length === 2 || value.length === 3) && integer(id, 1, 30)) return [action, id, recordView(body)];
   if (action === 'qq-directories' && value.length === 1) return [action];
   if (action === 'inbox-delivery' && (value.length === 2 || value.length === 3) && (id === 'status' || id === 'resume')) {
     if (value.length === 2) return [action, id];
@@ -244,13 +263,13 @@ export function validateCommand(value: unknown): Command {
       return [action, { revision, indices, sequences, rangeFrom, rangeTo }];
     }
   }
-  if (action === 'qq-quote' && value.length === 3 && integer(id, 1) && integer(body, 0, 10)) return [action, id, body];
+  if (action === 'qq-quote' && (value.length === 3 || value.length === 4) && integer(id, 1) && integer(body, 0, 10)) return [action, id, body, recordView(value[3])];
   if (action === 'qq-history' && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
     const { account, kind, peer, limit = 20, before, after } = id;
     if (!integer(limit, 1, 30)) throw new Error('qq_history limit must be an integer from 1 to 30. Use nextCursor for more messages.');
     if (qqPeer(account) && qqPeer(peer) && (kind === 'group' || kind === 'private') &&
         (before === undefined || integer(before, 1)) && (after === undefined || integer(after, 0)) &&
-        (before === undefined || after === undefined)) return [action, { account, kind, peer, limit, before, after }];
+        (before === undefined || after === undefined)) return [action, { account, kind, peer, limit, before, after, view: recordView(id.view) }];
   }
   if ((action === 'qq-image' || action === 'qq-file' || action === 'qq-forward') && value.length === 2 && id && typeof id === 'object' && !Array.isArray(id)) {
     const { sequence, segment, node, forwardPath, part, split, offset = 0, limit = 15 } = id;
@@ -265,7 +284,7 @@ export function validateCommand(value: unknown): Command {
         (Array.isArray(forwardPath) && forwardPath.length <= maxForwardDepth && forwardPath.every(hop =>
           hop && typeof hop === 'object' && !Array.isArray(hop) && integer(hop.node, 0) && integer(hop.segment, 0, 79))))) {
       const location = { sequence, segment, forwardPath: (forwardPath as ForwardHop[] | undefined)?.map(({ node, segment }) => ({ node, segment })) };
-      if (action === 'qq-forward' && integer(offset, 0) && integer(limit, 1, 30)) return [action, { ...location, offset, limit }];
+      if (action === 'qq-forward' && integer(offset, 0) && integer(limit, 1, 30)) return [action, { ...location, offset, limit, view: recordView(id.view) }];
       const imageSegment = id.imageSegment ?? id.entrySegment;
       if ((action === 'qq-image' || action === 'qq-file') && (node === undefined || integer(node, 0)) &&
           (!location.forwardPath?.length || node !== undefined) &&

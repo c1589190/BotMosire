@@ -124,7 +124,7 @@ test('Pi session evidence follows batch identity, recovery rounds, and the activ
       { type: 'message', id: 'm2', parentId: 'm1', timestamp: new Date().toISOString(),
         message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }], stopReason: 'stop', timestamp: Date.now() } },
       { type: 'custom_message', id: 'c1', parentId: 'm2', timestamp: new Date().toISOString(),
-        customType: 'botmosire-inbox', content: 'recovery 1', display: true,
+        customType: 'botmosire-inbox', content: JSON.stringify({ source: 'mock', text: 'legacy', batchId }), display: true,
         details: { batchId, recovery: 1, host: 'pi' } },
       { type: 'custom', id: 't0', parentId: 'c1', timestamp: new Date().toISOString(),
         customType: 'botmosire-turn', data: { batchId, recovery: 0, outcome: 'completed' } },

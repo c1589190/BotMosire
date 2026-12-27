@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a release and coordinate the two BotMosire upgrade phases."""
+"""Stage a release and switch runtime and bridge separately or together."""
 
 import argparse
 import fcntl
@@ -19,6 +19,7 @@ import uuid
 
 REPOSITORY = 'https://github.com/c1589190/BotMosire/releases/download'
 TAG = re.compile(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?\Z')
+BM_PHASES = ('runtime', 'bridge', 'bundle')
 OPERATION = re.compile(r'[a-f0-9-]{36}\Z')
 
 
@@ -190,7 +191,7 @@ class Upgrade:
         return [read(path) for path in paths]
 
     def enqueue(self, phase, tag=None, **options):
-        if phase in ('runtime', 'bridge'):
+        if phase in BM_PHASES:
             self.prepared(tag)
         operation = str(uuid.uuid4())
         path = self.receipt(operation)
@@ -260,7 +261,7 @@ class Upgrade:
 
     def change(self, path, record):
         phase, tag, operation = (record[key] for key in ('phase', 'tag', 'id'))
-        if phase not in ('runtime', 'bridge'):
+        if phase not in BM_PHASES:
             raise ValueError('Unknown upgrade phase')
         candidate = self.prepared(tag)
         origin = read(self.settings)
@@ -277,10 +278,10 @@ class Upgrade:
             raise ValueError('This release does not support managed Pi upgrades')
         if phase == 'bridge' and (origin['release'] != str(candidate) or not paused_supported):
             raise ValueError('Switch to the target runtime before replacing its bridge')
-        if origin['release'] == str(candidate) and (phase == 'runtime' or old_agent.get('bridge') == target_bridge):
-            chosen = old_bridge if phase == 'runtime' else target_bridge
-            if self.ready(session, wanted_source, version=tag[1:], bridge=chosen):
-                result = {**record, 'state': 'SUCCEEDED', 'unchanged': True, 'version': tag[1:], 'bridge': chosen,
+        selected = old_bridge if phase == 'runtime' else target_bridge
+        if origin['release'] == str(candidate) and (phase == 'runtime' or (old_agent.get('report') or {}).get('bridgeVersion') == tag[1:]):
+            if self.ready(session, wanted_source, version=tag[1:], bridge=selected):
+                result = {**record, 'state': 'SUCCEEDED', 'unchanged': True, 'version': tag[1:], 'bridge': selected,
                           'pid': before['pid'], 'sessionId': session, 'finishedAt': now_ms()}
                 write(path, result)
                 return result
@@ -302,8 +303,9 @@ class Upgrade:
                 raise RuntimeError('Runtime selection changed during the upgrade')
             write(path, {**read(path), 'state': 'SWITCHING'})
             switched = True
-            if phase == 'runtime':
-                write(self.bridge, old_bridge)
+            # Protocol migrations must not start the new runtime on an incompatible old bridge.
+            if phase in ('runtime', 'bundle'):
+                write(self.bridge, selected)
                 write(self.settings, {**origin, 'release': str(candidate)})
                 self.restart_service()
             else:
@@ -315,13 +317,12 @@ class Upgrade:
                     if self.pi and exc.stderr:
                         raise RuntimeError('Pi bridge reload failed: ' + exc.stderr.strip()[:360]) from exc
                     raise
-            selected = old_bridge if phase == 'runtime' else target_bridge
             stable = wait_for(lambda: self.ready(session, wanted_source, version=tag[1:], bridge=selected,
                                                   old_generation=drained_status['processes']['agent']['generation'],
                                                   pid=before['pid'] if phase == 'bridge' else None,
-                                                  old_instance=before['instance'] if phase == 'runtime' else None),
+                                                  old_instance=before['instance'] if phase != 'bridge' else None),
                               55, 'Target runtime or bridge did not recover')
-            if phase == 'bridge' and stable['processes']['agent']['report'].get('bridgeVersion') != tag[1:]:
+            if phase != 'runtime' and stable['processes']['agent']['report'].get('bridgeVersion') != tag[1:]:
                 raise RuntimeError('Agent did not report the requested bridge version')
             if phase == 'bridge' and wanted_source:
                 if stable['processes']['source']['pid'] != before['processes']['source']['pid']:
@@ -361,7 +362,7 @@ def main():
     prep.add_argument('tag')
     prep.add_argument('sha256')
     prep.add_argument('--archive', type=Path)
-    for phase in ('runtime', 'bridge'):
+    for phase in BM_PHASES:
         commands.add_parser(phase).add_argument('tag')
     commands.add_parser('check')
     host = commands.add_parser('host-prepare')

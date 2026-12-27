@@ -31,7 +31,7 @@ botmosire [--data-dir DIR] harness preset list | use PRESET [REQUEST_ID] | reset
 botmosire [--data-dir DIR] harness model get | list [PROVIDER] | set JSON | restore [--immediate]
 botmosire [--data-dir DIR] harness model health | policy JSON | resume
 botmosire [--data-dir DIR] upgrade check | host-prepare HOST_VERSION NODE [PLUGINS_JSON] | host-switch ID | host-rollback
-botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | status [ID]
+botmosire [--data-dir DIR] upgrade prepare TAG SHA256 [--archive FILE] | runtime TAG | bridge TAG | bundle TAG | status [ID]
 botmosire [--data-dir DIR] debug ask [--request-id ID] [--timeout SECONDS] [--no-wait] QUESTION
 botmosire [--data-dir DIR] debug get [--wait] ID | list [--limit LIMIT]
 botmosire [--data-dir DIR] memory write|search|view|rate|context [JSON]
@@ -42,15 +42,16 @@ botmosire [--data-dir DIR] inbox ack REVISION [--sequences LIST] [--indices LIST
 botmosire [--data-dir DIR] inbox ack --sequences LIST
 botmosire [--data-dir DIR] inbox ack-scope --through SEQUENCE [--source SOURCE] [--kind private|group] [--peer PEER] [--batch ID] [--priority immediate|low] [--mentions]
 botmosire [--data-dir DIR] run --onebot-config FILE [--low-priority-interval SECONDS|off] [DSH options]
-botmosire [--data-dir DIR] qq recent [LIMIT] | directories | reply OPERATION SEQUENCE TEXT | send OPERATION private|group PEER TEXT
+botmosire [--data-dir DIR] qq recent [LIMIT] [--view full|compact] | directories | reply OPERATION SEQUENCE TEXT | send OPERATION private|group PEER TEXT
 botmosire [--data-dir DIR] qq capabilities | source-status | operation-status OPERATION | recall OPERATION SEQUENCE
 botmosire [--data-dir DIR] qq message JSON | send-forward JSON | upload-file JSON | manage JSON | request-decide JSON
-botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE | mentions [JSON] | search [JSON] | signals [JSON]
-botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N]
-botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT]
+botmosire [--data-dir DIR] qq read TOOL JSON | message-get SEQUENCE [--view full|compact] [--context 0..10] | mentions [JSON] | search [JSON] | signals [JSON]
+  JSON for mentions/search/read qq_remote_history/forward: view=full (default) or compact chat text. Do not combine with search compact:true.
+botmosire [--data-dir DIR] qq history ACCOUNT private|group PEER [--before SEQUENCE | --after SEQUENCE] [--limit N] [--view full|compact]
+botmosire [--data-dir DIR] qq quote SEQUENCE [CONTEXT] [--view full|compact]
 botmosire [--data-dir DIR] qq image|file|forward JSON
 botmosire [--data-dir DIR] qq image SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] [--part N] [--split auto|preview|never]
-botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N]
+botmosire [--data-dir DIR] qq forward SEQUENCE SEGMENT [--offset N] [--limit N] [--view full|compact]
 botmosire [--data-dir DIR] qq voice SEQUENCE SEGMENT | transcribe SEQUENCE SEGMENT
 botmosire [--data-dir DIR] qq file SEQUENCE SEGMENT [--node INDEX --image-segment INDEX] | provider-transcribe SEQUENCE SEGMENT
 botmosire [--data-dir DIR] mock publish EVENT_ID MESSAGE
@@ -62,35 +63,46 @@ function qqCommand(action: string, args: string[]): unknown[] {
   if (['message', 'mentions', 'search', 'signals'].includes(action) && args.length <= 1) return [`qq-${action}`, JSON.parse(args[0] ?? '{}')];
   if ((action === 'manage' || action === 'request-decide' || action === 'upload-file' || action === 'message-action') && args.length === 1) return [`qq-${action}`, JSON.parse(args[0])];
   if (action === 'read' && args.length === 2) return ['qq-read', { ...JSON.parse(args[1]), tool: args[0] }];
-  if (action === 'message-get' && args.length === 1) return ['qq-message-get', Number(args[0])];
+  if (action === 'message-get' || action === 'recent' || action === 'quote') {
+    const { positionals: pos, values } = parseArgs({ args, allowPositionals: true, options: {
+      view: { type: 'string' }, context: { type: 'string' },
+    } });
+    if (values.context !== undefined && (action !== 'message-get' || !/^\d+$/.test(values.context))) {
+      throw new Error(`Invalid qq ${action} context`);
+    }
+    if (action === 'message-get' && pos.length === 1) {
+      return ['qq-message-get', Number(pos[0]), values.view, optionalNumber(values.context)];
+    }
+    if (action === 'recent' && pos.length <= 1) return ['qq-recent', Number(pos[0] ?? 10), values.view];
+    if (action === 'quote' && pos.length >= 1 && pos.length <= 2) return ['qq-quote', Number(pos[0]), Number(pos[1] ?? 3), values.view];
+    throw new Error(`Invalid qq ${action} arguments`);
+  }
   if (action === 'send-forward' && args.length === 1) return ['qq-send-forward', JSON.parse(args[0])];
   if (action === 'recall' && args.length === 2) return ['qq-recall', args[0], Number(args[1])];
 
   if (action === 'history') {
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
-      before: { type: 'string' }, after: { type: 'string' }, limit: { type: 'string' },
+      before: { type: 'string' }, after: { type: 'string' }, limit: { type: 'string' }, view: { type: 'string' },
     } });
     if (positionals.length !== 3) throw new Error('Expected qq history ACCOUNT private|group PEER');
     const [account, kind, peer] = positionals;
-    return ['qq-history', { account, kind, peer, before: optionalNumber(values.before), after: optionalNumber(values.after),
+    return ['qq-history', { account, kind, peer, view: values.view, before: optionalNumber(values.before), after: optionalNumber(values.after),
       limit: optionalNumber(values.limit) }];
   }
   if (action === 'image' || action === 'file' || action === 'forward') {
     if (args.length === 1 && args[0].trimStart().startsWith('{')) return [`qq-${action}`, JSON.parse(args[0])];
     const { positionals, values } = parseArgs({ args, allowPositionals: true, options: action !== 'forward' ? {
       node: { type: 'string' }, 'image-segment': { type: 'string' }, part: { type: 'string' }, split: { type: 'string' },
-    } : { offset: { type: 'string' }, limit: { type: 'string' } } });
+    } : { offset: { type: 'string' }, limit: { type: 'string' }, view: { type: 'string' } } });
     if (positionals.length !== 2) throw new Error(`Expected qq ${action} SEQUENCE SEGMENT`);
     const [sequence, segment] = positionals.map(Number);
     return [`qq-${action}`, { sequence, segment, node: optionalNumber(values.node), part: optionalNumber(values.part),
       imageSegment: optionalNumber(values['image-segment']), split: values.split,
-      offset: optionalNumber(values.offset), limit: optionalNumber(values.limit) }];
+      offset: optionalNumber(values.offset), limit: optionalNumber(values.limit), view: values.view }];
   }
-  if (action === 'recent' && args.length <= 1) return ['qq-recent', Number(args[0] ?? 10)];
   if ((action === 'voice' || action === 'transcribe' || action === 'provider-transcribe') && args.length === 2) {
     return [`qq-${action}`, { sequence: Number(args[0]), segment: Number(args[1]) }];
   }
-  if (action === 'quote' && args.length <= 2) return ['qq-quote', Number(args[0]), Number(args[1] ?? 3)];
   if (action === 'reply' && args.length === 3) return ['qq-reply', args[0], Number(args[1]), args[2]];
   return [`qq-${action}`, ...args];
 }

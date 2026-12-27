@@ -20,7 +20,8 @@ const panelFilter = { source: string, kind: { ...string, enum: ['private', 'grou
   priority: { ...string, enum: ['immediate', 'low'] }, mentionsOnly: { type: 'boolean' } };
 const forwardPath = { type: 'array', maxItems: maxForwardDepth, items: { type: 'object',
   properties: { node: index, segment: index }, required: ['node', 'segment'], additionalProperties: false } };
-const boardFilters = { account: string, kind: { ...string, enum: ['private', 'group'] }, peer: string,
+const view = { ...string, enum: ['full', 'compact'], description: 'Prefer compact for browsing (120 characters + locators); full (default) for details.' };
+const boardFilters = { view, account: string, kind: { ...string, enum: ['private', 'group'] }, peer: string,
   before: positive, since: { ...index, description: 'Earliest message time in Unix milliseconds (inclusive). Missing sent times use receive time.' }, limit, batchId: string };
 const searchFilters = { ...boardFilters,
   sender: { ...string, description: 'Only messages sent by this QQ user ID.' },
@@ -83,7 +84,7 @@ tools.push(
   })),
   { name: 'qq_remote_history', description: 'Page provider history without adding it to live Inbox delivery.',
     inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
-      peer: string, cursor: string, limit, import: { type: 'boolean', description: 'Store returned messages without scheduling Inbox delivery.' } },
+      view, peer: string, cursor: string, limit, import: { type: 'boolean', description: 'Store returned messages without scheduling Inbox delivery.' } },
       additionalProperties: false, required: ['kind', 'peer'] } },
 
   { name: 'qq_events', description: 'List QQ notices and requests received by this instance.',
@@ -91,10 +92,11 @@ tools.push(
       before: positive, limit }, additionalProperties: false, required: [] } },
   { name: 'qq_mentions', description: 'Read retained QQ mentions, including from completed Inbox batches.',
     inputSchema: { type: 'object', properties: boardFilters, additionalProperties: false, required: [] } },
-  { name: 'qq_search', description: 'Page local QQ messages by conversation, sender, segmentTypes, time range [since, until), QQ message ID, batch, or text. Filters apply before sequence-descending paging. Example for a user\'s recent videos: {"account":"111","kind":"group","peer":"333","sender":"222","segmentTypes":["video"],"limit":10}. Set compact:true for bounded previews (120 Unicode code points) without raw segments, then fetch details with qq_message_get.',
+  { name: 'qq_search', description: 'Page local QQ messages by conversation, sender, segmentTypes, time range [since, until), QQ message ID, batch, or text. Filters apply before sequence-descending paging. Example for a user\'s recent videos: {"account":"111","kind":"group","peer":"333","sender":"222","segmentTypes":["video"],"limit":10}. Use view:compact for chat text OR compact:true for structured bounded previews (120 Unicode code points) without raw segments, then fetch details with qq_message_get.',
     inputSchema: { type: 'object', properties: { ...searchFilters, term: string, messageId: string }, additionalProperties: false, required: [] } },
-  { name: 'qq_message_get', description: 'Read a single QQ message by its local sequence.',
-    inputSchema: { type: 'object', properties: { sequence: positive }, additionalProperties: false, required: ['sequence'] } },
+  { name: 'qq_message_get', description: 'Read a QQ message by local sequence. context adds up to N messages on each side in the same chat (default 0).',
+    inputSchema: { type: 'object', properties: { view, sequence: positive, context: { ...index, maximum: 10 } },
+      additionalProperties: false, required: ['sequence'] } },
   { name: 'qq_capabilities', description: 'Show QQ provider version and capability evidence.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
   { name: 'qq_source_status', description: 'Show the actual QQ source connection and account.',
@@ -136,15 +138,15 @@ tools.push(
   { name: 'qq_directories', description: 'Query OneBot friend and group directory counts',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false, required: [] } },
   { name: 'qq_recent', description: 'Read recent inbox messages and their conversation identifiers',
-    inputSchema: { type: 'object', properties: { limit: { type: 'integer', minimum: 1, maximum: 30 } }, additionalProperties: false, required: [] } },
+    inputSchema: { type: 'object', properties: { view, limit: { type: 'integer', minimum: 1, maximum: 30 } }, additionalProperties: false, required: [] } },
   { name: 'qq_reply', description: 'Send text or ordered parts to the QQ conversation associated with a local message sequence. Reuse the same operation ID for retries.',
     inputSchema: { type: 'object', properties: { operation: string, sequence: positive, text: string, parts: messageParts },
       additionalProperties: false, required: ['operation', 'sequence'] } },
   { name: 'qq_history', description: 'Page local QQ history. Outbound qq.origin is botmosire for confirmed sends or onebot for observed self messages. For missing events try qq_remote_history with import=true. Request 1 to 30 messages per page. Use nextCursor with the same before or after direction.',
     inputSchema: { type: 'object', properties: { account: string, kind: { ...string, enum: ['private', 'group'] },
-      peer: string, limit, before: positive, after: index }, additionalProperties: false, required: ['account', 'kind', 'peer'] } },
+      view, peer: string, limit, before: positive, after: index }, additionalProperties: false, required: ['account', 'kind', 'peer'] } },
   { name: 'qq_quote', description: 'Resolve the message quoted by an Inbox sequence and get nearby messages in the same conversation.',
-    inputSchema: { type: 'object', properties: { sequence: positive, context: { ...index, maximum: 10 } },
+    inputSchema: { type: 'object', properties: { view, sequence: positive, context: { ...index, maximum: 10 } },
       additionalProperties: false, required: ['sequence'] } },
   { name: 'inbox_panel', description: 'Filter and page pending Inbox work. Use mentionsOnly for a compact direct-mention list. The revision identifies the displayed rows and through is the backlog boundary.',
     inputSchema: { type: 'object', properties: { ...panelFilter, limit: { ...positive, maximum: 100 }, cursor: string },
@@ -162,7 +164,7 @@ tools.push(
       imageSegment: index, part: positive, split: { ...string, enum: ['auto', 'never', 'preview'] } },
       additionalProperties: false, required: ['sequence', 'segment'] } },
   { name: 'qq_forward_view', description: 'Read a merged forward. Pass nested-forward refs back here, image refs to qq_media_view and file refs to qq_file_view.',
-    inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, offset: index, limit },
+    inputSchema: { type: 'object', properties: { view, sequence: positive, segment: index, forwardPath, offset: index, limit },
       additionalProperties: false, required: ['sequence', 'segment'] } },
   { name: 'qq_file_view', description: 'Download a file or video by message sequence and segment, by a forwarded attachment ref, or by group and fileId from a group message or directory ref.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index, forwardPath, node: index, entrySegment: index,
@@ -176,8 +178,8 @@ tools.push(
   { name: 'qq_transcribe', description: 'Transcribe the selected QQ voice segment using DeepSeek ASR. Only the selected audio is sent to the service.',
     inputSchema: { type: 'object', properties: { sequence: positive, segment: index },
       additionalProperties: false, required: ['sequence', 'segment'] } },
-  { name: 'harness_upgrade', description: 'Manage BM, Pi and DSH upgrades. check lists versions. host-prepare takes exact version (Pi 1.10.x, Pi 1.11.x or DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then runtime and bridge separately. Query status after resume.',
-    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['prepare', 'runtime', 'bridge', 'status', 'check', 'host-prepare', 'host-switch', 'host-rollback'] },
+  { name: 'harness_upgrade', description: 'Manage BM, Pi and DSH upgrades. check lists versions. host-prepare takes exact version (Pi 1.10.x, Pi 1.11.x or DSH), nodeVersion and optional plugins (package to exact version). Poll status with operation, then host-switch with candidate from PREPARED. host-rollback returns to the previous host. BM: prepare with tag and sha256, then bundle for a coordinated runtime + bridge restart, or runtime and bridge separately for compatible versions. Query status after resume.',
+    inputSchema: { type: 'object', properties: { action: { ...string, enum: ['prepare', 'runtime', 'bridge', 'bundle', 'status', 'check', 'host-prepare', 'host-switch', 'host-rollback'] },
       version: string, nodeVersion: string, candidate: string, plugins: { type: 'object', additionalProperties: string },
       tag: string, sha256: string, archive: string, operation: string }, additionalProperties: false, required: ['action'] } },
 );
@@ -206,11 +208,11 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'debug_reply': return ['debug-reply', args.requestId, args.text];
     case 'mock_info': return ['tool', 'mock.info'];
     case 'qq_directories': return ['qq-directories'];
-    case 'qq_recent': return ['qq-recent', args.limit ?? 10];
+    case 'qq_recent': return ['qq-recent', args.limit ?? 10, args.view];
     case 'qq_events': return ['qq-signals', args];
     case 'qq_mentions': return ['qq-mentions', args];
     case 'qq_search': return ['qq-search', args];
-    case 'qq_message_get': return ['qq-message-get', args.sequence];
+    case 'qq_message_get': return ['qq-message-get', args.sequence, args.view, args.context];
     case 'qq_capabilities': return ['qq-capabilities'];
     case 'qq_source_status': return ['qq-source-status'];
     case 'qq_send':
@@ -223,7 +225,7 @@ function toolCommand(name: string, args: Record<string, unknown>): unknown[] {
     case 'qq_recall': return ['qq-recall', args.operation, args.sequence];
     case 'qq_operation_status': return ['qq-operation-status', args.operation];
     case 'qq_history': return ['qq-history', args];
-    case 'qq_quote': return ['qq-quote', args.sequence, args.context ?? 3];
+    case 'qq_quote': return ['qq-quote', args.sequence, args.context ?? 3, args.view];
     case 'inbox_delivery':
       if (args.batchId !== undefined || args.generation !== undefined || args.recovery !== undefined) {
         return ['inbox-delivery', args.action, { batchId: args.batchId, generation: args.generation, recovery: args.recovery }];
@@ -250,7 +252,7 @@ function upgradeCommand(args: Record<string, unknown>): string[] {
     return [action, args.version, args.nodeVersion, JSON.stringify(args.plugins ?? {})];
   }
   if (action === 'status' && (operation === undefined || typeof operation === 'string')) return ['status', ...(operation ? [operation] : [])];
-  if ((action === 'runtime' || action === 'bridge') && typeof tag === 'string') return [action, tag];
+  if ((action === 'runtime' || action === 'bridge' || action === 'bundle') && typeof tag === 'string') return [action, tag];
   if (action === 'prepare' && typeof tag === 'string' && typeof sha256 === 'string' &&
       (archive === undefined || typeof archive === 'string')) return ['prepare', tag, sha256, ...(archive ? ['--archive=' + archive] : [])];
   throw new Error('Invalid upgrade arguments');

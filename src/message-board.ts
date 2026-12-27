@@ -1,7 +1,11 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
+import { quotePreview, renderRows, replyMessageId } from './inbox-qq-format.js';
 import type { QqMessage, QqTarget } from './onebot.js';
 
+export type RecordView = 'compact' | 'full';
+
 export interface HistoryQuery extends QqTarget {
+  view?: RecordView;
   limit: number;
   before?: number;
   after?: number;
@@ -25,7 +29,11 @@ function message(row: Record<string, SQLOutputValue>): BoardMessage {
 
 export function readQqMessage(db: DatabaseSync, sequence: number): BoardMessage {
   const row = db.prepare(`SELECT ${columns} FROM messages WHERE sequence = ? AND qq IS NOT NULL`).get(sequence);
-  if (!row) throw new Error('No QQ message recorded for that sequence');
+  if (!row) {
+    const max = db.prepare('SELECT MAX(sequence) AS seq FROM messages WHERE qq IS NOT NULL').get()?.seq;
+    const hint = max == null ? 'No local QQ messages' : `Highest local QQ sequence: #${max} (gaps possible)`;
+    throw new Error(`No QQ message recorded for sequence #${sequence}. ${hint}.`);
+  }
   return message(row);
 }
 
@@ -40,20 +48,47 @@ export function readHistory(db: DatabaseSync, query: HistoryQuery) {
   return { messages: entries, nextCursor: rows.length > query.limit ? entries.at(-1)?.sequence ?? null : null };
 }
 
-export function readQuote(db: DatabaseSync, sequence: number, context: number) {
-  const { qq } = readQqMessage(db, sequence);
-  const { account, kind, peer, replyId } = qq;
-  if (replyId === undefined) return { replyId: null, quoted: null, before: [], after: [] };
+function quotedMessage(db: DatabaseSync, { account, kind, peer }: QqTarget, replyId: string) {
   const row = db.prepare(`SELECT ${columns} FROM messages WHERE source = ? AND event_id = ? AND qq IS NOT NULL`)
     .get(`onebot:${account}`, `${kind}:${peer}:${replyId}`);
-  if (!row) return { replyId, quoted: null, before: [], after: [] };
-  const quoted = message(row);
-  const before = readHistory(db, { account, kind, peer, before: quoted.sequence, limit: context }).messages.reverse();
-  const after = readHistory(db, { account, kind, peer, after: quoted.sequence, limit: context }).messages;
-  return { replyId, quoted, before, after };
+  return row && message(row);
+}
+
+export function quoteFields(db: DatabaseSync, qq: QqMessage) {
+  const id = replyMessageId(qq);
+  const target = id && quotedMessage(db, qq, id);
+  if (!target) return {};
+  return { quotedSequence: target.sequence, quotePreview: quotePreview(target.qq, target.direction === 'outbound', target.text) };
+}
+
+export function renderBoard(db: DatabaseSync, rows: BoardMessage[], target?: { sequence: number; label: '目标' | '引用目标' }): string {
+  if (!rows.length) return '';
+  const times = db.prepare('SELECT sequence, received_at FROM messages WHERE sequence IN (SELECT value FROM json_each(?))')
+    .all(JSON.stringify(rows.filter(row => !row.qq.sentAt).map(row => row.sequence)));
+  const received = new Map(times.map(row => [Number(row.sequence), Number(row.received_at)]));
+  return renderRows(rows.map(row => ({ ...row, receivedAt: received.get(row.sequence),
+    ...quoteFields(db, row.qq), target: row.sequence === target?.sequence ? target.label : undefined })));
+}
+
+export function readContext(db: DatabaseSync, { qq, sequence }: BoardMessage, limit: number) {
+  const { account, kind, peer } = qq;
+  const scope = { account, kind, peer, limit };
+  const before = readHistory(db, { ...scope, before: sequence }).messages.reverse();
+  const after = readHistory(db, { ...scope, after: sequence }).messages;
+  return { before, after };
+}
+
+export function readQuote(db: DatabaseSync, sequence: number, context: number) {
+  const { qq } = readQqMessage(db, sequence);
+  const replyId = replyMessageId(qq);
+  if (replyId === undefined) return { replyId: null, quoted: null, before: [], after: [] };
+  const quoted = quotedMessage(db, qq, replyId);
+  if (!quoted) return { replyId, quoted: null, before: [], after: [] };
+  return { replyId, quoted, ...readContext(db, quoted, context) };
 }
 
 export interface BoardQuery {
+  view?: RecordView;
   account?: string;
   kind?: QqTarget['kind'];
   peer?: string;
@@ -132,9 +167,12 @@ export function searchBoard(db: DatabaseSync, query: BoardQuery, mentionsOnly = 
   const rows = db.prepare(`SELECT m.sequence, m.direction, m.body, m.qq, m.batch_id, m.handled_at,
     m.received_at, b.accepted_at, b.finished_at, b.outcome FROM messages m LEFT JOIN batches b ON m.batch_id = b.id
     WHERE ${filters.join(' AND ')} ORDER BY m.sequence DESC LIMIT ?`).all(...parameters, query.limit + 1);
-  const messages = rows.slice(0, query.limit).map(row => query.compact ? compactMessage(row) : ({
+  const page = rows.slice(0, query.limit);
+  const nextCursor = rows.length > query.limit ? Number(page.at(-1)!.sequence) : null;
+  if (query.view === 'compact') return { text: renderBoard(db, page.map(message)), nextCursor };
+  const messages = page.map(row => query.compact ? compactMessage(row) : ({
     ...message(row), batchId: row.batch_id, acceptedAt: row.accepted_at, finishedAt: row.finished_at,
     acknowledgedAt: row.handled_at, outcome: row.outcome,
   }));
-  return { messages, nextCursor: rows.length > query.limit ? messages.at(-1)?.sequence ?? null : null };
+  return { messages, nextCursor };
 }

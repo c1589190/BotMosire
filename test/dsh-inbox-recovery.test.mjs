@@ -45,7 +45,7 @@ test('DSH Inbox recovery replaces only the owned preview once and then pauses', 
   let flushed = 0;
   const pauses = [];
   const recover = () => recoverInboxRequest(refusal, () => ({
-    batchId, session, flush: async () => { flushed++; return true; },
+    batchId, session, fallback: `仅通知 ${batchId}`, flush: async () => { flushed++; return true; },
   }), pause => pauses.push(pause), () => assert.fail('expected the bridge to handle this refusal'));
 
   assert.deepEqual(await recover(), { kind: 'retry' });
@@ -53,7 +53,7 @@ test('DSH Inbox recovery replaces only the owned preview once and then pauses', 
   const replacement = events.at(-1);
   assert.deepEqual(replacement.sourceEventSeqs, [original.seq]);
   assert.deepEqual(nodes, [earlier.seq, replacement.seq]);
-  assert.match(replacement.data.content[0].text, new RegExp(batchId));
+  assert.equal(replacement.data.content[0].text, `仅通知 ${batchId}`);
   assert.doesNotMatch(replacement.data.content[0].text, /original inbox text/);
   assert.equal(events[original.seq].data.content[0].text, 'original inbox text');
 

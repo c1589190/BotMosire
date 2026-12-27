@@ -4,7 +4,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { debugSource, findDebug, listDebug, type DebugRequest } from './debug.js';
 import { readPanel, confirmPanel, confirmScope, confirmSequences, type PanelRequest, type InboxSelection, type ScopeSelection } from './inbox-panel.js';
 import { defaultLowPriorityMs, lowDueAt, queuedLow, recordLowTurn } from './inbox-schedule.js';
-import { readHistory, readQuote, readQqMessage, searchBoard, type BoardQuery, type HistoryQuery } from './message-board.js';
+import { quoteFields, readContext, readHistory, readQuote, readQqMessage, renderBoard, searchBoard, type BoardQuery, type HistoryQuery, type RecordView } from './message-board.js';
+import { renderRows } from './inbox-qq-format.js';
 import type { WireSegment } from './qq-outbound.js';
 import type { QqMessage, QqTarget, SendResult } from './onebot.js';
 
@@ -21,6 +22,10 @@ export interface SourceEvent {
   signal?: QqSignal;
   priority?: 'low';
   autoInjection?: string;
+  attention?: 'direct' | 'ambient';
+  receivedAt?: number;
+  quotedSequence?: number;
+  quotePreview?: string;
 }
 
 export interface Outbound {
@@ -46,8 +51,7 @@ export interface Batch {
   recovery?: number;
   recoveryOwner?: string;
   debug?: { requestId: string; expiresAt: number };
-  low?: { count: number; through: number; conversations: { source: string; kind: unknown; peer: unknown; count: number;
-    lastSequence: number; preview: string }[] };
+  low?: { count: number; through: number; mentions: number; totalConversations: number; conversations: (SourceEvent & { count: number })[] };
 }
 
 export interface SessionBinding {
@@ -438,7 +442,7 @@ export class Inbox {
     const recoveryOwner = typeof row.model_recovery_owner === 'string' ? row.model_recovery_owner : undefined;
     if (row.priority === 'low') return { id, sessionId, acceptedAt, recovery, recoveryOwner, messages: [], low: this.lowDigest(id) };
     const messages = this.db.prepare(`
-      SELECT sequence, source, event_id AS id, body AS text, qq, attention FROM messages WHERE batch_id = ? ORDER BY sequence
+      SELECT sequence, source, event_id AS id, body AS text, qq, attention, received_at FROM messages WHERE batch_id = ? ORDER BY sequence
     `).all(id).map(row => this.message(row));
     const debug = messages[0]?.source === debugSource && this.db.prepare(`SELECT request_id, expires_at
       FROM debug_requests WHERE request_id = ?`).get(messages[0].id);
@@ -450,15 +454,17 @@ export class Inbox {
   }
 
   private lowDigest(id: string): NonNullable<Batch['low']> {
-    const totals = this.db.prepare('SELECT COUNT(*) AS count, MAX(sequence) AS through FROM messages WHERE batch_id = ?').get(id);
-    const conversations = this.db.prepare(`WITH groups AS (
+    const rows = this.db.prepare(`WITH groups AS (
       SELECT source, json_extract(qq, '$.kind') AS kind, json_extract(qq, '$.peer') AS peer,
-        COUNT(*) AS count, MAX(sequence) AS last_sequence
+        COUNT(*) AS count, MAX(sequence) AS last_sequence,
+        COUNT(*) OVER () AS conversations, SUM(COUNT(*)) OVER () AS total,
+        SUM(COUNT(*) FILTER (WHERE json_extract(qq, '$.mentioned') = 1)) OVER () AS mentions
       FROM messages WHERE batch_id = ? GROUP BY source, kind, peer ORDER BY last_sequence DESC LIMIT 12
-    ) SELECT g.*, SUBSTR(m.body, 1, 240) AS preview FROM groups g JOIN messages m ON m.sequence = g.last_sequence
-    ORDER BY g.last_sequence DESC`).all(id).map(row => ({ source: String(row.source), kind: row.kind, peer: row.peer,
-      count: Number(row.count), lastSequence: Number(row.last_sequence), preview: String(row.preview) }));
-    return { count: Number(totals?.count), through: Number(totals?.through), conversations };
+    ) SELECT g.*, m.sequence, m.event_id AS id, m.body AS text, m.qq, m.received_at
+      FROM groups g JOIN messages m ON m.sequence = g.last_sequence ORDER BY g.last_sequence DESC`).all(id);
+    return { count: Number(rows[0]?.total ?? 0), through: Number(rows[0]?.sequence ?? 0),
+      mentions: Number(rows[0]?.mentions ?? 0), totalConversations: Number(rows[0]?.conversations ?? 0),
+      conversations: rows.map(row => ({ ...this.message(row), count: Number(row.count) })) };
   }
 
   status() {
@@ -550,16 +556,20 @@ export class Inbox {
   }
 
   private message(row: Record<string, unknown>): SourceEvent {
+    const qq = typeof row.qq === 'string' ? JSON.parse(row.qq) as QqMessage : undefined;
     return { source: String(row.source), id: String(row.id), sequence: Number(row.sequence), text: String(row.text),
-      ...(row.attention ? { autoInjection: row.attention === 'direct'
+      ...('received_at' in row ? { receivedAt: Number(row.received_at) || undefined, ...(qq && quoteFields(this.db, qq)) } : {}),
+      ...(row.attention ? { attention: row.attention === 'direct' ? 'direct' : 'ambient', autoInjection: row.attention === 'direct'
         ? '自动注入（对话对象）。仅在对方继续与你交流时跟进，无需逐条回复。'
         : '自动注入（群聊背景）。默认保持安静，除非明确需要你参与，请勿插话或打扰其他群友。' } : {}),
-      qq: typeof row.qq === 'string' ? JSON.parse(row.qq) as QqMessage : undefined };
+      qq };
   }
 
-  recent(limit: number): SourceEvent[] {
-    return this.db.prepare(`SELECT sequence, source, event_id AS id, body AS text, qq FROM messages
-      WHERE source <> ? AND direction = 'inbound' ORDER BY sequence DESC LIMIT ?`).all(debugSource, limit).map(row => this.message(row));
+  recent(limit: number, view: RecordView = 'full') {
+    const rows = this.db.prepare(`SELECT sequence, source, event_id AS id, body AS text, qq, received_at FROM messages
+      WHERE source <> ? AND direction = 'inbound' ORDER BY sequence DESC LIMIT ?`).all(debugSource, limit);
+    if (view === 'compact') return { text: renderRows(rows.map(row => this.message(row))) };
+    return rows.map(({ received_at, ...row }) => this.message(row));
   }
 
   request(sequence: number): QqSignal {
@@ -578,6 +588,10 @@ export class Inbox {
   }
 
   search(query: BoardQuery, mentions: boolean) { return searchBoard(this.db, query, mentions); }
+  remotePreview({ messages, stored }: { messages: { text: string; qq: QqMessage }[]; stored?: { sequence: number }[] }) {
+    return renderRows(messages.map(({ text, qq }, index) => ({ text, qq, remote: true,
+      sequence: stored?.[index].sequence, ...quoteFields(this.db, qq) })));
+  }
   importHistory(events: SourceEvent[]) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -589,13 +603,30 @@ export class Inbox {
       throw error;
     }
   }
-  history(query: HistoryQuery) { return readHistory(this.db, query); }
+  history(query: HistoryQuery) {
+    const page = readHistory(this.db, query);
+    return query.view === 'compact' ? { text: renderBoard(this.db, page.messages), nextCursor: page.nextCursor } : page;
+  }
 
   hasQqMessage(sequence: number): boolean {
     return !!this.db.prepare('SELECT 1 FROM messages WHERE sequence = ? AND qq IS NOT NULL').get(sequence);
   }
-  quote(sequence: number, context: number) { return readQuote(this.db, sequence, context); }
-  qqMessage(sequence: number) { return readQqMessage(this.db, sequence); }
+  quote(sequence: number, context: number, view: RecordView = 'full') {
+    const result = readQuote(this.db, sequence, context);
+    if (view === 'full') return result;
+    const { replyId, quoted, before, after } = result;
+    return { replyId, quotedSequence: quoted?.sequence ?? null,
+      text: quoted ? renderBoard(this.db, [...before, quoted, ...after], { sequence: quoted.sequence, label: '引用目标' })
+        : replyId ? '[引用未收录]' : '[无引用]' };
+  }
+  qqMessage(sequence: number, view: RecordView = 'full', context = 0) {
+    const message = readQqMessage(this.db, sequence);
+    if (!context) return view === 'compact' ? { text: renderBoard(this.db, [message]) } : message;
+    const { before, after } = readContext(this.db, message, context);
+    return view === 'compact'
+      ? { text: renderBoard(this.db, [...before, message, ...after], { sequence, label: '目标' }) }
+      : { ...message, before, after };
+  }
   panel(query: PanelRequest | number) { return readPanel(this.db, typeof query === 'number' ? { limit: query } : query); }
   confirmPanel(selection: InboxSelection | string) {
     const query = typeof selection === 'string' ? { revision: selection } : selection;
